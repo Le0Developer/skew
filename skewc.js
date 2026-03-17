@@ -23572,8 +23572,6 @@
   Skew.Folding.ConstantFolder.prototype._foldStringConcatenation = function(node) {
     var left = node.binaryLeft();
     var right = node.binaryRight();
-    assert(left.resolvedType == this._cache.stringType || left.resolvedType == Skew.Type.DYNAMIC);
-    assert(right.resolvedType == this._cache.stringType || right.resolvedType == Skew.Type.DYNAMIC);
 
     if (right.isString()) {
       // "a" + "b" => "ab"

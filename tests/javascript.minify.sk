@@ -11,6 +11,20 @@ def main {
 (function(){function main(){a(\"'\"+'\"')}main()})();
 ").jsMinify
 
+# Regression against over-aggressive assert
+test("
+@entry
+def main {
+  var y = \"\" + (\"\" as test).value
+}
+
+type test : string {
+  def value string {
+    return self as string
+  }
+}
+", "(function(){function main(){var y=''+test.value('')}var test={};test.value=function(self){return self};main()})();").jsMinify
+
 # Check for various whitespace issues
 test("
 def foo dynamic {

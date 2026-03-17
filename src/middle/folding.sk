@@ -117,8 +117,6 @@ namespace Skew.Folding {
     def _foldStringConcatenation(node Node) {
       var left = node.binaryLeft
       var right = node.binaryRight
-      assert(left.resolvedType == _cache.stringType || left.resolvedType == .DYNAMIC)
-      assert(right.resolvedType == _cache.stringType || right.resolvedType == .DYNAMIC)
 
       if right.isString {
         # "a" + "b" => "ab"
