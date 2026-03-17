@@ -61,6 +61,7 @@ namespace Skew.Resolving {
       _resolveGlobal
       _removeObsoleteFunctions(_global)
       _global.variables.insert(0, _generatedGlobalVariables)
+      _addObfuscateComments(_global)
     }
 
     # Put the guts of the function inside another function because V8 doesn't
@@ -226,6 +227,8 @@ namespace Skew.Resolving {
         symbol.flags |= parent.flags & (symbol.kind.isFunction && symbol.asFunctionSymbol.block != null ? .IS_EXPORTED : .IS_IMPORTED | .IS_EXPORTED)
         # The keepname annotation is inherited too
         symbol.flags |= parent.flags & .SHOULD_KEEPNAMES
+        # The obfuscate annotation is inherited for functions within obfuscated classes/namespaces
+        symbol.flags |= parent.flags & .IS_OBFUSCATE
       }
 
       # Resolve annotations on this symbol after annotation inheritance. Don't
@@ -849,6 +852,25 @@ namespace Skew.Resolving {
       }
 
       _checkInterfacesAndAbstractStatus(symbol)
+    }
+
+    def _addObfuscateComments(symbol ObjectSymbol) {
+      # Add @OBFUSCATE comment to this object if marked
+      if symbol.isObfuscated {
+        symbol.comments = Comment.concat(symbol.comments, [Comment.new(symbol.range, ["@OBFUSCATE"], false, false)])
+      }
+
+      # Recursively add @OBFUSCATE comments to nested objects
+      for object in symbol.objects {
+        _addObfuscateComments(object)
+      }
+
+      # Add @OBFUSCATE comment to functions that are marked
+      for function in symbol.functions {
+        if function.isObfuscated {
+          function.comments = Comment.concat(function.comments, [Comment.new(function.range, ["@OBFUSCATE"], false, false)])
+        }
+      }
     }
 
     def _initializeFunction(symbol FunctionSymbol) {
@@ -1597,46 +1619,46 @@ namespace Skew.Resolving {
       # Only store symbols for annotations with the correct arguments for ease of use
       node.symbol = value.symbol
 
-      # Apply built-in annotation logic
-      var flag = _annotationSymbolFlags.get(value.symbol.fullName, 0)
-      if flag != 0 {
-        switch flag {
-          case .IS_DEPRECATED {}
-          case .IS_ENTRY_POINT { isValid = symbol.kind == .FUNCTION_GLOBAL }
-          case .IS_EXPORTED { isValid = !symbol.isImported }
-          case .IS_IMPORTED { isValid = !symbol.isExported && (!symbol.kind.isFunction || symbol.asFunctionSymbol.block == null) }
-          case .IS_INLINING_FORCED, .IS_INLINING_PREVENTED, .IS_PREFERRED { isValid = symbol.kind.isFunction }
-          case .IS_RENAMED {}
-          case .IS_SKIPPED { isValid = symbol.kind.isFunction && symbol.resolvedType.returnType == null }
-          case .SHOULD_SPREAD { isValid = symbol.kind == .FUNCTION_ANNOTATION }
-        }
-        if flag == .IS_INLINING_FORCED {
-          _options.isAlwaysInlinePresent = true
-        }
-        if !isValid {
-          _log.semanticErrorInvalidAnnotation(value.range, value.symbol.name, symbol.name)
-          return false
-        }
+       # Apply built-in annotation logic
+       var flag = _annotationSymbolFlags.get(value.symbol.fullName, 0)
+       if flag != 0 {
+         switch flag {
+           case .IS_DEPRECATED {}
+           case .IS_ENTRY_POINT { isValid = symbol.kind == .FUNCTION_GLOBAL }
+           case .IS_EXPORTED { isValid = !symbol.isImported }
+           case .IS_IMPORTED { isValid = !symbol.isExported && (!symbol.kind.isFunction || symbol.asFunctionSymbol.block == null) }
+           case .IS_INLINING_FORCED, .IS_INLINING_PREVENTED, .IS_OBFUSCATE, .IS_PREFERRED { isValid = symbol.kind.isFunction || symbol.kind.isObject }
+           case .IS_RENAMED {}
+           case .IS_SKIPPED { isValid = symbol.kind.isFunction && symbol.resolvedType.returnType == null }
+           case .SHOULD_SPREAD { isValid = symbol.kind == .FUNCTION_ANNOTATION }
+         }
+         if flag == .IS_INLINING_FORCED {
+           _options.isAlwaysInlinePresent = true
+         }
+         if !isValid {
+           _log.semanticErrorInvalidAnnotation(value.range, value.symbol.name, symbol.name)
+           return false
+         }
 
-        # Don't add an annotation when the test expression is false
-        if test != null && _recursivelyResolveAsConstant(test) && test.isFalse {
-          return false
-        }
+         # Don't add an annotation when the test expression is false
+         if test != null && _recursivelyResolveAsConstant(test) && test.isFalse {
+           return false
+         }
 
-        # Only warn about duplicate annotations after checking the test expression
-        if (symbol.flags & flag) != 0 {
-          if (symbol.parent.flags & flag & (.IS_IMPORTED | .IS_EXPORTED)) != 0 {
-            _log.semanticWarningRedundantAnnotation(value.range, value.symbol.name, symbol.name, symbol.parent.name)
-          } else {
-            _log.semanticWarningDuplicateAnnotation(value.range, value.symbol.name, symbol.name)
-          }
-        }
+         # Only warn about duplicate annotations after checking the test expression
+         if (symbol.flags & flag) != 0 {
+           if (symbol.parent.flags & flag & (.IS_IMPORTED | .IS_EXPORTED)) != 0 {
+             _log.semanticWarningRedundantAnnotation(value.range, value.symbol.name, symbol.name, symbol.parent.name)
+           } else {
+             _log.semanticWarningDuplicateAnnotation(value.range, value.symbol.name, symbol.name)
+           }
+         }
 
-        symbol.flags |= flag
+         symbol.flags |= flag
 
-        # Store the new name for later
-        if flag == .IS_RENAMED && value.hasTwoChildren {
-          symbol.rename = value.lastChild.asString
+         # Store the new name for later
+         if flag == .IS_RENAMED && value.hasTwoChildren {
+           symbol.rename = value.lastChild.asString
         }
       }
 
@@ -3825,6 +3847,7 @@ namespace Skew.Resolving {
       "@export": .IS_EXPORTED,
       "@import": .IS_IMPORTED,
       "@neverinline": .IS_INLINING_PREVENTED,
+      "@obfuscate": .IS_OBFUSCATE,
       "@prefer": .IS_PREFERRED,
       "@rename": .IS_RENAMED,
       "@skip": .IS_SKIPPED,

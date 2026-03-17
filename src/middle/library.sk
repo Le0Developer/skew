@@ -19,6 +19,7 @@ def @entry
 def @export
 def @import
 def @neverinline
+def @obfuscate
 def @prefer
 def @rename(name string)
 def @skip

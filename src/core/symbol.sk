@@ -111,6 +111,7 @@ namespace Skew {
     IS_IMPORTED
     IS_INLINING_FORCED
     IS_INLINING_PREVENTED
+    IS_OBFUSCATE
     IS_PREFERRED
     IS_PROTECTED
     IS_RENAMED
@@ -170,6 +171,7 @@ namespace Skew {
     def isImported bool          { return .IS_IMPORTED in flags }
     def isInliningForced bool    { return .IS_INLINING_FORCED in flags }
     def isInliningPrevented bool { return .IS_INLINING_PREVENTED in flags }
+    def isObfuscated bool        { return .IS_OBFUSCATE in flags }
     def isPreferred bool         { return .IS_PREFERRED in flags }
     def isProtected bool         { return .IS_PROTECTED in flags }
     def isRenamed bool           { return .IS_RENAMED in flags }
