@@ -1,0 +1,24 @@
+@import
+@jsclass
+class HTMLElement {
+  def new
+}
+
+class ElementBase : HTMLElement {
+  var state = 10
+  def new { super }
+  def bump { state += 1 }
+  def read int { return state }
+}
+
+@export
+class Widget : ElementBase {
+  var count = 2
+  def new { super }
+  def connectedCallback {
+    bump
+    count += 3
+  }
+  def disconnectedCallback { count += 7 }
+  def total int { return read + count }
+}

@@ -18,6 +18,7 @@ def @deprecated(message string)
 def @entry
 def @export
 def @import
+def @jsclass
 def @neverinline
 def @obfuscate
 def @prefer

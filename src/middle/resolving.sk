@@ -237,6 +237,10 @@ namespace Skew.Resolving {
         symbol.annotations = annotations.filter(annotation => _resolveAnnotation(annotation, symbol))
       }
 
+      if symbol.kind == .OBJECT_CLASS && symbol.asObjectSymbol.isJavaScriptClass && !symbol.isImported {
+        _log.semanticErrorInvalidAnnotation(symbol.range, "@jsclass", symbol.name)
+      }
+
       # Protected access used to be an annotation. It's now indicated with just
       # a leading underscore.
       if symbol.name.startsWith("_") && !symbol.kind.isLocal {
@@ -1614,6 +1618,16 @@ namespace Skew.Resolving {
       }
       if !isValid {
         return false
+      }
+
+      if value.symbol.fullName == "@jsclass" {
+        if symbol.kind != .OBJECT_CLASS {
+          _log.semanticErrorInvalidAnnotation(value.range, "@jsclass", symbol.name)
+          return false
+        }
+        if test == null || !_recursivelyResolveAsConstant(test) || !test.isFalse {
+          symbol.asObjectSymbol.isJavaScriptClass = true
+        }
       }
 
       # Only store symbols for annotations with the correct arguments for ease of use

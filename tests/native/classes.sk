@@ -1,0 +1,57 @@
+@jsclass
+@import
+class EventTarget {
+  def new
+}
+
+@export
+class NativeEvents : EventTarget {
+  var value = 5
+  var callback fn() int
+  def new(x int) {
+    super
+    value += x
+    callback = => value
+  }
+  def read int { return callback() }
+  def inherited int { return value + 1 }
+}
+
+@export
+class MoreEvents : NativeEvents {
+  var extra = 20
+  def new(x int) { super(x + 2) }
+  def total int { return inherited + extra }
+}
+
+@export
+class DefaultEvents : MoreEvents {}
+
+@import
+@jsclass
+class NativeBase {
+  def new(x int, y string)
+  def verify int
+}
+
+@export
+class Arguments : NativeBase {
+  var value = dynamic.nativeReady()
+  def new(x int) { super(x + 1, "argument") }
+  def read int { return value as int }
+}
+
+@export
+class Ordinary {
+  var value = 3
+}
+
+@import
+class LegacyBase { def new }
+@export
+class Legacy : LegacyBase { def new { super } }
+
+@export
+class OverrideEvents : MoreEvents {
+  over inherited int { return super + 3 }
+}

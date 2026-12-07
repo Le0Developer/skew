@@ -3910,5 +3910,33 @@ def main {
   main();
 })();
 ").js
+
+# Native construction propagates through generated forwarding constructors.
+test("
+@import
+@jsclass
+class Native { def new(value int) }
+@export
+class Direct : Native {
+  var field = 1
+  def new(value int) { super(value) }
+}
+@export
+class Indirect : Direct {}
+", "
+(function(exports) {
+  exports.Direct = class extends Native {
+    constructor(value) {
+      super(value);
+      this.field = 1;
+    }
+  };
+  exports.Indirect = class extends exports.Direct {
+    constructor(value) {
+      super(value);
+    }
+  };
+})(this);
+").js
   }
 }

@@ -809,8 +809,12 @@ namespace Skew {
               if function.comments == null && symbol.comments != null {
                 function.comments = symbol.comments
               }
-              _emitFunction(function)
-              if symbol.baseClass != null || symbol.kind == .OBJECT_CLASS && symbol.extends != null {
+              if symbol.needsJavaScriptClass {
+                _emitNativeClass(symbol, function)
+              } else {
+                _emitFunction(function)
+              }
+              if !symbol.needsJavaScriptClass && (symbol.baseClass != null || symbol.kind == .OBJECT_CLASS && symbol.extends != null) {
                 if !_minify {
                   _emit("\n" + _indent)
                 }
@@ -858,6 +862,70 @@ namespace Skew {
       }
     }
 
+    # Keep methods on the existing prototype emission path so naming, exports,
+    # and globalization behave identically for native and ES5 classes.
+    def _emitNativeClass(object ObjectSymbol, constructor FunctionSymbol) {
+      _emitNewlineBeforeSymbol(object)
+      _emitComments(object.comments)
+      _emit(_indent + (_namespacePrefix == "" && !object.isExported ? "var " : _namespacePrefix) + _mangleName(object) + _space + "=" + _space + "class extends " + _fullName(object.baseClass) + _space + "{" + _newline)
+      _increaseIndent
+      var constructors = object.functions.filter(f => f.kind == .FUNCTION_CONSTRUCTOR)
+      _emit(_indent + "constructor(")
+      if constructors.count == 1 { _emitArgumentList(constructor.arguments) }
+      _emit(")" + _space + "{" + _newline)
+      _increaseIndent
+      if constructors.count == 1 {
+        _emitNativeConstructorBody(constructor, -1)
+      } else {
+        for other in constructors {
+          if other.isPrimaryConstructor { continue }
+          _emit(_indent + "if(arguments[0]===" + _fullName(other) + ")" + _space + "{" + _newline)
+          _increaseIndent
+          _emitNativeConstructorBody(other, 1)
+          _emitSemicolonIfNeeded
+          _emit(_indent + "return;" + _newline)
+          _decreaseIndent
+          _emit(_indent + "}" + _newline)
+        }
+        _emit(_indent + "{" + _newline)
+        _increaseIndent
+        _emitNativeConstructorBody(constructor, 0)
+        _decreaseIndent
+        _emit(_indent + "}" + _newline)
+      }
+      _decreaseIndent
+      _emit(_indent + "}" + _newline)
+      _decreaseIndent
+      _emit(_indent + "}")
+      _emitSemicolonAfterStatement
+      _emitNewlineAfterSymbol(object)
+    }
+
+    def _initializeNativeThis(node Node, alias VariableSymbol) bool {
+      if node == null || node.kind == .LAMBDA { return false }
+      if node.kind == .CALL && node.callValue.kind == .SUPER && node.symbol.kind == .FUNCTION_CONSTRUCTOR {
+        var assignment = Node.createBinary(.ASSIGN, Node.createSymbolReference(alias), Node.createName("this").withType(.DYNAMIC)).withType(.DYNAMIC)
+        node.become(Node.createSequence(node.cloneAndStealChildren, assignment))
+        return true
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _initializeNativeThis(child, alias) { return true }
+      }
+      return false
+    }
+
+    def _emitNativeConstructorBody(constructor FunctionSymbol, offset int) {
+      if offset >= 0 && !constructor.arguments.isEmpty {
+        # Block scope separates names allocated independently for each overload.
+        for i in 0..constructor.arguments.count {
+          _emit(_indent + "let " + _mangleName(constructor.arguments[i]) + _space + "=" + _space + "arguments[\(i + offset)];" + _newline)
+        }
+      }
+      _enclosingFunction = constructor
+      _emitStatements(constructor.block)
+      _enclosingFunction = null
+    }
+
     def _emitArgumentList(arguments List<VariableSymbol>) {
       for argument in arguments {
         if argument != arguments.first {
@@ -875,6 +943,26 @@ namespace Skew {
 
       _emitNewlineBeforeSymbol(symbol)
       _emitComments(symbol.comments)
+
+      if symbol.kind == .FUNCTION_CONSTRUCTOR && !symbol.isPrimaryConstructor && symbol.parent.asObjectSymbol.needsJavaScriptClass {
+        # A factory keeps the established overload name. Derived constructors
+        # pass this factory as a selector to native super(), preserving new.target.
+        _emit(_indent + _fullName(symbol) + _space + "=" + _space + "function(")
+        _emitArgumentList(symbol.arguments)
+        _emit(")" + _space + "{" + _newline)
+        _increaseIndent
+        _emit(_indent + "return new " + _fullName(symbol.parent) + "(" + _fullName(symbol))
+        for argument in symbol.arguments { _emit("," + _space + _mangleName(argument)) }
+        _emit(");" + _newline)
+        _decreaseIndent
+        _emit(_indent + "}")
+        _emitSemicolonAfterStatement
+        _emitNewlineAfterSymbol(symbol)
+        _emitSemicolonIfNeeded
+        _emit(_newline + _indent + _fullName(symbol) + ".prototype" + _space + "=" + _space + _fullName(symbol.parent) + ".prototype")
+        _emitSemicolonAfterStatement
+        return
+      }
 
       var isExpression = _namespacePrefix != "" || symbol.isExported
       var name = _mangleName(symbol.isPrimaryConstructor ? symbol.parent : symbol)
@@ -1363,6 +1451,7 @@ namespace Skew {
         case .CALL {
           var value = node.callValue
           var call = value.kind == .SUPER
+          var nativeSuper = call && node.symbol.kind == .FUNCTION_CONSTRUCTOR && _enclosingFunction.parent.asObjectSymbol.needsJavaScriptClass
           var isKeyword = value.kind == .NAME && value.symbol == null && value.asString in _keywordCallMap
           var parenthesize = isKeyword && Precedence.UNARY_POSTFIX < precedence
           var wrap = value.kind == .LAMBDA && _lambdaMayNeedParentheses(node)
@@ -1384,8 +1473,8 @@ namespace Skew {
             _emitExpression(value.dotTarget, .MEMBER)
             isNew = true
           } else {
-            _emitExpression(value, .UNARY_POSTFIX)
-            if call {
+            if nativeSuper { _emit("super") } else { _emitExpression(value, .UNARY_POSTFIX) }
+            if call && !nativeSuper {
               _emit(".call")
             }
           }
@@ -1398,12 +1487,16 @@ namespace Skew {
           if !isNew || !_mangle || call || value.nextSibling != null || _checkForDotParentOfCall(node) {
             _emit(isKeyword ? " " : "(")
 
-            if call {
+            var hasReceiver = call && !nativeSuper
+            if hasReceiver {
               _emit(_mangleName(_enclosingFunction.this))
+            } else if nativeSuper && !node.symbol.isPrimaryConstructor && !node.symbol.isImported {
+              _emit(_fullName(node.symbol))
+              hasReceiver = true
             }
 
             for child = value.nextSibling; child != null; child = child.nextSibling {
-              if call || child.previousSibling != value {
+              if hasReceiver || child.previousSibling != value {
                 _emit("," + _space)
                 _maybeEmitMinifedNewline
               }
@@ -1654,7 +1747,7 @@ namespace Skew {
       _allocateNamingGroupIndex(symbol)
 
       # Subclasses need the extension stub
-      if !symbol.isImported && (symbol.baseClass != null || symbol.kind == .OBJECT_CLASS && symbol.extends != null) {
+      if !symbol.isImported && !symbol.needsJavaScriptClass && (symbol.baseClass != null || symbol.kind == .OBJECT_CLASS && symbol.extends != null) {
         _specialVariable(.EXTENDS)
         _specialVariable(.CREATE)
       }
@@ -1689,6 +1782,13 @@ namespace Skew {
           if block != null {
             this.kind = .VARIABLE_LOCAL
             this.value = Node.createName("this").withType(.DYNAMIC)
+            # Argument shuffling may introduce declarations and assignments
+            # before super(). Initialize the capture at the actual call site.
+            if function.kind == .FUNCTION_CONSTRUCTOR && symbol.needsJavaScriptClass {
+              this.value = null
+              var initialized = _initializeNativeThis(block, this)
+              assert(initialized)
+            }
             var variable = Node.createVariable(this)
             var merged = false
 
@@ -1710,7 +1810,8 @@ namespace Skew {
             }
 
             if !merged {
-              block.prependChild(Node.createVariables.appendChild(variable))
+              var declaration = Node.createVariables.appendChild(variable)
+              block.prependChild(declaration)
             }
           }
         } else if this != null {

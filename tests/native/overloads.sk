@@ -1,0 +1,23 @@
+@import
+@jsclass
+class EventTarget { def new }
+
+class Overloaded : EventTarget {
+  var value = 5
+  def new(x int) { super
+    value += x }
+  def new(x string) { super
+    value += x.count }
+  def read int { return value }
+}
+
+@export
+class FromOverload : Overloaded {
+  def new { super("abc") }
+  def result int { return read }
+}
+
+@export
+def overloadResult int {
+  return Overloaded.new(10).read + Overloaded.new("hello").read
+}

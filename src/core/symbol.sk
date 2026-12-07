@@ -325,6 +325,13 @@ namespace Skew {
   }
 
   class ObjectSymbol : Symbol {
+    # Imported JavaScript constructors that require native construction.
+    var isJavaScriptClass = false
+
+    def needsJavaScriptClass bool {
+      return isJavaScriptClass || baseClass != null && baseClass.needsJavaScriptClass
+    }
+
     var extends Node = null
     var implements List<Node> = null
     var mixins List<Node> = null

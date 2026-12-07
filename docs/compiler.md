@@ -45,3 +45,27 @@ Once all symbols and scopes are prepared, type checking is done using a single t
 To prevent cycles, symbol resolution is separated into an initialization phase and a resolution phase. The initialization phase resolves just enough to know the type of the symbol while the resolution phase fully resolves the symbol's contents. Using a symbol requires initializing it but not resolving it. Cycles are detected by giving each symbol three states: uninitialized, initializing, and initialized. Encountering an initializing symbol is an error. These rules ensure that `class Foo { var foo Foo }` is valid but `class Foo : Foo {}` is an error.
 
 Limited type inference is performed using type context propagation. A type hint can optionally be provided during expression resolution and will be used to provide missing information if available. For example, type context from the variable type in `var foo List<double> = [0]` ensures that the list literal contains doubles instead of ints.
+
+## Native JavaScript constructors
+
+The built-in `@jsclass` annotation is resolved only on imported classes. Its
+marker is stored on `ObjectSymbol`; `needsJavaScriptClass` walks the base chain,
+so imported declarations do not implicitly enable native construction. Annotation
+order does not matter: import validation happens after all annotations on the
+class have been processed.
+
+Constructor resolution already inserts instance initializers after the first
+`super` statement and generates forwarding default constructors. Globalization
+continues to process methods normally and leaves constructors intact. The
+JavaScript emitter uses native class expressions only for marked descendants;
+methods, fields, exports, naming groups, and prototype caches use their existing
+paths. Captured `this` aliases are declared without an initializer and assigned at the
+actual `super` call, including when argument shuffling inserts temporaries before
+it or release peepholes merge it with subsequent expressions.
+
+Overloaded native constructors share one native constructor. Secondary constructor
+factories retain their existing emitted names and prototype, and select their
+body with a factory identity argument. A derived call to a secondary constructor
+uses native `super(factory, ...)`, preserving the derived `new.target` and native
+allocation. The primary constructor retains its ordinary external argument list.
+No runtime construction shim or feature detection is needed.

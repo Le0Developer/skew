@@ -1,0 +1,22 @@
+@import
+@jsclass
+class EventTarget { def new }
+class Pair : EventTarget {
+  var first int
+  var second int
+  def new(x int, y int) {
+    super
+    first = x
+    second = y
+  }
+  def read int { return first * 100 + second }
+}
+@export
+class Shuffled : Pair {
+  var callback fn() int
+  def new {
+    super(dynamic.next() as int, dynamic.next() as int)
+    callback = => read
+  }
+  def readPair int { return callback() }
+}
