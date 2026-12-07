@@ -1,0 +1,212 @@
+namespace Skew.Obfuscating.IntegerEncoding {
+  class Encoding {
+    const _context PassContext
+    const _inventory NameInventory
+    const _keys IntMap<int> = {}
+    var _decoder FunctionSymbol = null
+
+    def run {
+      _collect(_context.global, false)
+      _object(_context.global)
+    }
+
+    def _collect(object ObjectSymbol, external bool) {
+      external = external || object.isImportedOrExported
+      for child in object.objects { _collect(child, external) }
+      if external { return }
+      for field in object.variables {
+        if field.kind == .VARIABLE_INSTANCE && field.resolvedType == _context.cache.intType &&
+          !field.isImportedOrExported && (field.isAutomaticallyGenerated || (!field.isRenamed && !field.shouldKeepnames)) {
+          _keys[field.id] = 1 + (Math.random * 1073741823) as int
+        }
+      }
+    }
+
+    def _xor(value Node, key int) Node {
+      return Node.createBinary(.BITWISE_XOR, value, _context.cache.createInt(key)).withType(_context.cache.intType)
+    }
+
+    def _decode(value Node, key int) Node {
+      if !(_context.options.target is JavaScriptTarget) && !(_context.options.target is TypeScriptTarget) { return _xor(value, key) }
+      if _decoder == null {
+        var owner = _context.global
+        _decoder = FunctionSymbol.new(.FUNCTION_GLOBAL, _inventory.fresh(false))
+        _decoder.parent = owner
+        _decoder.scope = FunctionScope.new(owner.scope, _decoder)
+        _decoder.state = .INITIALIZED
+        _decoder.flags |= .IS_AUTOMATICALLY_GENERATED | .IS_INLINING_PREVENTED
+        _decoder.resolvedType = Type.new(.SYMBOL, _decoder)
+        _decoder.resolvedType.returnType = _context.cache.intType
+        _decoder.returnType = Node.createType(_context.cache.intType)
+        for name in ["a", "b"] {
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, name)
+          argument.initializeWithType(_context.cache.intType)
+          argument.scope = _decoder.scope
+          _decoder.scope.reserveName(name, argument)
+          _decoder.arguments.append(argument)
+        }
+        _decoder.resolvedType.argumentTypes = [_context.cache.intType, _context.cache.intType]
+        _decoder.argumentOnlyType = _context.cache.createLambdaType(_decoder.resolvedType.argumentTypes, null)
+        var raw = Node.createSymbolReference(_decoder.arguments[0])
+        # JS uses loose equality for these statically typed operands. Preserve
+        # the absent field value observed by virtual calls from base constructors.
+        var absent = Node.createBinary(.EQUAL, raw.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType)
+        var decoded = Node.createBinary(.BITWISE_XOR, raw.clone, Node.createSymbolReference(_decoder.arguments[1])).withType(_context.cache.intType)
+        _decoder.block = Node.createBlock.appendChild(Node.createReturn(Node.createHook(absent, raw, decoded).withType(_context.cache.intType)))
+        owner.functions.append(_decoder)
+      }
+      return Node.createSymbolCall(_decoder).appendChild(value).appendChild(_context.cache.createInt(key))
+    }
+
+    def _object(object ObjectSymbol) {
+      for child in object.objects { _object(child) }
+      for function in object.functions.clone {
+        if function.block != null { _visit(function.block, function.scope, function) }
+      }
+      for field in object.variables {
+        if field.value != null { _visit(field.value, field.scope, field.parent) }
+        if field.id in _keys {
+          field.value = _xor(field.value != null ? field.value : _context.cache.createInt(0), _keys[field.id])
+        }
+      }
+    }
+
+    def _visit(node Node, scope Scope, parent Symbol) {
+      if node.kind == .LAMBDA {
+        parent = node.symbol
+        scope = parent.scope
+      }
+      if _context.options.target is CPlusPlusTarget && node.kind == .CALL && node.callValue.kind == .SUPER && parent.kind == .FUNCTION_CONSTRUCTOR {
+        for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+          if _mutates(argument) { _initializer(argument, parent.asFunctionSymbol) }
+          else { _visit(argument, scope, parent) }
+        }
+        return
+      }
+      # Handle lvalues before descending so the physical storage access stays raw.
+      if node.kind.isUnaryAssign || node.kind.isBinaryAssign {
+        var target = node.firstChild
+        if target.symbol != null && target.symbol.id in _keys {
+          if target.kind == .DOT { _visit(target.dotTarget, scope, parent) }
+          if node.kind.isBinaryAssign { _visit(node.binaryRight, scope, parent) }
+          _write(node, _keys[target.symbol.id], scope, parent)
+          return
+        }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, scope, parent) }
+      if (node.kind == .DOT || node.kind == .NAME) && node.symbol != null && node.symbol.id in _keys {
+        node.become(_decode(node.cloneAndStealChildren, _keys[node.symbol.id]))
+      }
+    }
+
+    def _mutates(node Node) bool {
+      if node.kind == .LAMBDA { return false }
+      if node.kind.isAssign && node.firstChild.symbol != null && node.firstChild.symbol.id in _keys { return true }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _mutates(child) { return true }
+      }
+      return false
+    }
+
+    def _substitute(node Node, symbols IntMap<Symbol>) {
+      if node.symbol != null { node.symbol = symbols.get(node.symbol.id, node.symbol) }
+      for child = node.firstChild; child != null; child = child.nextSibling { _substitute(child, symbols) }
+    }
+
+    # C++ base initializer expressions cannot use locals declared in the body.
+    def _initializer(node Node, enclosing FunctionSymbol) {
+      var owner = enclosing.parent.asObjectSymbol
+      var helper = FunctionSymbol.new(.FUNCTION_GLOBAL, owner.scope.generateName("a"))
+      helper.parent = owner
+      helper.scope = FunctionScope.new(owner.scope, helper)
+      helper.state = .INITIALIZED
+      helper.resolvedType = Type.new(.SYMBOL, helper)
+      helper.resolvedType.returnType = node.resolvedType
+      helper.returnType = Node.createType(node.resolvedType)
+      var symbols IntMap<Symbol> = {}
+      var arguments List<Node> = []
+      for argument in enclosing.arguments {
+        var copy = argument.clone
+        copy.flags |= .IS_CPP_REFERENCE_ARGUMENT
+        copy.scope = helper.scope
+        helper.scope.reserveName(copy.name, copy)
+        helper.arguments.append(copy)
+        symbols[argument.id] = copy
+        arguments.append(Node.createSymbolReference(argument))
+      }
+      helper.resolvedType.argumentTypes = helper.arguments.map<Type>(argument => argument.resolvedType)
+      helper.argumentOnlyType = _context.cache.createLambdaType(helper.resolvedType.argumentTypes, null)
+      var value = node.cloneAndStealChildren
+      _substitute(value, symbols)
+      helper.block = Node.createBlock.appendChild(Node.createReturn(value))
+      owner.functions.append(helper)
+      _inventory.remember(helper)
+      _visit(helper.block, helper.scope, helper)
+      var call = Node.createSymbolCall(helper)
+      for argument in arguments { call.appendChild(argument) }
+      node.become(call)
+    }
+
+    def _local(value Node, lambda FunctionSymbol) Node {
+      var variable = VariableSymbol.new(.VARIABLE_LOCAL, lambda.scope.generateName("a"))
+      variable.initializeWithType(value.resolvedType)
+      variable.scope = lambda.scope
+      variable.value = value
+      lambda.block.appendChild(Node.createVariables.appendChild(Node.createVariable(variable)))
+      return Node.createSymbolReference(variable)
+    }
+
+    def _write(node Node, key int, scope Scope, parent Symbol) {
+      var lambda = FunctionSymbol.new(.FUNCTION_LOCAL, "a")
+      lambda.scope = FunctionScope.new(scope, lambda)
+      lambda.parent = parent
+      lambda.state = .INITIALIZED
+      lambda.block = Node.createBlock
+      lambda.resolvedType = Type.new(.SYMBOL, lambda)
+      lambda.resolvedType.argumentTypes = []
+      lambda.resolvedType.returnType = _context.cache.intType
+      lambda.returnType = Node.createType(_context.cache.intType)
+      var kind = node.kind
+      var target = node.firstChild.remove
+      if target.kind == .DOT {
+        var receiver = target.dotTarget.remove
+        target.prependChild(_local(receiver, lambda))
+      }
+      var old Node = null
+      if kind != .ASSIGN { old = _local(_decode(target.clone, key), lambda) }
+      var value = kind.isUnaryAssign ? _context.cache.createInt(1) : node.firstChild.remove
+      if kind != .ASSIGN { value = Node.createBinary(operatorInfo[kind].assignKind, old.clone, value).withType(_context.cache.intType) }
+      # A typed local retains the language's integer truncation before encoding.
+      var saved = _local(value, lambda)
+      lambda.block.appendChild(Node.createExpression(Node.createBinary(.ASSIGN, target, _xor(saved.clone, key)).withType(_context.cache.intType)))
+      lambda.block.appendChild(Node.createReturn(kind.isUnaryPostfix ? old : saved))
+      if parent.kind.isFunction && !(_context.options.target is CSharpTarget) {
+        var sequence = Node.createSequence.withType(_context.cache.intType)
+        var declarations = Node.createVariables
+        while lambda.block.hasChildren {
+          var statement = lambda.block.firstChild.remove
+          if statement.kind == .VARIABLES {
+            while statement.hasChildren {
+              var declaration = statement.firstChild.remove
+              var variable = declaration.symbol.asVariableSymbol
+              var initial = declaration.variableValue.remove
+              variable.value = null
+              variable.scope = scope
+              variable.name = scope.generateName("a")
+              declarations.appendChild(declaration)
+              sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), initial).withType(variable.resolvedType))
+            }
+          } else if statement.kind == .EXPRESSION { sequence.appendChild(statement.expressionValue.remove) }
+          else { sequence.appendChild(statement.returnValue.remove) }
+        }
+        var function = parent.asFunctionSymbol
+        var first = function.block.firstChild
+        if first != null && first.isSuperCallStatement { function.block.insertChildAfter(first, declarations) }
+        else { function.block.prependChild(declarations) }
+        node.become(sequence)
+      } else {
+        node.become(Node.createCall(Node.createLambda(lambda).withType(_context.cache.createLambdaType([], _context.cache.intType))).withType(_context.cache.intType))
+      }
+    }
+  }
+}

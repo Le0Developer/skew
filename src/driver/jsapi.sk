@@ -57,6 +57,11 @@ namespace Skew.API {
     options.foldAllConstants = !!args.foldAllConstants || release
     options.globalizeAllFunctions = !!args.globalizeAllFunctions || release
     options.inlineAllFunctions = !!args.inlineAllFunctions || release
+    var obfuscate = !!args.obfuscate
+    options.shuffleArgumentOrder = dynamic.typeof(args.shuffleArgumentOrder) == "undefined" ? obfuscate : !!args.shuffleArgumentOrder
+    options.scrambleObjectLayout = dynamic.typeof(args.scrambleObjectLayout) == "undefined" ? obfuscate : !!args.scrambleObjectLayout
+    options.encodeIntegers = dynamic.typeof(args.encodeIntegers) == "undefined" ? obfuscate : !!args.encodeIntegers
+    options.obfuscateVirtualMethods = dynamic.typeof(args.obfuscateVirtualMethods) == "undefined" ? obfuscate : !!args.obfuscateVirtualMethods
     options.jsMangle = !!args.jsMangle || release
     options.jsMinify = !!args.jsMinify || release
     options.jsSourceMap = !!args.jsSourceMap

@@ -1,0 +1,21 @@
+namespace Skew.Obfuscating {
+  def run(context PassContext) {
+    var options = context.options
+    var layout = options.obfuscate || options.scrambleObjectLayout
+    var integers = options.obfuscate || options.encodeIntegers
+    var virtual = options.obfuscate || options.obfuscateVirtualMethods
+    var shuffle = options.obfuscate || options.shuffleArgumentOrder
+    var names = layout || integers || virtual ? NameInventory.new(context.global) : null
+
+    # Layout construction must precede encoding physical integer storage.
+    # Subsequent passes reuse the names instead of rescanning every body.
+    if layout { Layout.Context.new(context, names).run }
+    if integers { IntegerEncoding.Encoding.new(context, names).run }
+    if virtual || shuffle {
+      var families = FunctionInventory.new(context.global)
+      var types = TypeInventory.new
+      var conventions = virtual ? VirtualConventions.Context.new(context, names, families, types) : null
+      Context.new(context, families, types, conventions, shuffle).run
+    }
+  }
+}

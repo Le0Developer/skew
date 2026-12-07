@@ -1,0 +1,1141 @@
+namespace Skew.Tests {
+  def testObfuscate {
+
+# Exported signatures retain their argument order.
+var arguments = "
+def combine(a int, b int, c int) int { return a * 100 + b * 10 + c }
+@export
+def publicCall(a int, b int, c int) int { return combine(a, b, c) }
+@entry
+def main { dynamic.result(combine(1, 2, 3)) }
+"
+executionTest(arguments, "
+123
+")
+executionTest(arguments, "
+123
+").obfuscate
+
+# Shuffled calls preserve side effects, overrides, generics and arrows.
+var sideEffects = "
+var events = \"\"
+def mark(n int) int { events += n.toString
+return n }
+def combine(a int, b int, c int) int { return a * 100 + b * 10 + c }
+var initial = combine(mark(1), mark(2), mark(3))
+interface I { def value(a int, b int, c int) int }
+interface J { def value(a int, b int, c int) int }
+class Base {
+  var offset int
+  def new(a int, b int, c int) { offset = combine(a, b, c) }
+  def value(a int, b int, c int) int { return offset + combine(a, b, c) }
+}
+class AutoBase { var a int
+var b string }
+class AutoChild : AutoBase { var c int }
+class Child : Base :: I, J {
+  def new(a int, b int, c int) { super(a, b, c) }
+  over value(a int, b int, c int) int { return super(a, b, c) + 1 }
+}
+def receiver Child { events += \"r\"
+return Child.new(0, 0, 0) }
+def first<T>(a T, b int, c string) T { return a }
+def recurse(a int, b int, c int) int {
+  return a == 0 ? b * 10 + c : recurse(a - 1, b + 1, c + 1)
+}
+@entry
+def main {
+  var automatic = AutoChild.new(7, \"eight\", 9)
+  dynamic.result(automatic.a)
+  dynamic.result(automatic.b)
+  dynamic.result(automatic.c)
+  dynamic.result(initial)
+  dynamic.result(events)
+  events = \"\"
+  dynamic.result(combine(mark(1), mark(2), mark(3)))
+  dynamic.result(events)
+  events = \"\"
+  dynamic.result(receiver.value(mark(1), mark(2), mark(3)))
+  dynamic.result(events)
+  var child = Child.new(1, 2, 3)
+  var base Base = child
+  var i I = child
+  var j J = child
+  dynamic.result(base.value(3, 2, 1))
+  dynamic.result(i.value(3, 2, 1))
+  dynamic.result(j.value(3, 2, 1))
+  var arrow = (a int, b int, c int) => combine(a, b, c)
+  dynamic.result(arrow(1, 2, 3))
+  dynamic.result(first<string>(\"generic\", 2, \"three\"))
+  dynamic.result(recurse(2, 3, 4))
+}
+"
+executionTest(sideEffects, "
+7
+eight
+9
+123
+123
+123
+123
+124
+r123
+445
+445
+445
+123
+generic
+56
+")
+executionTest(sideEffects, "
+7
+eight
+9
+123
+123
+123
+123
+124
+r123
+445
+445
+445
+123
+generic
+56
+").obfuscate
+executionTest(sideEffects, "
+7
+eight
+9
+123
+123
+123
+123
+124
+r123
+445
+445
+445
+123
+generic
+56
+").obfuscate.release
+
+# Randomized calls retain every argument value.
+var manyArguments = "
+def many(a int, b int, c int, d int, e int, f int, g int, h int, i int, j int) int { return a }
+@entry
+def main { dynamic.result(many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)) }
+"
+executionTest(manyArguments, "
+1
+").obfuscate
+
+# Fields move into typed storage.
+var layout = "
+class Pair { var left int
+var right int
+def sum int { return left + right } }
+@entry
+def main { var p = Pair.new(3, 4)
+p.left += 2
+dynamic.result(p.sum) }
+"
+executionTest(layout, "
+9
+").scrambleObjectLayout
+
+# Base-constructor callbacks can access derived generic fields.
+var earlyLayout = "
+class LayoutEarlyBase {
+  var first int
+  def new { dynamic.result(read) }
+  def read int { return first }
+}
+class LayoutEarlyChild : LayoutEarlyBase {
+  var second int
+  var untouched int
+  def new { super
+second = 3 }
+  over read int { second = 5
+return second }
+}
+class LayoutEarlyGenericBase {
+  var source string
+  def new(value string) { source = value
+touch }
+  def touch {}
+}
+class LayoutEarlyGenericChild<T> : LayoutEarlyGenericBase {
+  var saved T
+  def new(value string) { super(value) }
+  over touch { saved = source as dynamic }
+}
+@entry
+def main {
+  var value = LayoutEarlyChild.new
+  dynamic.result(value.read)
+  dynamic.result(LayoutEarlyGenericChild<string>.new(\"kept\").saved)
+}
+"
+executionTest(earlyLayout, "
+5
+5
+kept
+").scrambleObjectLayout
+executionTest(earlyLayout, "
+5
+5
+kept
+").scrambleObjectLayout.release
+executionTest(earlyLayout, "
+5
+5
+kept
+").obfuscate
+executionTest(earlyLayout, "
+5
+5
+kept
+").obfuscate.release
+
+# Generated type names avoid lexical and generic parameters.
+var typeNames = "
+class LayoutShadow {
+  var x int
+  def new(A int, B int, C int, D int, E int, F int, G int, H int) { x = A+B+C+D+E+F+G+H }
+}
+class LayoutGenericShadow<I> { var item I }
+@entry
+def main {
+  var J = LayoutShadow.new(1,2,3,4,5,6,7,8)
+  var lambda = (K int) => K + J.x
+  dynamic.result(lambda(4))
+  dynamic.result(LayoutGenericShadow<string>.new(\"typed\").item)
+}
+"
+executionTest(typeNames, "
+40
+typed
+").scrambleObjectLayout
+executionTest(typeNames, "
+40
+typed
+").scrambleObjectLayout.release
+executionTest(typeNames, "
+40
+typed
+").obfuscate
+executionTest(typeNames, "
+40
+typed
+").obfuscate.release
+
+# Storage preserves initialization order and generic field types.
+var initializers = "
+var events = \"\"
+def mark(n int) int { events += n.toString
+return n }
+class Base { var a = mark(1)
+var b int
+def new(n int) { b = n } }
+class Child : Base { var c = mark(2)
+var d int
+def new(n int) { super(n)
+d = mark(3) } }
+class LayoutBox<T> { var value T
+var count int
+def get T { return value } }
+class Other { var x int
+var y int }
+@entry
+def main {
+  var c = Child.new(4)
+  dynamic.result(events)
+  dynamic.result(c.a + c.b + c.c + c.d)
+  var b = LayoutBox<string>.new(\"typed\", 5)
+  dynamic.result(b.get)
+  dynamic.result(b.count)
+  var o = Other.new(6, 7)
+  dynamic.result(o.x + o.y)
+}
+"
+executionTest(initializers, "
+123
+10
+typed
+5
+13
+").scrambleObjectLayout
+executionTest(initializers, "
+123
+10
+typed
+5
+13
+").scrambleObjectLayout.release
+
+# Unrelated layouts reuse short properties while protecting public fields.
+var publicFields = "
+class LayoutABI {
+  @export
+  var stable int
+  var hidden int
+}
+class LayoutDerived : LayoutABI { var a int
+var b int }
+class Unrelated { var x int
+var y int }
+@export
+class LayoutPublic { var visible int }
+class LayoutPinned {
+  @rename(\"a\")
+  var pinned int
+  var internal int
+}
+@entry
+def main {
+  var p = LayoutDerived.new(3, 4, 5, 6)
+  dynamic.result(p.stable)
+  dynamic.result(p.hidden)
+  dynamic.result(p.a)
+  dynamic.result(p.b)
+  dynamic.result(LayoutPublic.new(7).visible)
+  var u = Unrelated.new(8, 9)
+  dynamic.result(u.x + u.y)
+  var pinned = LayoutPinned.new(10, 11)
+  dynamic.result(pinned.pinned + pinned.internal)
+}
+"
+executionTest(publicFields, "
+3
+4
+5
+6
+7
+17
+21
+").scrambleObjectLayout
+executionTest(publicFields, "
+3
+4
+5
+6
+7
+17
+21
+").scrambleObjectLayout.release
+
+# Encoded writes preserve receivers, RHS order and expression values.
+var encodedWrites = "
+class Counter { var n int = 17 }
+var c = Counter.new
+var events = \"\"
+def receiver Counter { events += \"r\"
+return c }
+def rhs int { events += \"v\"
+return 3 }
+@entry
+def main {
+  dynamic.result(c.n)
+  dynamic.result(receiver.n += rhs)
+  dynamic.result(events)
+  dynamic.result(c.n++)
+  dynamic.result(++c.n)
+  dynamic.result(c.n = 41)
+  dynamic.result(c.n ^= 7)
+  dynamic.result(c.n)
+}
+"
+executionTest(encodedWrites, "
+17
+20
+rv
+20
+22
+41
+46
+46
+").encodeIntegers
+
+# Encoded operators retain signed integer behavior.
+var integerOperators = "
+class Auto { var n int }
+class Base { var n int = 5 }
+class Child : Base { var m int = 7
+def new { super } }
+@entry
+def main {
+  var a = Auto.new(2147483647)
+  dynamic.result(a.n++)
+  dynamic.result(a.n)
+  dynamic.result(--a.n)
+  a.n = 23
+  a.n *= 3
+  a.n /= 2
+  a.n %= 9
+  a.n <<= 2
+  a.n >>= 1
+  a.n |= 3
+  a.n &= 7
+  dynamic.result(a.n)
+  var f = => a.n += 4
+  dynamic.result(f())
+  var child = Child.new
+  dynamic.result(child.n + child.m)
+}
+"
+executionTest(integerOperators, "
+2147483647
+-2147483648
+2147483647
+7
+11
+12
+").encodeIntegers
+
+# Null receivers retain assignment exception timing.
+var nullWrites = "
+class Counter { var n int = 0 }
+var c Counter = null
+var events = \"\"
+def rhs int { events += \"v\"
+return 3 }
+@entry
+def main {
+  try { c.n += rhs } catch e dynamic {}
+  dynamic.result(events)
+  try { c.n = rhs } catch e dynamic {}
+  dynamic.result(events)
+}
+"
+executionTest(nullWrites, "
+v
+").encodeIntegers
+
+# Early constructor reads preserve absent integer values.
+var earlyIntegers = "
+var events = \"\"
+class Base {
+  def new { dynamic.result(read)
+dynamic.result(update)
+dynamic.result(events) }
+  def read int { return 0 }
+  def update int { return 0 }
+}
+class Child : Base {
+  var n int
+  def new { super
+n = 3 }
+  over read int { return receiver.n }
+  over update int { return receiver.n += rhs }
+  def receiver Child { events += \"r\"
+return self }
+  def rhs int { events += \"v\"
+return 2 }
+  def parameter(a int, zz int) int { return n + a + zz }
+}
+@entry
+def main { var c = Child.new
+dynamic.result(c.n)
+dynamic.result(c.parameter(4, 5)) }
+"
+executionTest(earlyIntegers, "
+undefined
+0
+rrv
+3
+12
+")
+executionTest(earlyIntegers, "
+undefined
+0
+rrv
+3
+12
+").encodeIntegers
+executionTest(earlyIntegers, "
+undefined
+0
+rrv
+3
+12
+").encodeIntegers.release
+executionTest(earlyIntegers, "
+undefined
+0
+rrv
+3
+12
+").obfuscate
+executionTest(earlyIntegers, "
+undefined
+0
+rrv
+3
+12
+").obfuscate.release
+
+# Encoded fields work with generic inheritance and base arguments.
+var nativeIntegers = "
+class Counter { var n int = 17 }
+class Base { var n int
+def new(n int) { self.n = n } }
+class Child<T> : Base {
+  var m int = 7
+  var value T
+  def new(c Counter, value T) { super(c.n += 3)
+self.value = value
+m += 2 }
+  def add int { return m += n }
+}
+@export
+def exercise int { var c = Counter.new
+var child = Child<int>.new(c, 10)
+return child.add + c.n }
+@entry
+def main { dynamic.result(exercise) }
+"
+executionTest(nativeIntegers, "
+49
+").encodeIntegers
+
+# Shared interfaces and overrides use one calling convention.
+var virtualFamilies = "
+interface I { def value(a int) int }
+interface J { def value(a int) int }
+class Base { def value(a int) int { return a + 1 } }
+class Child : Base :: I, J {
+  over value(a int) int {
+    var f = (b int) => b + 3
+    return super(a) + f(a)
+  }
+}
+@entry
+def main {
+  var child = Child.new
+  var base Base = child
+  var i I = child
+  var j J = child
+  dynamic.result(base.value(5))
+  dynamic.result(i.value(6))
+  dynamic.result(j.value(7))
+}
+"
+executionTest(virtualFamilies, "
+14
+16
+18
+").obfuscateVirtualMethods
+
+# Generic interfaces and externally visible overrides remain consistent.
+var genericInterfaces = "
+interface Generic<T> { def value(a T) int }
+class GenericImpl<T> :: Generic<T> { def value(a T) int { return 7 } }
+@export
+class PublicBase { def value(a int) int { return a + 2 } }
+class PublicChild : PublicBase { over value(a int) int { return super(a) + 1 } }
+@entry
+def main {
+  var x Generic<int> = GenericImpl<int>.new
+  var f = (a int) => x.value(a)
+  dynamic.result(f(10))
+  dynamic.result(PublicChild.new.value(10))
+}
+"
+executionTest(genericInterfaces, "
+7
+13
+").obfuscateVirtualMethods
+
+# Exported virtual families retain their signature.
+var exportedVirtual = "
+class A { @export
+def value(a int) int { return a } }
+class B : A { over value(a int) int { return super(a) + 1 } }
+@entry
+def main { dynamic.result(B.new.value(2)) }
+"
+executionTest(exportedVirtual, "
+3
+").obfuscateVirtualMethods
+
+# Virtual result encoding preserves absent constructor fields.
+var earlyReturns = "
+var calls = 0
+class EarlyBase {
+  def new { dynamic.result(value) }
+  def value int { return 0 }
+}
+class EarlyChild : EarlyBase {
+  var n int
+  def new { super
+n = 7 }
+  over value int { calls++
+return n }
+}
+@entry
+def main {
+  var child = EarlyChild.new
+  dynamic.result(child.value)
+  dynamic.result(calls)
+}
+"
+executionTest(earlyReturns, "
+undefined
+7
+2
+").obfuscateVirtualMethods
+executionTest(earlyReturns, "
+undefined
+7
+2
+").obfuscateVirtualMethods.release
+executionTest(earlyReturns, "
+undefined
+7
+2
+").obfuscate
+executionTest(earlyReturns, "
+undefined
+7
+2
+").obfuscate.release
+
+# Generic return declarations share one convention.
+var genericReturns = "
+interface GenericReturn<T> { def value T }
+class ConcreteReturn :: GenericReturn<int> { def value int { return 7 } }
+@entry
+def main {
+  var concrete = ConcreteReturn.new
+  var generic GenericReturn<int> = concrete
+  var direct = => concrete.value
+  var indirect = => generic.value
+  dynamic.result(concrete.value)
+  dynamic.result(generic.value)
+  dynamic.result(direct())
+  dynamic.result(indirect())
+}
+"
+executionTest(genericReturns, "
+7
+7
+7
+7
+").obfuscateVirtualMethods
+executionTest(genericReturns, "
+7
+7
+7
+7
+").obfuscateVirtualMethods.release
+executionTest(genericReturns, "
+7
+7
+7
+7
+").obfuscate
+executionTest(genericReturns, "
+7
+7
+7
+7
+").obfuscate.release
+
+# All flags compose with generics, callbacks and mutations.
+var combined = "
+var events = \"\"
+interface Operation { def apply(delta int) int }
+class Store {
+  var item string
+  var count int
+  def new(value string, start int) { item = value
+count = start }
+  def apply(delta int) int { count += delta
+return count }
+}
+class Special : Store :: Operation {
+  var extra = 2
+  def new(value string, start int) { super(value, start) }
+  over apply(delta int) int {
+    var f = (a int) => a + 1
+    return super(delta) + f(extra)
+  }
+}
+class CombinedBox<T> {
+  var item T
+  var count int
+  def update(delta int) T { count += delta
+return item }
+}
+var box = CombinedBox<string>.new(\"generic\", 7)
+var object = Special.new(\"typed\", 5)
+def receiver Special { events += \"r\"
+return object }
+def rhs int { events += \"v\"
+return 3 }
+@entry
+def main {
+  dynamic.result(box.update(1))
+  dynamic.result(box.count)
+  dynamic.result(object.item)
+  var op Operation = object
+  dynamic.result(receiver.apply(rhs))
+  dynamic.result(events)
+  dynamic.result(op.apply(2))
+  dynamic.result(object.count = object.count++ + object.count)
+  var callback = (a int, b int) => op.apply(a) + b
+  dynamic.result(callback(1, 2))
+  dynamic.result(object.count)
+}
+"
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+")
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").shuffleArgumentOrder
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").scrambleObjectLayout
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").encodeIntegers
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").obfuscateVirtualMethods
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").shuffleArgumentOrder.scrambleObjectLayout.encodeIntegers.obfuscateVirtualMethods
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").obfuscate
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").obfuscate.release
+executionTest(combined, "
+generic
+8
+typed
+11
+rv
+13
+21
+27
+22
+").shuffleArgumentOrder.scrambleObjectLayout.obfuscateVirtualMethods
+
+# Generated helpers respect explicit rename aliases.
+var aliases = "
+@rename(\"a\")
+def alias0 int { return 0 }
+@rename(\"b\")
+def alias1 int { return 1 }
+@rename(\"c\")
+def alias2 int { return 2 }
+@rename(\"d\")
+def alias3 int { return 3 }
+@rename(\"e\")
+def alias4 int { return 4 }
+@rename(\"f\")
+def alias5 int { return 5 }
+@rename(\"g\")
+def alias6 int { return 6 }
+@rename(\"h\")
+def alias7 int { return 7 }
+@rename(\"i\")
+def alias8 int { return 8 }
+@rename(\"j\")
+def alias9 int { return 9 }
+@rename(\"k\")
+def alias10 int { return 10 }
+@rename(\"l\")
+def alias11 int { return 11 }
+@rename(\"m\")
+def alias12 int { return 12 }
+@rename(\"n\")
+def alias13 int { return 13 }
+@rename(\"o\")
+def alias14 int { return 14 }
+@rename(\"p\")
+def alias15 int { return 15 }
+@rename(\"q\")
+def alias16 int { return 16 }
+@rename(\"r\")
+def alias17 int { return 17 }
+@rename(\"s\")
+def alias18 int { return 18 }
+@rename(\"t\")
+def alias19 int { return 19 }
+@rename(\"u\")
+def alias20 int { return 20 }
+@rename(\"v\")
+def alias21 int { return 21 }
+@rename(\"w\")
+def alias22 int { return 22 }
+@rename(\"x\")
+def alias23 int { return 23 }
+@rename(\"y\")
+def alias24 int { return 24 }
+@rename(\"z\")
+def alias25 int { return 25 }
+interface AliasOperation { def value int }
+class AliasItem :: AliasOperation { var stored = 17
+def value int { return stored } }
+@entry
+def main { var item = AliasItem.new
+dynamic.result(item.value)
+dynamic.result(alias0 + alias1 + alias2 + alias3 + alias4 + alias5 + alias6 + alias7 + alias8 + alias9 + alias10 + alias11 + alias12 + alias13 + alias14 + alias15 + alias16 + alias17 + alias18 + alias19 + alias20 + alias21 + alias22 + alias23 + alias24 + alias25) }
+"
+executionTest(aliases, "
+17
+325
+").encodeIntegers
+executionTest(aliases, "
+17
+325
+").obfuscateVirtualMethods
+executionTest(aliases, "
+17
+325
+").obfuscate
+
+# Pinned fields retain their public representation.
+var pinned = "
+class Pinned {
+  @rename(\"a\")
+  var pinned int
+  var internal int
+}
+@entry
+def main {
+  var value = Pinned.new(10, 11)
+  var external = value as dynamic
+  dynamic.result(external.a)
+  dynamic.result(value.internal)
+}
+"
+executionTest(pinned, "
+10
+11
+").scrambleObjectLayout
+executionTest(pinned, "
+10
+11
+").encodeIntegers
+executionTest(pinned, "
+10
+11
+").obfuscate
+executionTest(pinned, "
+10
+11
+").obfuscate.release
+
+# Native constructor regressions execute through generated JavaScript.
+var constructors = "
+var events = 0
+def mark(n int) int { events = events * 10 + n
+return n }
+def combine(a int, b int, c int) int { return a * 100 + b * 10 + c }
+var initial = combine(mark(1), mark(2), mark(3))
+class Base {
+  var value int
+  def new(a int, b int, c int) { value = combine(a, b, c) }
+}
+class Child : Base {
+  var field = combine(1 + 1, 2 + 1, 3 + 1)
+  def new(a int, b int, c int) { super(mark(a), mark(b), mark(c)) }
+}
+class Nested : Base {
+  def new(a int, b int, c int) { super(combine(mark(a), mark(b), mark(c)), 0, 0) }
+}
+class Mutation : Base {
+  var after int
+  def new(a int, b int, c int) {
+    super(combine(a++, mark(b), mark(c)), 0, 0)
+    after = a
+  }
+}
+@entry
+def main int {
+  assert(initial == 123)
+  assert(events == 123)
+  events = 0
+  assert(combine(mark(1), mark(2), mark(3)) == 123)
+  assert(events == 123)
+  events = 0
+  var child = Child.new(1, 2, 3)
+  assert(child.value == 123)
+  assert(child.field == 234)
+  assert(events == 123)
+  events = 0
+  var nested = Nested.new(1, 2, 3)
+  assert(nested.value == 12300)
+  assert(events == 123)
+  events = 0
+  var mutation = Mutation.new(1, 2, 3)
+  assert(mutation.value == 12300)
+  assert(mutation.after == 2)
+  assert(events == 23)
+  return 0
+}
+"
+executionTest(constructors, "
+
+")
+executionTest(constructors, "
+
+").obfuscate
+executionTest(constructors, "
+
+").obfuscate.release
+
+# Null receivers fail before argument effects; indexed writes retain their values.
+var nullReceiver = "
+@export
+var events = \"\"
+def mark(n int) int { events += n.toString
+return n }
+class Receiver { def value(a int, b int, c int) int { return a + b + c } }
+class Indexer {
+  var stored = 0
+  def []=(index int, value int) int { stored = index * 10 + value
+return value }
+}
+@export
+def setterTest int {
+  var indexer = Indexer.new
+  indexer[mark(1)] = mark(2)
+  return indexer.stored
+}
+@export
+def invoke {
+  var receiver Receiver = null
+  dynamic.result(receiver.value(mark(1), mark(2), mark(3)))
+}
+
+@entry
+def main {
+  try { invoke } catch e dynamic {}
+  dynamic.result(events)
+  dynamic.result(setterTest)
+  dynamic.result(events)
+}
+"
+executionTest(nullReceiver, "\n12\n12").shuffleArgumentOrder
+executionTest(nullReceiver, "\n12\n12").obfuscate
+
+# Public signatures and arrow parameters have stable output.
+test("
+@import
+def external(a int, b int, c int) int
+@export
+def publicCall(a int, b int, c int) int { return external(a, b, c) }
+", "
+(function(exports) {
+  exports.publicCall = function(a, b, c) {
+    return external(a, b, c);
+  };
+})(this);
+").js.obfuscate
+test("
+@export
+var callback = (a int, b int) => a + b
+", "
+(function(exports) {
+  exports.callback = function(a, b) {
+    return a + b | 0;
+  };
+})(this);
+").js.obfuscate
+test("
+class Item { var value int }
+@entry
+def main { dynamic.result(Item.new(7).value) }
+", "
+(function() {
+  function main() {
+    result(new Item(7).b().a);
+  }
+
+  function Item(value) {
+    this.b();
+    this.b().a = value;
+  }
+
+  Item.prototype.b = function() {
+    if (!this.a) {
+      this.a = new F();
+    }
+
+    return this.a;
+  };
+
+  function F() {
+  }
+
+  main();
+})();
+").js.scrambleObjectLayout
+test("
+def combine(a int, b int, c int) int { return a * 100 + b * 10 + c }
+@entry
+def main { dynamic.result(combine(1, 2, 3)) }
+", "
+(function() {
+  var __imul = Math.imul ? Math.imul : function(a, b) {
+    return (a * (b >>> 16) << 16) + a * (b & 65535) | 0;
+  };
+
+  function combine(a, b, c) {
+    return (__imul(a, 100) + __imul(b, 10) | 0) + c | 0;
+  }
+
+  function main() {
+    result(combine(1, 2, 3));
+  }
+
+  main();
+})();
+").js.obfuscate.withOptions(options => {
+  options.shuffleArgumentOrder = false
+  options.scrambleObjectLayout = false
+  options.encodeIntegers = false
+  options.obfuscateVirtualMethods = false
+})
+
+# CLI options expand the umbrella before applying individual overrides.
+test("obfuscation command-line options", expect => {
+  var check = (arguments List<string>, expected string) => {
+    var log = Log.new
+    var flags = arguments.clone
+    flags.append("--no-output")
+    flags.append("--target=js")
+    var options = parseOptions(log, Options.Parser.new, flags)
+    expect("", log.toString)
+    expect(expected, obfuscationOptionsText(options))
+  }
+  check(["--obfuscate"], "true,true,true,true")
+  check(["--shuffle-argument-order"], "true,false,false,false")
+  check(["--scramble-object-layout"], "false,true,false,false")
+  check(["--encode-integers"], "false,false,true,false")
+  check(["--obfuscate-virtual-methods"], "false,false,false,true")
+  check(["--obfuscate", "--encode-integers=false"], "true,true,false,true")
+  check(["--encode-integers=false", "--obfuscate"], "true,true,false,true")
+  check(["--obfuscate=false"], "false,false,false,false")
+  check(["--release"], "false,false,false,false")
+})
+
+# API checks use the JavaScript-specific version registered below.
+testObfuscateAPI
+
+# Random output must still preserve the source program's behavior.
+test("obfuscation uses fresh randomness", expect => {
+  var options = CompilerOptions.new
+  options.target = JavaScriptTarget.new
+  options.shuffleArgumentOrder = true
+  var outputs StringMap<bool> = {}
+  for i in 0..4 {
+    var log = Log.new
+    var result = compile(log, options, [Source.new("<stdin>", manyArguments)])
+    expect("", log.toString)
+    outputs[result.outputs.first.contents] = true
+  }
+  expect("true", (outputs.count > 1).toString)
+})
+
+  }
+
+  def obfuscationOptionsText(options CompilerOptions) string {
+    return options.shuffleArgumentOrder.toString + "," + options.scrambleObjectLayout.toString + "," +
+      options.encodeIntegers.toString + "," + options.obfuscateVirtualMethods.toString
+  }
+  if TARGET == .JAVASCRIPT {
+    def testObfuscateAPI {
+  test("obfuscation API options", expect => {
+    var check = (json string, expected string) => {
+      var arguments = dynamic.JSON.parse(json)
+      arguments.target = "js"
+      var options = API.parseOptions(arguments, [])
+      expect(expected, obfuscationOptionsText(options))
+    }
+    check("{\"inputs\":[],\"obfuscate\":true}", "true,true,true,true")
+    check("{\"inputs\":[],\"shuffleArgumentOrder\":true}", "true,false,false,false")
+    check("{\"inputs\":[],\"scrambleObjectLayout\":true}", "false,true,false,false")
+    check("{\"inputs\":[],\"encodeIntegers\":true}", "false,false,true,false")
+    check("{\"inputs\":[],\"obfuscateVirtualMethods\":true}", "false,false,false,true")
+    check("{\"inputs\":[],\"obfuscate\":true,\"shuffleArgumentOrder\":false,\"scrambleObjectLayout\":false,\"encodeIntegers\":false,\"obfuscateVirtualMethods\":false}", "false,false,false,false")
+  })
+    }
+  } else {
+    def testObfuscateAPI {}
+  }
+
+}

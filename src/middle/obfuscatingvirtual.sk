@@ -1,0 +1,142 @@
+namespace Skew.Obfuscating.VirtualConventions {
+  class Context {
+    const _context PassContext
+    const _inventory NameInventory
+    const _families FunctionInventory
+    const _types TypeInventory
+    const _counts IntMap<int> = {}
+    const _keys IntMap<int> = {}
+    var _codec FunctionSymbol = null
+
+    def prepare {
+      # One externally visible member protects the entire dispatch family.
+      var blocked IntMap<bool> = {}
+      var unencoded IntMap<bool> = {}
+      for function in _families.functions {
+        # Generic declarations may return a type parameter even when a concrete
+        # implementation returns int. Every member must share one convention.
+        if function.resolvedType.returnType != _context.cache.intType {
+          unencoded[_families.group(function)] = true
+        }
+        if function.isImportedOrExported || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.kind == .FUNCTION_CONSTRUCTOR {
+          blocked[_families.group(function)] = true
+        }
+      }
+      var counts IntMap<int> = {}
+      var keys IntMap<int> = {}
+      for function in _families.functions {
+        var group = _families.group(function)
+        if group in blocked || !_families.isVirtual(function) { continue }
+        if !(group in counts) {
+          counts[group] = 1 + ((Math.random * 3) as int)
+          keys[group] = 1 + ((Math.random * 65535) as int)
+        }
+        _counts[function.id] = counts[group]
+        if !(group in unencoded) { _keys[function.id] = keys[group] }
+      }
+      for function in _families.functions {
+        var count = _counts.get(function.id, 0)
+        var next = 0
+        for i in 0..count {
+          var name = ""
+          while true {
+            name = _name(next)
+            next++
+            if !function.scope.isNameUsed(name) { break }
+          }
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, name)
+          argument.initializeWithType(_context.cache.intType)
+          argument.scope = function.scope
+          function.scope.reserveName(name, argument)
+          function.arguments.append(argument)
+          _inventory.remember(argument)
+        }
+      }
+    }
+
+    def finish {
+      for function in _families.functions { _types.remember(function.resolvedType) }
+      # Resolved generic instantiations have their own function types. Update
+      # those as well as declarations before the argument permutation pass.
+      for type in _types.types.values {
+        if type.symbol == null || type.argumentTypes == null { continue }
+        var count = _counts.get(type.symbol.forwarded.id, 0)
+        for i in 0..count { type.argumentTypes.append(_context.cache.intType) }
+      }
+      for function in _families.functions {
+        if function.id in _counts {
+          function.argumentOnlyType = _context.cache.createLambdaType(function.resolvedType.argumentTypes, null)
+        }
+      }
+    }
+
+    def _name(index int) string {
+      var name = ""
+      while true {
+        name = "abcdefghijklmnopqrstuvwxyz".slice(index % 26, index % 26 + 1) + name
+        index = index / 26 - 1
+        if index < 0 { return name }
+      }
+      return name
+    }
+
+    def _xor(value Node, key int) Node {
+      if !(_context.options.target is JavaScriptTarget) && !(_context.options.target is TypeScriptTarget) {
+        return Node.createBinary(.BITWISE_XOR, value, _context.cache.createInt(key)).withType(_context.cache.intType)
+      }
+      if _codec == null {
+        var owner = _context.global
+        _codec = FunctionSymbol.new(.FUNCTION_GLOBAL, _inventory.fresh(false))
+        _codec.parent = owner
+        _codec.scope = FunctionScope.new(owner.scope, _codec)
+        _codec.state = .INITIALIZED
+        _codec.flags |= .IS_AUTOMATICALLY_GENERATED | .IS_INLINING_PREVENTED
+        _codec.resolvedType = Type.new(.SYMBOL, _codec)
+        _codec.resolvedType.returnType = _context.cache.intType
+        _codec.returnType = Node.createType(_context.cache.intType)
+        for argumentName in ["a", "b"] {
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, argumentName)
+          argument.initializeWithType(_context.cache.intType)
+          argument.scope = _codec.scope
+          _codec.scope.reserveName(argumentName, argument)
+          _codec.arguments.append(argument)
+        }
+        _codec.resolvedType.argumentTypes = [_context.cache.intType, _context.cache.intType]
+        _codec.argumentOnlyType = _context.cache.createLambdaType(_codec.resolvedType.argumentTypes, null)
+        var raw = Node.createSymbolReference(_codec.arguments[0])
+        # An int field can still be absent during JS base construction. The
+        # symmetric codec preserves null/undefined and evaluates its input once.
+        var absent = Node.createBinary(.EQUAL, raw.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType)
+        var encoded = Node.createBinary(.BITWISE_XOR, raw.clone, Node.createSymbolReference(_codec.arguments[1])).withType(_context.cache.intType)
+        _codec.block = Node.createBlock.appendChild(Node.createReturn(Node.createHook(absent, raw, encoded).withType(_context.cache.intType)))
+        owner.functions.append(_codec)
+      }
+      return Node.createSymbolCall(_codec).appendChild(value).appendChild(_context.cache.createInt(key))
+    }
+
+    def returnKey(function FunctionSymbol) int {
+      return _keys.get(function.id, 0)
+    }
+
+    def callKey(node Node) int {
+      return node.kind == .CALL && node.symbol != null ? _keys.get(node.symbol.forwarded.id, 0) : 0
+    }
+
+    def appendCallArguments(node Node) {
+      if node.kind != .CALL || node.symbol == null { return }
+      var count = _counts.get(node.symbol.forwarded.id, 0)
+      for i in 0..count { node.appendChild(_context.cache.createInt((Math.random * 65536) as int)) }
+    }
+
+    def decodeCall(node Node, key int) {
+      if key != 0 { node.become(_xor(node.cloneAndStealChildren, key)) }
+    }
+
+    def encodeReturn(node Node, key int) {
+      if node.kind == .RETURN && key != 0 && node.returnValue != null {
+        var value = node.returnValue.remove
+        node.appendChild(_xor(value, key))
+      }
+    }
+  }
+}

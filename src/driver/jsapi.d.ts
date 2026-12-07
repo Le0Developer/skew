@@ -48,6 +48,11 @@ declare module "skew" {
     foldAllConstants?: boolean
     globalizeAllFunctions?: boolean
     inlineAllFunctions?: boolean
+    obfuscate?: boolean
+    shuffleArgumentOrder?: boolean
+    scrambleObjectLayout?: boolean
+    encodeIntegers?: boolean
+    obfuscateVirtualMethods?: boolean
     jsMangle?: boolean
     jsMinify?: boolean
     jsSourceMap?: boolean

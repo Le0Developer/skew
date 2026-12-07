@@ -122,6 +122,7 @@ namespace Skew {
 
     # Pass-specific
     IS_CSHARP_CONST
+    IS_CPP_REFERENCE_ARGUMENT
     IS_DYNAMIC_LAMBDA
     IS_GUARD_CONDITIONAL
     IS_OBSOLETE

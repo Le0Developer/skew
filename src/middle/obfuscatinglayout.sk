@@ -1,0 +1,241 @@
+namespace Skew.Obfuscating.Layout {
+  class Context {
+    const _context PassContext
+    const _inventory NameInventory
+    const _objects List<ObjectSymbol> = []
+    const _slots IntMap<VariableSymbol> = {}
+    const _owners IntMap<ObjectSymbol> = {}
+    const _getters IntMap<FunctionSymbol> = {}
+
+    def run {
+      _collect(_context.global)
+      for object in _objects { _split(object) }
+      _visitObject(_context.global)
+    }
+
+    def _collect(object ObjectSymbol) {
+      for child in object.objects.clone {
+        _objects.append(child)
+        _collect(child)
+      }
+    }
+
+    # Names are shared by unrelated layouts, but reserved across the entire
+    # inheritance family. Pin them so backend mangling cannot fingerprint them.
+    def _name(index int) string {
+      var result = ""
+      while true {
+        result = "abcdefghijklmnopqrstuvwxyz".slice(index % 26, index % 26 + 1) + result
+        index = index / 26 - 1
+        if index < 0 { return result }
+      }
+    }
+
+    def _pin(symbol Symbol) {
+      symbol.rename = symbol.name
+      symbol.flags |= .IS_RENAMED | .IS_AUTOMATICALLY_GENERATED
+    }
+
+    def _split(owner ObjectSymbol) {
+      if owner.kind != .OBJECT_CLASS || owner.isImportedOrExported { return }
+      # An imported base can contain properties invisible to the compiler.
+      for base = owner.baseClass; base != null; base = base.baseClass {
+        if base.isImported { return }
+      }
+      var fields = owner.variables.filter(field => field.kind == .VARIABLE_INSTANCE && !field.isImportedOrExported && !field.isRenamed && !field.shouldKeepnames)
+      if fields.isEmpty { return }
+      var used StringMap<bool> = {}
+      for related in _objects {
+        if related.isSameOrHasBaseClass(owner) || owner.hasBaseClass(related) {
+          related.members.each((name, symbol) => {
+            used[name] = true
+            if symbol.rename != null { used[symbol.rename] = true }
+          })
+          for variable in related.variables { used[variable.name] = true }
+        }
+      }
+      fields.shuffle
+      var slots List<VariableSymbol> = []
+      var storageObjects List<ObjectSymbol> = []
+      var constructors List<FunctionSymbol> = []
+      var environments List<Environment> = []
+      var count = Math.min(2, fields.count)
+      var next = 0
+      for i in 0..count {
+        while _name(next) in used { next++ }
+        var name = _name(next++)
+        used[name] = true
+        var storage = ObjectSymbol.new(.OBJECT_CLASS, "")
+        storage.name = _inventory.fresh(true)
+        storage.parent = _context.global
+        storage.scope = ObjectScope.new(_context.global.scope, storage)
+        storage.state = .INITIALIZED
+        storage.resolvedType = Type.new(.SYMBOL, storage)
+        storage.flags |= .IS_AUTOMATICALLY_GENERATED
+        _context.global.members[storage.name] = storage
+        _context.global.objects.append(storage)
+        var environment Environment = null
+        if owner.parameters != null {
+          storage.parameters = []
+          for parameter in owner.parameters {
+            var copy = parameter.clone
+            copy.parent = storage
+            copy.scope = storage.scope
+            storage.parameters.append(copy)
+            storage.members[copy.name] = copy
+          }
+          environment = _context.cache.createEnvironment(owner.parameters, storage.parameters.map<Type>(parameter => parameter.resolvedType))
+        }
+        var storageType = storage.resolvedType
+        if storage.parameters != null {
+          storageType = _context.cache.substitute(storageType, _context.cache.createEnvironment(storage.parameters, owner.parameters.map<Type>(parameter => parameter.resolvedType)))
+        }
+        var slot = VariableSymbol.new(.VARIABLE_INSTANCE, name)
+        slot.parent = owner
+        slot.scope = owner.scope
+        slot.initializeWithType(storageType)
+        _pin(slot)
+        owner.variables.append(slot)
+        owner.members[name] = slot
+        slots.append(slot)
+        storageObjects.append(storage)
+        environments.append(environment)
+        var constructor = FunctionSymbol.new(.FUNCTION_CONSTRUCTOR, "new")
+        constructor.parent = storage
+        constructor.scope = FunctionScope.new(storage.scope, constructor)
+        constructor.state = .INITIALIZED
+        constructor.flags |= .IS_AUTOMATICALLY_GENERATED | .IS_GETTER
+        constructor.resolvedType = Type.new(.SYMBOL, constructor)
+        constructor.resolvedType.argumentTypes = []
+        constructor.resolvedType.returnType = _context.cache.parameterize(storage.resolvedType)
+        constructor.returnType = Node.createType(constructor.resolvedType.returnType)
+        constructor.argumentOnlyType = _context.cache.createLambdaType([], null)
+        constructor.block = Node.createBlock
+        storage.functions.append(constructor)
+        storage.members["new"] = constructor
+        constructors.append(constructor)
+        # A base constructor can dispatch into derived code before derived
+        # initializers run. Accessors allocate storage on that first access;
+        # the later eager initialization must preserve the same object. C++
+        # constructor dispatch stays within the class being initialized.
+        if !(_context.options.target is CPlusPlusTarget) {
+          while _name(next) in used { next++ }
+          var getter = FunctionSymbol.new(.FUNCTION_INSTANCE, _name(next++))
+          used[getter.name] = true
+          getter.parent = owner
+          getter.scope = FunctionScope.new(owner.scope, getter)
+          getter.state = .INITIALIZED
+          _pin(getter)
+          getter.this = VariableSymbol.new(.VARIABLE_ARGUMENT, "self")
+          getter.this.flags |= .IS_CONST
+          getter.this.initializeWithType(_context.cache.parameterize(owner.resolvedType))
+          getter.resolvedType = Type.new(.SYMBOL, getter)
+          getter.resolvedType.argumentTypes = []
+          getter.resolvedType.returnType = storageType
+          getter.returnType = Node.createType(storageType)
+          getter.argumentOnlyType = _context.cache.createLambdaType([], null)
+          var target = Node.createMemberReference(Node.createSymbolReference(getter.this), slot)
+          var test = _context.options.target is CSharpTarget ?
+            Node.createBinary(.EQUAL, target.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType) :
+            Node.createUnary(.NOT, target.clone).withType(_context.cache.boolType)
+          var allocate = Node.createBinary(.ASSIGN, target.clone, _allocation(constructor, storageType)).withType(storageType)
+          getter.block = Node.createBlock
+            .appendChild(Node.createIf(test, Node.createBlock.appendChild(Node.createExpression(allocate)), null))
+            .appendChild(Node.createReturn(target))
+          owner.functions.append(getter)
+          owner.members[getter.name] = getter
+          _getters[slot.id] = getter
+          _inventory.remember(getter)
+        }
+      }
+      for i in 0..fields.count {
+        var field = fields[i]
+        var bucket = i % count
+        var storage = storageObjects[bucket]
+        _slots[field.id] = slots[bucket]
+        _owners[field.id] = owner
+        field.parent = storage
+        field.scope = storage.scope
+        field.name = _name(i / count)
+        _pin(field)
+        field.resolvedType = _context.cache.substitute(field.resolvedType, environments[bucket])
+        field.type = Node.createType(field.resolvedType)
+        # Resolved constructors already contain every initializer in source
+        # order. Retaining a second copy here would initialize it twice.
+        field.value = null
+        storage.variables.append(field)
+        storage.members[field.name] = field
+      }
+      owner.variables = owner.variables.filter(field => !(field.id in _slots))
+      for function in owner.functions {
+        if function.kind != .FUNCTION_CONSTRUCTOR || function.block == null { continue }
+        var first = function.block.firstChild
+        if first != null && first.isSuperCallStatement {
+          # Same-class delegation is initialized by its target constructor.
+          var call = first.expressionValue
+          if call.symbol != null && call.symbol.parent == owner { continue }
+          first = first.nextSibling
+        }
+        for i in 0..count {
+          var slot = slots[i]
+          var type = slot.resolvedType
+          var getter = _getters.get(slot.id, null)
+          if getter != null {
+            function.block.insertChildBefore(first, Node.createExpression(_get(getter, Node.createSymbolReference(function.this), type)))
+          } else {
+            var target = Node.createMemberReference(Node.createSymbolReference(function.this), slot)
+            function.block.insertChildBefore(first, Node.createExpression(Node.createBinary(.ASSIGN, target, _allocation(constructors[i], type)).withType(type)))
+          }
+        }
+      }
+    }
+
+    def _allocation(constructor FunctionSymbol, type Type) Node {
+      var call = Node.createSymbolCall(constructor).withType(type)
+      if type.isParameterized {
+        var reference = call.callValue.remove
+        var parameterize = Node.createParameterize(reference).withType(_context.cache.substitute(constructor.resolvedType, type.environment)).withSymbol(constructor)
+        for substitution in type.substitutions { parameterize.appendChild(Node.createType(substitution)) }
+        call.prependChild(parameterize)
+      }
+      return call
+    }
+
+    def _get(getter FunctionSymbol, receiver Node, type Type) Node {
+      var reference = Node.createMemberReference(receiver, getter)
+      return Node.createCall(reference).withSymbol(getter).withType(type)
+    }
+
+    def _visitObject(object ObjectSymbol) {
+      for child in object.objects { _visitObject(child) }
+      for function in object.functions {
+        if function.block != null { _visit(function.block) }
+      }
+      for variable in object.variables {
+        if variable.value != null { _visit(variable.value) }
+      }
+    }
+
+    def _visit(node Node) {
+      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child) }
+      if node.kind != .DOT || node.symbol == null { return }
+      var slot = _slots.get(node.symbol.id, null)
+      if slot == null { return }
+      var receiver = node.dotTarget.remove
+      var owner = _owners[node.symbol.id]
+      var type = receiver.resolvedType
+      while type != null && type.symbol != owner {
+        type = type.baseType != null ? _context.cache.substitute(type.baseType, type.environment) : null
+      }
+      var access = Node.createMemberReference(receiver, slot)
+      if type != null { access.resolvedType = _context.cache.substitute(slot.resolvedType, type.environment) }
+      var getter = _getters.get(slot.id, null)
+      if getter != null {
+        var target = access.dotTarget.remove
+        access = _get(getter, target, access.resolvedType)
+      }
+      node.appendChild(access)
+      node.content = StringContent.new(node.symbol.name)
+    }
+  }
+}

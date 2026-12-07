@@ -52,6 +52,49 @@ namespace Skew.Tests {
       return self
     }
 
+    def obfuscate CompilerTest {
+      _options.shuffleArgumentOrder = true
+      _options.scrambleObjectLayout = true
+      _options.encodeIntegers = true
+      _options.obfuscateVirtualMethods = true
+      return self
+    }
+
+    def shuffleArgumentOrder CompilerTest {
+      _options.shuffleArgumentOrder = true
+      return self
+    }
+
+    def scrambleObjectLayout CompilerTest {
+      _options.scrambleObjectLayout = true
+      return self
+    }
+
+    def encodeIntegers CompilerTest {
+      _options.encodeIntegers = true
+      return self
+    }
+
+    def obfuscateVirtualMethods CompilerTest {
+      _options.obfuscateVirtualMethods = true
+      return self
+    }
+
+    def release CompilerTest {
+      _options.foldAllConstants = true
+      _options.globalizeAllFunctions = true
+      _options.inlineAllFunctions = true
+      _options.jsMangle = true
+      _options.jsMinify = true
+      _options.define("RELEASE", "true")
+      return self
+    }
+
+    def withOptions(callback fn(CompilerOptions)) CompilerTest {
+      callback(_options)
+      return self
+    }
+
     def foldAllConstants CompilerTest {
       _options.foldAllConstants = true
       return self
@@ -65,6 +108,27 @@ namespace Skew.Tests {
     def inlineAllFunctions CompilerTest {
       _options.inlineAllFunctions = true
       return self
+    }
+  }
+
+  class JavaScriptExecutionTest : CompilerTest {
+    if TARGET == .JAVASCRIPT {
+      over run {
+        rename(compactWhitespace(_input))
+        var log = Log.new
+        var result = compile(log, _options, [Source.new("<stdin>", _input)])
+        expectString("", log.toString)
+        var values List<string> = []
+        var process = dynamic.Object.new()
+        process.exit = (code dynamic) => expectString("0", dynamic.String(code) as string)
+        for output in result.outputs {
+          dynamic.Function.new("result", "process", output.contents).call(dynamic.Object.new(),
+            (value dynamic) => values.append(dynamic.String(value) as string), process)
+        }
+        expectString(trimNewlines(_expected), trimNewlines("\n".join(values)))
+      }
+    } else {
+      over run {}
     }
   }
 
@@ -264,6 +328,15 @@ namespace Skew.Tests {
     return CompilerTest.new(trimNewlines(input), expected)
   }
 
+  def executionTest(input string, expected string) CompilerTest {
+    var test = JavaScriptExecutionTest.new(trimNewlines(input), expected)
+    test.js
+    if TARGET != .JAVASCRIPT {
+      test.skip
+    }
+    return test
+  }
+
   def testFormat(input string, expected string, start int, end int, maxLength int) FormatTest {
     return FormatTest.new(trimNewlines(input), expected, start, end, maxLength)
   }
@@ -383,6 +456,7 @@ namespace Skew.Tests {
     testJavaScriptMangle
     testJavaScriptMinify
     testParsing
+    testObfuscate
     testSimple
 
     # Unit tests

@@ -862,7 +862,7 @@ namespace Skew {
           }
 
           if value.kind == .SUPER {
-            _emit("base")
+            _emit(symbol.kind == .FUNCTION_CONSTRUCTOR && symbol.parent == _enclosingFunction.parent ? "this" : "base")
             if symbol.kind != .FUNCTION_CONSTRUCTOR {
               _emit(".")
               _emit(_mangleName(symbol))

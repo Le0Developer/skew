@@ -444,6 +444,7 @@ namespace Skew {
           _emit(", ")
         }
         _emitExpressionOrType(argument.type, argument.resolvedType, .DECLARATION)
+        if .IS_CPP_REFERENCE_ARGUMENT in argument.flags { _emit("&") }
         _emit(_mangleName(argument))
       }
       _emit(")")

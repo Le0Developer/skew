@@ -1,0 +1,350 @@
+namespace Skew {
+  enum PassKind {
+    OBFUSCATING
+  }
+
+  class ObfuscatingPass : Pass {
+    over kind PassKind { return .OBFUSCATING }
+
+    over run(context PassContext) {
+      Obfuscating.run(context)
+    }
+  }
+}
+
+namespace Skew.Obfuscating {
+  class Context {
+    const _context PassContext
+    const _families FunctionInventory
+    const _types TypeInventory
+    const _virtual VirtualConventions.Context
+    const _shuffle bool
+    const _permutations IntMap<List<int>> = {}
+
+    def run {
+      if _virtual != null { _virtual.prepare }
+      if _shuffle {
+        _prepare
+        if _nativeConstructors { _prepareConstructors(_context.global) }
+      }
+      _visitObject(_context.global)
+      if _virtual != null { _virtual.finish }
+      if _shuffle { _finish }
+    }
+
+    def _prepare {
+      var blocked IntMap<bool> = {}
+      for function in _families.functions {
+        if function.isImportedOrExported || function.kind == .FUNCTION_ANNOTATION || function.arguments.count < 2 {
+          blocked[_families.group(function)] = true
+        }
+      }
+      var permutations IntMap<List<int>> = {}
+      for function in _families.functions {
+        var group = _families.group(function)
+        if group in blocked { continue }
+        var permutation = permutations.get(group, null)
+        if permutation == null {
+          permutation = []
+          for i in 0..function.arguments.count { permutation.append(i) }
+          permutation.shuffle
+          permutations[group] = permutation
+        }
+        _permutations[function.id] = permutation
+      }
+
+    }
+
+    def _finish {
+      for function in _families.functions {
+        _types.remember(function.resolvedType)
+        var permutation = _permutations.get(function.id, null)
+        if permutation != null {
+          var arguments = function.arguments
+          function.arguments = permutation.map<VariableSymbol>(i => arguments[i])
+        }
+      }
+      for type in _types.types.values {
+        var permutation = type.symbol != null ? _permutations.get(type.symbol.id, null) : null
+        if permutation != null && type.argumentTypes != null {
+          var arguments = type.argumentTypes
+          type.argumentTypes = permutation.map<Type>(i => arguments[i])
+        }
+      }
+      for function in _families.functions {
+        if function.id in _permutations {
+          function.argumentOnlyType = _context.cache.createLambdaType(function.resolvedType.argumentTypes, null)
+        }
+      }
+    }
+
+    def _visitObject(object ObjectSymbol) {
+      for child in object.objects { _visitObject(child) }
+      for function in object.functions.clone {
+        if function.block != null { _visitNode(function.block, function, null, _virtual != null ? _virtual.returnKey(function) : 0) }
+      }
+      for variable in object.variables {
+        if variable.value != null {
+          # Initializers have no local scope. Give any required temporaries a
+          # per-evaluation scope instead of introducing shared global state.
+          var temporaries = Node.createVariables
+          _visitNode(variable.value, null, temporaries, 0)
+          if temporaries.hasChildren {
+            var value = variable.value
+            value.become(_closure(value.cloneAndStealChildren, temporaries, variable.scope, variable.parent))
+          }
+        }
+      }
+    }
+
+    def _visitNode(node Node, enclosing FunctionSymbol, temporaries Node, returnKey int) {
+      _types.remember(node.resolvedType)
+      if node.kind == .LAMBDA {
+        enclosing = node.symbol.asFunctionSymbol
+        temporaries = null
+        returnKey = 0
+      }
+      if _nativeConstructors && node.kind == .CALL && node.callValue.kind == .SUPER && node.symbol.kind == .FUNCTION_CONSTRUCTOR {
+        for child = node.callValue.nextSibling; child != null; child = child.nextSibling {
+          _visitConstructorArgument(child, enclosing)
+        }
+      } else {
+        for child = node.firstChild; child != null; child = child.nextSibling {
+          _visitNode(child, enclosing, temporaries, returnKey)
+        }
+      }
+      # A shuffle can replace a call with a sequence or a closure. Capture
+      # its return convention first, and decode the completed expression last.
+      var callKey = _virtual != null ? _virtual.callKey(node) : 0
+      if _virtual != null { _virtual.appendCallArguments(node) }
+      if _shuffle { _shuffleCall(node, enclosing, temporaries) }
+      if _virtual != null {
+        _virtual.decodeCall(node, callKey)
+        _virtual.encodeReturn(node, returnKey)
+      }
+    }
+
+    def _shuffleCall(node Node, enclosing FunctionSymbol, temporaries Node) {
+      if node.kind != .CALL || node.symbol == null { return }
+      var permutation = _permutations.get(node.symbol.forwarded.id, null)
+      if permutation == null { return }
+      if !_changed(permutation) { return }
+
+      var arguments List<Node> = []
+      var value = node.callValue
+      while value.nextSibling != null { arguments.append(value.nextSibling.remove) }
+      assert(arguments.count == permutation.count)
+
+      # Simple values can be permuted directly. Otherwise evaluate the receiver
+      # and every argument in source order before executing the shuffled call.
+      var simple = arguments.all(argument => _simple(argument))
+      if simple {
+        for i in permutation { node.appendChild(arguments[i]) }
+        return
+      }
+
+      var localTemporaries = _context.options.target is CSharpTarget ? Node.createVariables : temporaries
+      var sequence = Node.createSequence.withType(node.resolvedType).withRange(node.range)
+      var reference = value.kind == .PARAMETERIZE ? value.parameterizeValue : value
+      if reference.kind == .DOT && node.symbol.kind == .FUNCTION_INSTANCE {
+        var receiver = reference.dotTarget
+        var placeholder = Node.createNull
+        receiver.replaceWith(placeholder)
+        var savedReceiver = _save(receiver, sequence, enclosing, localTemporaries)
+        placeholder.replaceWith(savedReceiver)
+        if _context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget {
+          # JavaScript looks up the method before evaluating arguments. Retain
+          # the null-receiver exception even if a later pass globalizes it.
+          var isNull = Node.createBinary(.EQUAL, savedReceiver.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType)
+          var dynamicReceiver = Node.createCast(savedReceiver.clone, Node.createType(.DYNAMIC)).withType(.DYNAMIC)
+          var lookup = Node.createIndex(dynamicReceiver, _context.cache.createString(node.symbol.name)).withType(.DYNAMIC)
+          sequence.appendChild(Node.createHook(isNull, lookup, savedReceiver.clone).withType(savedReceiver.resolvedType))
+        }
+      }
+      var saved List<Node> = []
+      for argument in arguments { saved.append(_save(argument, sequence, enclosing, localTemporaries)) }
+      for i in permutation { node.appendChild(saved[i]) }
+      sequence.appendChild(node.cloneAndStealChildren)
+      if _context.options.target is CSharpTarget {
+        node.become(_closure(sequence, localTemporaries, enclosing != null ? enclosing.scope : _context.global.scope, enclosing != null ? enclosing.parent : _context.global))
+      } else { node.become(sequence) }
+    }
+
+    def _closure(value Node, temporaries Node, scope Scope, parent Symbol) Node {
+      var type = value.resolvedType
+      var lambda = FunctionSymbol.new(.FUNCTION_LOCAL, "<obfuscate>")
+      lambda.scope = FunctionScope.new(scope, lambda)
+      lambda.parent = parent
+      lambda.state = .INITIALIZED
+      lambda.block = Node.createBlock
+      if temporaries.hasChildren { lambda.block.appendChild(temporaries) }
+      lambda.resolvedType = Type.new(.SYMBOL, lambda)
+      lambda.resolvedType.argumentTypes = []
+      lambda.resolvedType.returnType = type
+      if type != null { lambda.returnType = Node.createType(type) }
+      if value.kind == .SEQUENCE {
+        while !value.hasOneChild {
+          lambda.block.appendChild(Node.createExpression(value.firstChild.remove))
+        }
+        value = value.firstChild.remove
+      }
+      lambda.block.appendChild(type != null ? Node.createReturn(value) : Node.createExpression(value))
+      return Node.createCall(Node.createLambda(lambda).withType(_context.cache.createLambdaType([], type))).withType(type).withRange(value.range)
+    }
+
+    def _changed(permutation List<int>) bool {
+      if permutation != null {
+        for i in 0..permutation.count {
+          if permutation[i] != i { return true }
+        }
+      }
+      return false
+    }
+
+    def _nativeConstructors bool {
+      return _context.options.target is CPlusPlusTarget || _context.options.target is CSharpTarget
+    }
+
+    # Native base initializers cannot refer to locals in the constructor body.
+    # Evaluate their arguments in a delegating initializer, then pass the saved
+    # values to an implementation constructor with a distinct arity.
+    def _prepareConstructors(object ObjectSymbol) {
+      for child in object.objects { _prepareConstructors(child) }
+      for function in object.functions.clone {
+        if function.kind != .FUNCTION_CONSTRUCTOR || function.block == null { continue }
+        var first = function.block.firstChild
+        if first == null || first.kind != .EXPRESSION { continue }
+        var call = first.expressionValue
+        if call.kind != .CALL || call.callValue.kind != .SUPER || !_changed(_permutations.get(call.symbol.id, null)) { continue }
+        var complex = false
+        for argument = call.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+          complex = complex || !_simple(argument)
+        }
+        if !complex { continue }
+
+        var helper = function.clone
+        helper.parent = object
+        helper.scope = FunctionScope.new(object.scope, helper)
+        helper.overridden = null
+        helper.flags &= ~(.IS_IMPORTED | .IS_EXPORTED | .IS_GETTER | .IS_AUTOMATICALLY_GENERATED)
+        if function.this != null {
+          helper.this = function.this.clone
+          _substituteSymbols(helper.block, {function.this.id: helper.this})
+        }
+        var ownArguments = helper.arguments
+        for argument in ownArguments { helper.scope.reserveName(argument.name, argument) }
+        helper.arguments = []
+        var baseCall = helper.block.firstChild.expressionValue
+        while baseCall.callValue.nextSibling != null { baseCall.callValue.nextSibling.remove }
+        var delegation = Node.createCall(Node.createSuper.withSymbol(helper).withType(helper.resolvedType))
+          .withSymbol(helper).withType(helper.resolvedType.returnType)
+        while call.callValue.nextSibling != null {
+          var value = call.callValue.nextSibling.remove
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, helper.scope.generateName("baseArgument"))
+          argument.initializeWithType(value.resolvedType)
+          helper.arguments.append(argument)
+          baseCall.appendChild(Node.createSymbolReference(argument))
+          delegation.appendChild(value)
+        }
+        for i in 0..ownArguments.count {
+          if _context.options.target is CPlusPlusTarget { ownArguments[i].flags |= .IS_CPP_REFERENCE_ARGUMENT }
+          helper.arguments.append(ownArguments[i])
+          helper.scope.reserveName(ownArguments[i].name, ownArguments[i])
+          delegation.appendChild(Node.createSymbolReference(function.arguments[i]))
+        }
+        while object.functions.any(other => other.kind == .FUNCTION_CONSTRUCTOR && other.arguments.count == helper.arguments.count) {
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, helper.scope.generateName("unused"))
+          argument.initializeWithType(_context.cache.intType)
+          helper.arguments.append(argument)
+          delegation.appendChild(_context.cache.createInt(0))
+        }
+        helper.resolvedType.argumentTypes = helper.arguments.map<Type>(argument => argument.resolvedType)
+        helper.argumentOnlyType = _context.cache.createLambdaType(helper.resolvedType.argumentTypes, null)
+        for argument in helper.arguments { argument.scope = helper.scope }
+        function.block = Node.createBlock.appendChild(Node.createExpression(delegation))
+        object.functions.append(helper)
+      }
+    }
+
+    def _substituteSymbols(node Node, symbols IntMap<Symbol>) {
+      if node.symbol != null { node.symbol = symbols.get(node.symbol.id, node.symbol) }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        _substituteSymbols(child, symbols)
+      }
+    }
+
+    def _simple(node Node) bool {
+      return node.kind == .NAME || node.kind == .CONSTANT || node.kind == .NULL
+    }
+
+    # Keep native initializer temporaries inside a static member. Reference
+    # parameters preserve writes to the enclosing constructor's arguments.
+    def _visitConstructorArgument(node Node, enclosing FunctionSymbol) {
+      if _context.options.target is CSharpTarget || !_needsSaving(node) {
+        _visitNode(node, enclosing, null, 0)
+        return
+      }
+      var helper = FunctionSymbol.new(.FUNCTION_GLOBAL, enclosing.parent.scope.generateName("obfuscateInitializer"))
+      helper.parent = enclosing.parent
+      helper.scope = FunctionScope.new(enclosing.parent.scope, helper)
+      helper.state = .INITIALIZED
+      helper.resolvedType = Type.new(.SYMBOL, helper)
+      helper.resolvedType.returnType = node.resolvedType
+      helper.returnType = Node.createType(node.resolvedType)
+      var symbols IntMap<Symbol> = {}
+      var callArguments List<Node> = []
+      for argument in enclosing.arguments {
+        var copy = argument.clone
+        copy.flags |= .IS_CPP_REFERENCE_ARGUMENT
+        copy.scope = helper.scope
+        helper.scope.reserveName(copy.name, copy)
+        helper.arguments.append(copy)
+        symbols[argument.id] = copy
+        callArguments.append(Node.createSymbolReference(argument))
+      }
+      helper.resolvedType.argumentTypes = helper.arguments.map<Type>(argument => argument.resolvedType)
+      var value = node.cloneAndStealChildren
+      _substituteSymbols(value, symbols)
+      helper.block = Node.createBlock.appendChild(Node.createReturn(value))
+      enclosing.parent.asObjectSymbol.functions.append(helper)
+      _visitNode(helper.block, helper, null, 0)
+      var call = Node.createSymbolCall(helper).withRange(node.range)
+      for argument in callArguments { call.appendChild(argument) }
+      node.become(call)
+    }
+
+    def _needsSaving(node Node) bool {
+      if node.kind == .LAMBDA { return false }
+      if node.kind == .CALL && node.symbol != null && _changed(_permutations.get(node.symbol.id, null)) {
+        for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+          if !_simple(argument) { return true }
+        }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _needsSaving(child) { return true }
+      }
+      return false
+    }
+
+    def _save(value Node, sequence Node, enclosing FunctionSymbol, temporaries Node) Node {
+      var scope = enclosing != null ? enclosing.scope : _context.global.scope
+      var variable = VariableSymbol.new(.VARIABLE_LOCAL, scope.generateName("obfuscate"))
+      variable.initializeWithType(value.resolvedType)
+      variable.scope = scope
+      var declaration = Node.createVariable(variable)
+      if temporaries != null { temporaries.appendChild(declaration) }
+      else {
+        # Insert after a super constructor call so native emitters can still
+        # move that call into the constructor initializer.
+        var block = enclosing.block
+        var first = block.firstChild
+        var declarations = Node.createVariables.appendChild(declaration)
+        if _nativeConstructors && enclosing.kind == .FUNCTION_CONSTRUCTOR && first != null && first.kind == .EXPRESSION && first.expressionValue.kind == .CALL && first.expressionValue.callValue.kind == .SUPER {
+          block.insertChildAfter(first, declarations)
+        } else { block.prependChild(declarations) }
+      }
+      sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), value).withType(value.resolvedType))
+      return Node.createSymbolReference(variable)
+    }
+  }
+}

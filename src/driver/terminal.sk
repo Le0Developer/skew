@@ -13,6 +13,11 @@ namespace Skew {
     JS_SOURCE_MAP
     MESSAGE_LIMIT
     NO_OUTPUT
+    OBFUSCATE
+    SHUFFLE_ARGUMENT_ORDER
+    SCRAMBLE_OBJECT_LAYOUT
+    ENCODE_INTEGERS
+    OBFUSCATE_VIRTUAL_METHODS
     OUTPUT_DIRECTORY
     OUTPUT_FILE
     RELEASE
@@ -249,6 +254,11 @@ namespace Skew {
     parser.define(.INT, .MESSAGE_LIMIT, "--message-limit", "Sets the maximum number of messages to report. " +
       "Pass 0 to disable the message limit. The default is \(DEFAULT_MESSAGE_LIMIT).")
     parser.define(.STRING_LIST, .DEFINE, "--define", "Override variable values at compile time.")
+    parser.define(.BOOL, .OBFUSCATE, "--obfuscate", "Enable all obfuscation options. Individual options can override this with =false.")
+    parser.define(.BOOL, .SHUFFLE_ARGUMENT_ORDER, "--shuffle-argument-order", "Randomize internal function argument order, excluding arrow functions.")
+    parser.define(.BOOL, .SCRAMBLE_OBJECT_LAYOUT, "--scramble-object-layout", "Redistribute internal fields into typed storage objects with short reusable property names.")
+    parser.define(.BOOL, .ENCODE_INTEGERS, "--encode-integers", "Encode internal integer field values and rewrite their reads and writes.")
+    parser.define(.BOOL, .OBFUSCATE_VIRTUAL_METHODS, "--obfuscate-virtual-methods", "Change internal virtual method conventions using dummy arguments and encoded integer returns.")
     parser.define(.BOOL, .JS_MANGLE, "--js-mangle", "Transforms emitted JavaScript to be as small as possible. The \"@export\" annotation prevents renaming a symbol.")
     parser.define(.BOOL, .JS_MINIFY, "--js-minify", "Remove whitespace when compiling to JavaScript.")
     parser.define(.BOOL, .JS_SOURCE_MAP, "--js-source-map", "Generates a source map when targeting JavaScript. " +
@@ -286,6 +296,11 @@ namespace Skew {
     options.foldAllConstants = parser.boolForOption(.FOLD_CONSTANTS, releaseFlag)
     options.globalizeAllFunctions = parser.boolForOption(.GLOBALIZE_FUNCTIONS, releaseFlag)
     options.inlineAllFunctions = parser.boolForOption(.INLINE_FUNCTIONS, releaseFlag)
+    var obfuscateFlag = parser.boolForOption(.OBFUSCATE, false)
+    options.shuffleArgumentOrder = parser.boolForOption(.SHUFFLE_ARGUMENT_ORDER, obfuscateFlag)
+    options.scrambleObjectLayout = parser.boolForOption(.SCRAMBLE_OBJECT_LAYOUT, obfuscateFlag)
+    options.encodeIntegers = parser.boolForOption(.ENCODE_INTEGERS, obfuscateFlag)
+    options.obfuscateVirtualMethods = parser.boolForOption(.OBFUSCATE_VIRTUAL_METHODS, obfuscateFlag)
     options.jsMangle = parser.boolForOption(.JS_MANGLE, releaseFlag)
     options.jsMinify = parser.boolForOption(.JS_MINIFY, releaseFlag)
     options.jsSourceMap = parser.boolForOption(.JS_SOURCE_MAP, false)

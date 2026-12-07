@@ -1,0 +1,144 @@
+namespace Skew.Obfuscating {
+  class NameInventory {
+    const _global ObjectSymbol
+    const names StringMap<bool> = {}
+    const _symbols IntMap<bool> = {}
+    const _reserved StringMap<bool> = {}
+    var _nextLower = 0
+    var _nextUpper = 0
+
+    def new(global ObjectSymbol) {
+      _global = global
+      _object(global)
+    }
+
+    def remember(symbol Symbol) {
+      if symbol == null || symbol.id in _symbols { return }
+      _symbols[symbol.id] = true
+      names[symbol.name] = true
+      if symbol.rename != null { names[symbol.rename] = true }
+      if symbol.kind.isFunction {
+        var function = symbol.asFunctionSymbol
+        if function.parameters != null {
+          for parameter in function.parameters { remember(parameter) }
+        }
+        for argument in function.arguments { remember(argument) }
+      }
+    }
+
+    def reserve(name string) {
+      names[name] = true
+      if !(name in _reserved) {
+        _reserved[name] = true
+        _global.scope.reserveName(name, null)
+      }
+    }
+
+    def fresh(uppercase bool) string {
+      var index = uppercase ? _nextUpper : _nextLower
+      while true {
+        var name = _name(index++)
+        if uppercase { name = name.toUpperCase }
+        if !(name in names) {
+          if uppercase { _nextUpper = index }
+          else { _nextLower = index }
+          reserve(name)
+          return name
+        }
+      }
+    }
+
+    def _name(index int) string {
+      var name = ""
+      while true {
+        name = "abcdefghijklmnopqrstuvwxyz".slice(index % 26, index % 26 + 1) + name
+        index = index / 26 - 1
+        if index < 0 { return name }
+      }
+    }
+
+    def _node(node Node) {
+      remember(node.symbol)
+      for child = node.firstChild; child != null; child = child.nextSibling { _node(child) }
+    }
+
+    def _object(object ObjectSymbol) {
+      remember(object)
+      if object.parameters != null {
+        for parameter in object.parameters { remember(parameter) }
+      }
+      for function in object.functions {
+        remember(function)
+        if function.block != null { _node(function.block) }
+      }
+      for variable in object.variables {
+        remember(variable)
+        if variable.value != null { _node(variable.value) }
+      }
+      for child in object.objects { _object(child) }
+    }
+  }
+
+  class FunctionInventory {
+    const functions List<FunctionSymbol> = []
+    const indices IntMap<int> = {}
+    const groups UnionFind = UnionFind.new
+    const _virtual IntMap<bool> = {}
+
+    def new(global ObjectSymbol) {
+      _collect(global)
+      groups.allocate(functions.count)
+      for function in functions {
+        if function.kind == .FUNCTION_CONSTRUCTOR { continue }
+        if function.overridden != null {
+          _virtual[function.id] = true
+          _virtual[function.overridden.id] = true
+          _union(function, function.overridden)
+        }
+        if function.implementations != null {
+          for implementation in function.implementations { _union(function, implementation) }
+        }
+        if function.parent.kind == .OBJECT_INTERFACE && function.kind == .FUNCTION_INSTANCE && function.forwardTo == null {
+          _virtual[function.id] = true
+          if function.implementations != null {
+            for implementation in function.implementations { _virtual[implementation.id] = true }
+          }
+        }
+      }
+    }
+
+    def group(function FunctionSymbol) int {
+      return groups.find(indices[function.id])
+    }
+
+    def isVirtual(function FunctionSymbol) bool {
+      return function.id in _virtual
+    }
+
+    def _union(left FunctionSymbol, right FunctionSymbol) {
+      if right.kind != .FUNCTION_CONSTRUCTOR && right.id in indices {
+        groups.union(indices[left.id], indices[right.id])
+      }
+    }
+
+    def _collect(object ObjectSymbol) {
+      for child in object.objects { _collect(child) }
+      for function in object.functions {
+        indices[function.id] = functions.count
+        functions.append(function)
+      }
+    }
+  }
+
+  class TypeInventory {
+    const types IntMap<Type> = {}
+
+    def remember(type Type) {
+      if type == null || type.id in types { return }
+      types[type.id] = type
+      if type.substitutionCache != null {
+        for substituted in type.substitutionCache.values { remember(substituted) }
+      }
+    }
+  }
+}
