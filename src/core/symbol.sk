@@ -325,6 +325,10 @@ namespace Skew {
   }
 
   class ObjectSymbol : Symbol {
+    # Typed internal storage, emitted as a plain object by JavaScript targets.
+    var isObfuscationRecord = false
+    var isObfuscationArray = false
+
     # Imported JavaScript constructors that require native construction.
     var isJavaScriptClass = false
 
@@ -421,6 +425,7 @@ namespace Skew {
   }
 
   class VariableSymbol : Symbol {
+    var obfuscationIndex = -1
     var type Node = null
     var value Node = null
 
@@ -428,6 +433,7 @@ namespace Skew {
       var clone = new(kind, name)
       clone._cloneFrom(self)
       clone.resolvedType = resolvedType
+      clone.obfuscationIndex = obfuscationIndex
 
       if type != null {
         clone.type = type.clone

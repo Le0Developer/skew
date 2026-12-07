@@ -3,7 +3,6 @@ namespace Skew.Obfuscating.IntegerEncoding {
     const _context PassContext
     const _inventory NameInventory
     const _keys IntMap<int> = {}
-    var _decoder FunctionSymbol = null
 
     def run {
       _collect(_context.global, false)
@@ -17,7 +16,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
       for field in object.variables {
         if field.kind == .VARIABLE_INSTANCE && field.resolvedType == _context.cache.intType &&
           !field.isImportedOrExported && (field.isAutomaticallyGenerated || (!field.isRenamed && !field.shouldKeepnames)) {
-          _keys[field.id] = 1 + (Math.random * 1073741823) as int
+          _keys[field.id] = 1 + (Math.random * 255) as int
         }
       }
     }
@@ -26,36 +25,8 @@ namespace Skew.Obfuscating.IntegerEncoding {
       return Node.createBinary(.BITWISE_XOR, value, _context.cache.createInt(key)).withType(_context.cache.intType)
     }
 
-    def _decode(value Node, key int) Node {
-      if !(_context.options.target is JavaScriptTarget) && !(_context.options.target is TypeScriptTarget) { return _xor(value, key) }
-      if _decoder == null {
-        var owner = _context.global
-        _decoder = FunctionSymbol.new(.FUNCTION_GLOBAL, _inventory.fresh(false))
-        _decoder.parent = owner
-        _decoder.scope = FunctionScope.new(owner.scope, _decoder)
-        _decoder.state = .INITIALIZED
-        _decoder.flags |= .IS_AUTOMATICALLY_GENERATED | .IS_INLINING_PREVENTED
-        _decoder.resolvedType = Type.new(.SYMBOL, _decoder)
-        _decoder.resolvedType.returnType = _context.cache.intType
-        _decoder.returnType = Node.createType(_context.cache.intType)
-        for name in ["a", "b"] {
-          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, name)
-          argument.initializeWithType(_context.cache.intType)
-          argument.scope = _decoder.scope
-          _decoder.scope.reserveName(name, argument)
-          _decoder.arguments.append(argument)
-        }
-        _decoder.resolvedType.argumentTypes = [_context.cache.intType, _context.cache.intType]
-        _decoder.argumentOnlyType = _context.cache.createLambdaType(_decoder.resolvedType.argumentTypes, null)
-        var raw = Node.createSymbolReference(_decoder.arguments[0])
-        # JS uses loose equality for these statically typed operands. Preserve
-        # the absent field value observed by virtual calls from base constructors.
-        var absent = Node.createBinary(.EQUAL, raw.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType)
-        var decoded = Node.createBinary(.BITWISE_XOR, raw.clone, Node.createSymbolReference(_decoder.arguments[1])).withType(_context.cache.intType)
-        _decoder.block = Node.createBlock.appendChild(Node.createReturn(Node.createHook(absent, raw, decoded).withType(_context.cache.intType)))
-        owner.functions.append(_decoder)
-      }
-      return Node.createSymbolCall(_decoder).appendChild(value).appendChild(_context.cache.createInt(key))
+    def _decode(value Node, key int, parent Symbol) Node {
+      return InlineCodec.transform(_context, _inventory, value, key, parent.asFunctionSymbol, null)
     }
 
     def _object(object ObjectSymbol) {
@@ -64,7 +35,23 @@ namespace Skew.Obfuscating.IntegerEncoding {
         if function.block != null { _visit(function.block, function.scope, function) }
       }
       for field in object.variables {
-        if field.value != null { _visit(field.value, field.scope, field.parent) }
+        if field.value != null {
+          var lambda = FunctionSymbol.new(.FUNCTION_LOCAL, "a")
+          lambda.scope = FunctionScope.new(field.scope, lambda)
+          lambda.parent = field.parent
+          lambda.state = .INITIALIZED
+          lambda.block = Node.createBlock
+          var type = field.value.resolvedType
+          lambda.resolvedType = Type.new(.SYMBOL, lambda)
+          lambda.resolvedType.argumentTypes = []
+          lambda.resolvedType.returnType = type
+          lambda.returnType = Node.createType(type)
+          _visit(field.value, lambda.scope, lambda)
+          if lambda.block.hasChildren {
+            lambda.block.appendChild(Node.createReturn(field.value))
+            field.value = Node.createCall(Node.createLambda(lambda).withType(_context.cache.createLambdaType([], type))).withType(type)
+          }
+        }
         if field.id in _keys {
           field.value = _xor(field.value != null ? field.value : _context.cache.createInt(0), _keys[field.id])
         }
@@ -95,7 +82,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
       }
       for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, scope, parent) }
       if (node.kind == .DOT || node.kind == .NAME) && node.symbol != null && node.symbol.id in _keys {
-        node.become(_decode(node.cloneAndStealChildren, _keys[node.symbol.id]))
+        node.become(_decode(node.cloneAndStealChildren, _keys[node.symbol.id], parent))
       }
     }
 
@@ -116,7 +103,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
     # C++ base initializer expressions cannot use locals declared in the body.
     def _initializer(node Node, enclosing FunctionSymbol) {
       var owner = enclosing.parent.asObjectSymbol
-      var helper = FunctionSymbol.new(.FUNCTION_GLOBAL, owner.scope.generateName("a"))
+      var helper = FunctionSymbol.new(.FUNCTION_GLOBAL, _inventory.fresh(false))
       helper.parent = owner
       helper.scope = FunctionScope.new(owner.scope, helper)
       helper.state = .INITIALIZED
@@ -148,7 +135,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
     }
 
     def _local(value Node, lambda FunctionSymbol) Node {
-      var variable = VariableSymbol.new(.VARIABLE_LOCAL, lambda.scope.generateName("a"))
+      var variable = VariableSymbol.new(.VARIABLE_LOCAL, _inventory.local(lambda.scope))
       variable.initializeWithType(value.resolvedType)
       variable.scope = lambda.scope
       variable.value = value
@@ -173,7 +160,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
         target.prependChild(_local(receiver, lambda))
       }
       var old Node = null
-      if kind != .ASSIGN { old = _local(_decode(target.clone, key), lambda) }
+      if kind != .ASSIGN { old = _local(_decode(target.clone, key, lambda), lambda) }
       var value = kind.isUnaryAssign ? _context.cache.createInt(1) : node.firstChild.remove
       if kind != .ASSIGN { value = Node.createBinary(operatorInfo[kind].assignKind, old.clone, value).withType(_context.cache.intType) }
       # A typed local retains the language's integer truncation before encoding.
@@ -189,19 +176,20 @@ namespace Skew.Obfuscating.IntegerEncoding {
             while statement.hasChildren {
               var declaration = statement.firstChild.remove
               var variable = declaration.symbol.asVariableSymbol
-              var initial = declaration.variableValue.remove
+              var initial = declaration.variableValue
+              if initial != null { initial.remove }
               variable.value = null
               variable.scope = scope
-              variable.name = scope.generateName("a")
+              variable.name = _inventory.local(scope)
               declarations.appendChild(declaration)
-              sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), initial).withType(variable.resolvedType))
+              if initial != null { sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), initial).withType(variable.resolvedType)) }
             }
           } else if statement.kind == .EXPRESSION { sequence.appendChild(statement.expressionValue.remove) }
           else { sequence.appendChild(statement.returnValue.remove) }
         }
         var function = parent.asFunctionSymbol
         var first = function.block.firstChild
-        if first != null && first.isSuperCallStatement { function.block.insertChildAfter(first, declarations) }
+        if _context.options.target is CPlusPlusTarget && first != null && first.isSuperCallStatement { function.block.insertChildAfter(first, declarations) }
         else { function.block.prependChild(declarations) }
         node.become(sequence)
       } else {

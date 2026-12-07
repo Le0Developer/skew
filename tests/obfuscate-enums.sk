@@ -1,0 +1,83 @@
+namespace Skew.Tests {
+  def testObfuscateEnums {
+    test("enum command-line options", expect => {
+      var check = (arguments List<string>, expected string) => {
+        var log = Log.new
+        arguments.append("--no-output")
+        arguments.append("--target=js")
+        var options = parseOptions(log, Options.Parser.new, arguments)
+        expect("", log.toString)
+        expect(expected, options.shuffleEnumOrder.toString)
+      }
+      check(["--shuffle-enum-order"], "true")
+      check(["--obfuscate"], "true")
+      check(["--obfuscate", "--shuffle-enum-order=false"], "false")
+      check(["--shuffle-enum-order=false", "--obfuscate"], "false")
+      check(["--release"], "false")
+    })
+    testObfuscateEnumsAPI
+    var source = "
+enum Color { RED
+GREEN
+BLUE }
+@entry
+def main {
+  dynamic.result(Color.RED as int)
+  dynamic.result(Color.GREEN as int)
+  dynamic.result(Color.BLUE as int)
+  dynamic.result(Color.RED < Color.GREEN)
+  dynamic.result(Color.BLUE.toString)
+  dynamic.result((1 as Color).toString)
+}
+"
+    SimpleTest.new(expect => {
+      var observed StringMap<bool> = {}
+      for iteration in 0..4 {
+        var options = CompilerOptions.new
+        options.shuffleEnumOrder = true
+        options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+        var log = Log.new
+        var result = compile(log, options, [Source.new("<stdin>", "enum Cases { A, B, C, D, E, F, G, H, I, J, K, L }\n@export\nenum Public { A, B, C }\nflags Bits { A, B, C }")])
+        expect("", log.toString)
+        var order = ""
+        for variable in result.global.members["Cases"].asObjectSymbol.variables {
+          if variable.kind == .VARIABLE_ENUM_OR_FLAGS {
+            order += variable.name
+            expect((variable.name[0] - 'A').toString, variable.value.asInt.toString)
+          }
+        }
+        for name in ["Public", "Bits"] {
+          var stable = ""
+          for variable in result.global.members[name].asObjectSymbol.variables {
+            if variable.kind == .VARIABLE_ENUM_OR_FLAGS { stable += variable.name }
+          }
+          expect("ABC", stable)
+        }
+        expect("12", order.count.toString)
+        observed[order] = true
+      }
+      expect("true", (observed.count > 1).toString)
+    }).rename("Enum declaration shuffling preserves values and uses fresh order")
+    executionTest(source, "0\n1\n2\ntrue\nBLUE\nGREEN").shuffleEnumOrder
+  }
+  if TARGET == .JAVASCRIPT {
+    def testObfuscateEnumsAPI {
+      test("enum API options", expect => {
+        var check = (json string, expected string) => {
+          var arguments = dynamic.JSON.parse(json)
+          arguments.inputs = []
+          arguments.target = "js"
+          var options = API.parseOptions(arguments, [])
+          expect(expected, options.shuffleEnumOrder.toString)
+        }
+        check("{}", "false")
+        check("{\"shuffleEnumOrder\":true}", "true")
+        check("{\"obfuscate\":true}", "true")
+        check("{\"obfuscate\":true,\"shuffleEnumOrder\":false}", "false")
+      })
+    }
+  } else {
+    def testObfuscateEnumsAPI {}
+  }
+
+}

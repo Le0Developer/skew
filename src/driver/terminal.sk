@@ -14,6 +14,7 @@ namespace Skew {
     MESSAGE_LIMIT
     NO_OUTPUT
     OBFUSCATE
+    SHUFFLE_ENUM_ORDER
     SHUFFLE_ARGUMENT_ORDER
     SCRAMBLE_OBJECT_LAYOUT
     ENCODE_INTEGERS
@@ -255,6 +256,7 @@ namespace Skew {
       "Pass 0 to disable the message limit. The default is \(DEFAULT_MESSAGE_LIMIT).")
     parser.define(.STRING_LIST, .DEFINE, "--define", "Override variable values at compile time.")
     parser.define(.BOOL, .OBFUSCATE, "--obfuscate", "Enable all obfuscation options. Individual options can override this with =false.")
+    parser.define(.BOOL, .SHUFFLE_ENUM_ORDER, "--shuffle-enum-order", "Randomize internal enum declaration order while preserving numeric values.")
     parser.define(.BOOL, .SHUFFLE_ARGUMENT_ORDER, "--shuffle-argument-order", "Randomize internal function argument order, excluding arrow functions.")
     parser.define(.BOOL, .SCRAMBLE_OBJECT_LAYOUT, "--scramble-object-layout", "Redistribute internal fields into typed storage objects with short reusable property names.")
     parser.define(.BOOL, .ENCODE_INTEGERS, "--encode-integers", "Encode internal integer field values and rewrite their reads and writes.")
@@ -297,6 +299,7 @@ namespace Skew {
     options.globalizeAllFunctions = parser.boolForOption(.GLOBALIZE_FUNCTIONS, releaseFlag)
     options.inlineAllFunctions = parser.boolForOption(.INLINE_FUNCTIONS, releaseFlag)
     var obfuscateFlag = parser.boolForOption(.OBFUSCATE, false)
+    options.shuffleEnumOrder = parser.boolForOption(.SHUFFLE_ENUM_ORDER, obfuscateFlag)
     options.shuffleArgumentOrder = parser.boolForOption(.SHUFFLE_ARGUMENT_ORDER, obfuscateFlag)
     options.scrambleObjectLayout = parser.boolForOption(.SCRAMBLE_OBJECT_LAYOUT, obfuscateFlag)
     options.encodeIntegers = parser.boolForOption(.ENCODE_INTEGERS, obfuscateFlag)

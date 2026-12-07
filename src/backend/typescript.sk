@@ -371,6 +371,23 @@ namespace Skew {
         return
       }
 
+      if symbol.isObfuscationRecord {
+        _emitNewlineBeforeSymbol(symbol)
+        _emit(_indent + "export interface " + _mangleName(symbol))
+        _emitTypeParameters(symbol.parameters)
+        _emit(" {\n")
+        _increaseIndent
+        for field in symbol.variables {
+          _emit(_indent + (field.obfuscationIndex >= 0 ? field.obfuscationIndex.toString : _mangleName(field)) + ": ")
+          _emitExpressionOrType(field.type, field.resolvedType)
+          _emit(";\n")
+        }
+        _decreaseIndent
+        _emit(_indent + "}\n")
+        _emitNewlineAfterSymbol(symbol)
+        return
+      }
+
       _emitNewlineBeforeSymbol(symbol)
       _emitComments(symbol.comments)
       _emit(_indent)
@@ -1305,16 +1322,12 @@ namespace Skew {
         }
 
         case .DOT {
-          var innerComments = node.innerComments
           _emitExpression(node.dotTarget, .MEMBER)
-          if innerComments != null {
-            _increaseIndent
-            _emit("\n")
-            _emitComments(innerComments)
-            _emit(_indent)
-            _decreaseIndent
+          if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE && node.symbol.asVariableSymbol.obfuscationIndex >= 0 {
+            _emit("[\(node.symbol.asVariableSymbol.obfuscationIndex)]")
+          } else {
+            _emit("." + (node.symbol != null ? _mangleName(node.symbol) : node.asString))
           }
-          _emit("." + (symbol != null ? _mangleName(symbol) : node.asString))
         }
 
         case .STRING_INTERPOLATION {

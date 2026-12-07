@@ -53,10 +53,16 @@ namespace Skew.Tests {
     }
 
     def obfuscate CompilerTest {
+      _options.shuffleEnumOrder = true
       _options.shuffleArgumentOrder = true
       _options.scrambleObjectLayout = true
       _options.encodeIntegers = true
       _options.obfuscateVirtualMethods = true
+      return self
+    }
+
+    def shuffleEnumOrder CompilerTest {
+      _options.shuffleEnumOrder = true
       return self
     }
 
@@ -457,6 +463,7 @@ namespace Skew.Tests {
     testJavaScriptMinify
     testParsing
     testObfuscate
+    testObfuscateEnums
     testSimple
 
     # Unit tests

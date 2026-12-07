@@ -5,10 +5,21 @@ namespace Skew.Obfuscating.Layout {
     const _objects List<ObjectSymbol> = []
     const _slots IntMap<VariableSymbol> = {}
     const _owners IntMap<ObjectSymbol> = {}
-    const _getters IntMap<FunctionSymbol> = {}
+    const _earlyConstruction IntMap<bool> = {}
+    var _nextShape = 0
 
     def run {
       _collect(_context.global)
+      _nextShape = (Math.random * 3) as int
+      if _context.options.target is TypeScriptTarget {
+        for object in _objects {
+          for function in object.functions {
+            if function.kind == .FUNCTION_CONSTRUCTOR && function.block != null && _exposesSelf(function.block, function.this) {
+              _earlyConstruction[object.id] = true
+            }
+          }
+        }
+      }
       for object in _objects { _split(object) }
       _visitObject(_context.global)
     }
@@ -40,7 +51,7 @@ namespace Skew.Obfuscating.Layout {
       if owner.kind != .OBJECT_CLASS || owner.isImportedOrExported { return }
       # An imported base can contain properties invisible to the compiler.
       for base = owner.baseClass; base != null; base = base.baseClass {
-        if base.isImported { return }
+        if base.isImported || base.id in _earlyConstruction { return }
       }
       var fields = owner.variables.filter(field => field.kind == .VARIABLE_INSTANCE && !field.isImportedOrExported && !field.isRenamed && !field.shouldKeepnames)
       if fields.isEmpty { return }
@@ -59,6 +70,7 @@ namespace Skew.Obfuscating.Layout {
       var storageObjects List<ObjectSymbol> = []
       var constructors List<FunctionSymbol> = []
       var environments List<Environment> = []
+      var indexed List<bool> = []
       var count = Math.min(2, fields.count)
       var next = 0
       for i in 0..count {
@@ -70,6 +82,10 @@ namespace Skew.Obfuscating.Layout {
         storage.parent = _context.global
         storage.scope = ObjectScope.new(_context.global.scope, storage)
         storage.state = .INITIALIZED
+        storage.isObfuscationRecord = true
+        var shape = fields.count > 2 && (_context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget) ? _nextShape++ % 3 : 0
+        storage.isObfuscationArray = shape == 1
+        indexed.append(shape != 0)
         storage.resolvedType = Type.new(.SYMBOL, storage)
         storage.flags |= .IS_AUTOMATICALLY_GENERATED
         _context.global.members[storage.name] = storage
@@ -114,39 +130,9 @@ namespace Skew.Obfuscating.Layout {
         storage.functions.append(constructor)
         storage.members["new"] = constructor
         constructors.append(constructor)
-        # A base constructor can dispatch into derived code before derived
-        # initializers run. Accessors allocate storage on that first access;
-        # the later eager initialization must preserve the same object. C++
-        # constructor dispatch stays within the class being initialized.
-        if !(_context.options.target is CPlusPlusTarget) {
-          while _name(next) in used { next++ }
-          var getter = FunctionSymbol.new(.FUNCTION_INSTANCE, _name(next++))
-          used[getter.name] = true
-          getter.parent = owner
-          getter.scope = FunctionScope.new(owner.scope, getter)
-          getter.state = .INITIALIZED
-          _pin(getter)
-          getter.this = VariableSymbol.new(.VARIABLE_ARGUMENT, "self")
-          getter.this.flags |= .IS_CONST
-          getter.this.initializeWithType(_context.cache.parameterize(owner.resolvedType))
-          getter.resolvedType = Type.new(.SYMBOL, getter)
-          getter.resolvedType.argumentTypes = []
-          getter.resolvedType.returnType = storageType
-          getter.returnType = Node.createType(storageType)
-          getter.argumentOnlyType = _context.cache.createLambdaType([], null)
-          var target = Node.createMemberReference(Node.createSymbolReference(getter.this), slot)
-          var test = _context.options.target is CSharpTarget ?
-            Node.createBinary(.EQUAL, target.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType) :
-            Node.createUnary(.NOT, target.clone).withType(_context.cache.boolType)
-          var allocate = Node.createBinary(.ASSIGN, target.clone, _allocation(constructor, storageType)).withType(storageType)
-          getter.block = Node.createBlock
-            .appendChild(Node.createIf(test, Node.createBlock.appendChild(Node.createExpression(allocate)), null))
-            .appendChild(Node.createReturn(target))
-          owner.functions.append(getter)
-          owner.members[getter.name] = getter
-          _getters[slot.id] = getter
-          _inventory.remember(getter)
-        }
+        # C# field initializers run before base construction. JavaScript uses
+        # constructor prologues; native C++ initializes after its base call.
+        if _context.options.target is CSharpTarget { slot.value = _allocation(constructor, storageType) }
       }
       for i in 0..fields.count {
         var field = fields[i]
@@ -157,6 +143,7 @@ namespace Skew.Obfuscating.Layout {
         field.parent = storage
         field.scope = storage.scope
         field.name = _name(i / count)
+        if indexed[bucket] { field.obfuscationIndex = i / count }
         _pin(field)
         field.resolvedType = _context.cache.substitute(field.resolvedType, environments[bucket])
         field.type = Node.createType(field.resolvedType)
@@ -168,29 +155,63 @@ namespace Skew.Obfuscating.Layout {
       }
       owner.variables = owner.variables.filter(field => !(field.id in _slots))
       for function in owner.functions {
-        if function.kind != .FUNCTION_CONSTRUCTOR || function.block == null { continue }
+        if function.kind != .FUNCTION_CONSTRUCTOR || function.block == null || _context.options.target is CSharpTarget { continue }
         var first = function.block.firstChild
         if first != null && first.isSuperCallStatement {
           # Same-class delegation is initialized by its target constructor.
           var call = first.expressionValue
           if call.symbol != null && call.symbol.parent == owner { continue }
-          first = first.nextSibling
+          # ES5 JavaScript can allocate derived storage before calling the
+          # base constructor, so virtual callbacks see the same object.
+          if !(_context.options.target is JavaScriptTarget) { first = first.nextSibling }
         }
         for i in 0..count {
           var slot = slots[i]
           var type = slot.resolvedType
-          var getter = _getters.get(slot.id, null)
-          if getter != null {
-            function.block.insertChildBefore(first, Node.createExpression(_get(getter, Node.createSymbolReference(function.this), type)))
-          } else {
-            var target = Node.createMemberReference(Node.createSymbolReference(function.this), slot)
-            function.block.insertChildBefore(first, Node.createExpression(Node.createBinary(.ASSIGN, target, _allocation(constructors[i], type)).withType(type)))
-          }
+          var target = Node.createMemberReference(Node.createSymbolReference(function.this), slot)
+          function.block.insertChildBefore(first, Node.createExpression(Node.createBinary(.ASSIGN, target, _allocation(constructors[i], type)).withType(type)))
         }
       }
     }
 
+    # TypeScript must call super before touching this. Preserve the layout of
+    # derived types whose base constructors can expose the instance that early.
+    def _containsSelf(node Node, receiverSymbol VariableSymbol) bool {
+      if node == null { return false }
+      if node.symbol == receiverSymbol { return true }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _containsSelf(child, receiverSymbol) { return true }
+      }
+      return false
+    }
+
+    def _exposesSelf(node Node, receiverSymbol VariableSymbol) bool {
+      if receiverSymbol == null { return false }
+      if node.kind == .CALL && !(node.callValue.kind == .SUPER && node.symbol != null && node.symbol.kind == .FUNCTION_CONSTRUCTOR) {
+        if node.callValue.kind == .SUPER || _containsSelf(node, receiverSymbol) { return true }
+      }
+      if node.kind == .LAMBDA && _containsSelf(node, receiverSymbol) { return true }
+      if node.kind.isBinaryAssign && _containsSelf(node.binaryRight, receiverSymbol) { return true }
+      if node.kind == .VARIABLE && _containsSelf(node.variableValue, receiverSymbol) { return true }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _exposesSelf(child, receiverSymbol) { return true }
+      }
+      return false
+    }
+
     def _allocation(constructor FunctionSymbol, type Type) Node {
+      if _context.options.target is JavaScriptTarget {
+        return Node.createInitializer(type.symbol.asObjectSymbol.isObfuscationArray ? .INITIALIZER_LIST : .INITIALIZER_MAP).withType(type)
+      }
+      if _context.options.target is TypeScriptTarget {
+        var literal = Node.createInitializer(type.symbol.asObjectSymbol.isObfuscationArray ? .INITIALIZER_LIST : .INITIALIZER_MAP).withType(.DYNAMIC)
+        # An empty array starts without its numeric properties. Its internal
+        # interface describes the fields assigned by the owner constructor.
+        if type.symbol.asObjectSymbol.isObfuscationArray {
+          literal = Node.createCast(literal, Node.createName("unknown").withType(.DYNAMIC)).withType(.DYNAMIC)
+        }
+        return Node.createCast(literal, Node.createType(type)).withType(type)
+      }
       var call = Node.createSymbolCall(constructor).withType(type)
       if type.isParameterized {
         var reference = call.callValue.remove
@@ -199,11 +220,6 @@ namespace Skew.Obfuscating.Layout {
         call.prependChild(parameterize)
       }
       return call
-    }
-
-    def _get(getter FunctionSymbol, receiver Node, type Type) Node {
-      var reference = Node.createMemberReference(receiver, getter)
-      return Node.createCall(reference).withSymbol(getter).withType(type)
     }
 
     def _visitObject(object ObjectSymbol) {
@@ -229,11 +245,6 @@ namespace Skew.Obfuscating.Layout {
       }
       var access = Node.createMemberReference(receiver, slot)
       if type != null { access.resolvedType = _context.cache.substitute(slot.resolvedType, type.environment) }
-      var getter = _getters.get(slot.id, null)
-      if getter != null {
-        var target = access.dotTarget.remove
-        access = _get(getter, target, access.resolvedType)
-      }
       node.appendChild(access)
       node.content = StringContent.new(node.symbol.name)
     }

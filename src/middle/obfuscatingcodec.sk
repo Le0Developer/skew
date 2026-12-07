@@ -1,0 +1,33 @@
+namespace Skew.Obfuscating {
+  # Compiler-only builder: every codec is emitted at its individual use site.
+  namespace InlineCodec {
+    def transform(context PassContext, inventory NameInventory, value Node, key int, enclosing FunctionSymbol, temporaries Node) Node {
+      var type = context.cache.intType
+      if !(context.options.target is JavaScriptTarget) && !(context.options.target is TypeScriptTarget) {
+        return Node.createBinary(.BITWISE_XOR, value, context.cache.createInt(key)).withType(type)
+      }
+      var scope = enclosing != null ? enclosing.scope : context.global.scope
+      var variable = VariableSymbol.new(.VARIABLE_LOCAL, inventory.local(scope))
+      variable.initializeWithType(type)
+      variable.scope = scope
+      var declaration = Node.createVariable(variable)
+      if temporaries != null { temporaries.appendChild(declaration) }
+      else {
+        var declarations = Node.createVariables.appendChild(declaration)
+        # These targets allow local declarations before super; their values
+        # are then available while evaluating the base-call arguments.
+        enclosing.block.prependChild(declarations)
+      }
+      var raw = Node.createSymbolReference(variable)
+      var absent = Node.createBinary(.EQUAL, raw.clone.withType(.DYNAMIC), Node.createNull.withType(.NULL)).withType(context.cache.boolType)
+      if context.options.target is TypeScriptTarget || context.options.target is JavaScriptTarget {
+        var missing = Node.createBinary(.EQUAL, raw.clone.withType(.DYNAMIC), Node.createName("undefined").withType(.DYNAMIC)).withType(context.cache.boolType)
+        absent = Node.createBinary(.LOGICAL_OR, absent, missing).withType(context.cache.boolType)
+      }
+      var decoded = Node.createBinary(.BITWISE_XOR, raw.clone, context.cache.createInt(key)).withType(type)
+      return Node.createSequence.withType(type)
+        .appendChild(Node.createBinary(.ASSIGN, raw.clone, value).withType(type))
+        .appendChild(Node.createHook(absent, raw, decoded).withType(type))
+    }
+  }
+}

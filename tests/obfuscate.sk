@@ -1022,23 +1022,12 @@ def main { dynamic.result(Item.new(7).value) }
 ", "
 (function() {
   function main() {
-    result(new Item(7).b().a);
+    result(new Item(7).a.a);
   }
 
   function Item(value) {
-    this.b();
-    this.b().a = value;
-  }
-
-  Item.prototype.b = function() {
-    if (!this.a) {
-      this.a = new F();
-    }
-
-    return this.a;
-  };
-
-  function F() {
+    this.a = {};
+    this.a.a = value;
   }
 
   main();
@@ -1069,6 +1058,121 @@ def main { dynamic.result(combine(1, 2, 3)) }
   options.scrambleObjectLayout = false
   options.encodeIntegers = false
   options.obfuscateVirtualMethods = false
+})
+
+# Storage shapes are ordinary objects or arrays with direct field accesses.
+var shapes = "
+class ShapeFirst { var w int
+var x string
+var y bool
+var z int }
+class ShapeSecond { var w int
+var x string
+var y bool
+var z int }
+@entry
+def main {
+  var first = ShapeFirst.new(1, \"two\", true, 3)
+  var second = ShapeSecond.new(4, \"five\", false, 6)
+  dynamic.result(first.w)
+  dynamic.result(first.x)
+  dynamic.result(first.y)
+  dynamic.result(first.z)
+  dynamic.result(second.w)
+  dynamic.result(second.x)
+  dynamic.result(second.y)
+  dynamic.result(second.z)
+}
+"
+executionTest(shapes, "1\ntwo\ntrue\n3\n4\nfive\nfalse\n6").scrambleObjectLayout
+executionTest(shapes, "1\ntwo\ntrue\n3\n4\nfive\nfalse\n6").obfuscate.release
+
+test("layout mixes plain objects, arrays and numeric object properties", expect => {
+  var options = CompilerOptions.new
+  options.target = JavaScriptTarget.new
+  options.scrambleObjectLayout = true
+  options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+  var log = Log.new
+  var result = compile(log, options, [Source.new("<stdin>", shapes)])
+  expect("", log.toString)
+  var arrays = 0
+  var indexedObjects = 0
+  var namedObjects = 0
+  for object in result.global.objects {
+    if object.isObfuscationRecord {
+      if object.isObfuscationArray { arrays++ }
+      else if object.variables.any(field => field.obfuscationIndex >= 0) { indexedObjects++ }
+      else { namedObjects++ }
+    }
+    if object.kind == .OBJECT_CLASS && !object.isImported {
+      for function in object.functions {
+        expect("false", (function.kind == .FUNCTION_INSTANCE && function.isAutomaticallyGenerated).toString)
+      }
+    }
+  }
+  expect("true", (arrays > 0 && indexedObjects > 0 && namedObjects > 0).toString)
+})
+
+# Every possible short key must decode zero-valued ciphertext correctly.
+executionTest("
+class EncodedRange { var stored int }
+@entry
+def main {
+  var item = EncodedRange.new(0)
+  var total = 0
+  for value in 0..256 {
+    item.stored = value
+    total += item.stored
+  }
+  dynamic.result(total)
+}
+", "
+32640
+").encodeIntegers.release
+
+# Integer representations are inline, with short keys and no runtime codec.
+test("integer and virtual codecs are inline with 8-bit keys", expect => {
+  var options = CompilerOptions.new
+  options.target = JavaScriptTarget.new
+  options.encodeIntegers = true
+  options.obfuscateVirtualMethods = true
+  options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+  var log = Log.new
+  var result = compile(log, options, [Source.new("<stdin>", "
+interface InlineOperation { def value(n int) int }
+class InlineItem :: InlineOperation {
+  var stored = 7
+  def value(n int) int { stored += n
+return stored }
+}
+var item = InlineItem.new
+var initial = item.value(1)
+@entry
+def main { dynamic.result(initial)
+dynamic.result(item.value(2)) }
+")])
+  expect("", log.toString)
+  var keys = 0
+  var scan fn(Node)
+  scan = node => {
+    if node.kind == .BITWISE_XOR {
+      expect("true", node.binaryRight.isInt.toString)
+      expect("true", (node.binaryRight.asInt > 0 && node.binaryRight.asInt <= 255).toString)
+      keys++
+    }
+    for child = node.firstChild; child != null; child = child.nextSibling { scan(child) }
+  }
+  var visit fn(ObjectSymbol)
+  visit = object => {
+    for function in object.functions {
+      expect("false", (function.kind == .FUNCTION_GLOBAL && function.isAutomaticallyGenerated).toString)
+      if function.block != null { scan(function.block) }
+    }
+    for variable in object.variables { if variable.value != null { scan(variable.value) } }
+    for child in object.objects { visit(child) }
+  }
+  visit(result.global)
+  expect("true", (keys > 0).toString)
 })
 
 # CLI options expand the umbrella before applying individual overrides.

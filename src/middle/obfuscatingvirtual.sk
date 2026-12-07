@@ -6,7 +6,6 @@ namespace Skew.Obfuscating.VirtualConventions {
     const _types TypeInventory
     const _counts IntMap<int> = {}
     const _keys IntMap<int> = {}
-    var _codec FunctionSymbol = null
 
     def prepare {
       # One externally visible member protects the entire dispatch family.
@@ -29,7 +28,7 @@ namespace Skew.Obfuscating.VirtualConventions {
         if group in blocked || !_families.isVirtual(function) { continue }
         if !(group in counts) {
           counts[group] = 1 + ((Math.random * 3) as int)
-          keys[group] = 1 + ((Math.random * 65535) as int)
+          keys[group] = 1 + ((Math.random * 255) as int)
         }
         _counts[function.id] = counts[group]
         if !(group in unencoded) { _keys[function.id] = keys[group] }
@@ -80,40 +79,6 @@ namespace Skew.Obfuscating.VirtualConventions {
       return name
     }
 
-    def _xor(value Node, key int) Node {
-      if !(_context.options.target is JavaScriptTarget) && !(_context.options.target is TypeScriptTarget) {
-        return Node.createBinary(.BITWISE_XOR, value, _context.cache.createInt(key)).withType(_context.cache.intType)
-      }
-      if _codec == null {
-        var owner = _context.global
-        _codec = FunctionSymbol.new(.FUNCTION_GLOBAL, _inventory.fresh(false))
-        _codec.parent = owner
-        _codec.scope = FunctionScope.new(owner.scope, _codec)
-        _codec.state = .INITIALIZED
-        _codec.flags |= .IS_AUTOMATICALLY_GENERATED | .IS_INLINING_PREVENTED
-        _codec.resolvedType = Type.new(.SYMBOL, _codec)
-        _codec.resolvedType.returnType = _context.cache.intType
-        _codec.returnType = Node.createType(_context.cache.intType)
-        for argumentName in ["a", "b"] {
-          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, argumentName)
-          argument.initializeWithType(_context.cache.intType)
-          argument.scope = _codec.scope
-          _codec.scope.reserveName(argumentName, argument)
-          _codec.arguments.append(argument)
-        }
-        _codec.resolvedType.argumentTypes = [_context.cache.intType, _context.cache.intType]
-        _codec.argumentOnlyType = _context.cache.createLambdaType(_codec.resolvedType.argumentTypes, null)
-        var raw = Node.createSymbolReference(_codec.arguments[0])
-        # An int field can still be absent during JS base construction. The
-        # symmetric codec preserves null/undefined and evaluates its input once.
-        var absent = Node.createBinary(.EQUAL, raw.clone, Node.createNull.withType(.NULL)).withType(_context.cache.boolType)
-        var encoded = Node.createBinary(.BITWISE_XOR, raw.clone, Node.createSymbolReference(_codec.arguments[1])).withType(_context.cache.intType)
-        _codec.block = Node.createBlock.appendChild(Node.createReturn(Node.createHook(absent, raw, encoded).withType(_context.cache.intType)))
-        owner.functions.append(_codec)
-      }
-      return Node.createSymbolCall(_codec).appendChild(value).appendChild(_context.cache.createInt(key))
-    }
-
     def returnKey(function FunctionSymbol) int {
       return _keys.get(function.id, 0)
     }
@@ -128,14 +93,14 @@ namespace Skew.Obfuscating.VirtualConventions {
       for i in 0..count { node.appendChild(_context.cache.createInt((Math.random * 65536) as int)) }
     }
 
-    def decodeCall(node Node, key int) {
-      if key != 0 { node.become(_xor(node.cloneAndStealChildren, key)) }
+    def decodeCall(node Node, key int, enclosing FunctionSymbol, temporaries Node) {
+      if key != 0 { node.become(InlineCodec.transform(_context, _inventory, node.cloneAndStealChildren, key, enclosing, temporaries)) }
     }
 
-    def encodeReturn(node Node, key int) {
+    def encodeReturn(node Node, key int, enclosing FunctionSymbol, temporaries Node) {
       if node.kind == .RETURN && key != 0 && node.returnValue != null {
         var value = node.returnValue.remove
-        node.appendChild(_xor(value, key))
+        node.appendChild(InlineCodec.transform(_context, _inventory, value, key, enclosing, temporaries))
       }
     }
   }

@@ -754,7 +754,7 @@ namespace Skew {
     }
 
     def _emitObject(symbol ObjectSymbol) {
-      if symbol.isImported {
+      if symbol.isImported || symbol.isObfuscationRecord {
         return
       }
 
@@ -1427,7 +1427,11 @@ namespace Skew {
 
         case .DOT {
           _emitExpression(node.dotTarget, .MEMBER)
-          _emit("." + (node.symbol != null ? _mangleName(node.symbol) : node.asString))
+          if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE && node.symbol.asVariableSymbol.obfuscationIndex >= 0 {
+            _emit("[\(node.symbol.asVariableSymbol.obfuscationIndex)]")
+          } else {
+            _emit("." + (node.symbol != null ? _mangleName(node.symbol) : node.asString))
+          }
         }
 
         case .CONSTANT {

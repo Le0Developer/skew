@@ -1,0 +1,21 @@
+namespace Skew.Obfuscating.EnumOrder {
+  # Resolution has already assigned case values and built toString tables.
+  # Only case slots move: static initializers retain their relative positions.
+  def shuffle(object ObjectSymbol) {
+    if object.kind == .OBJECT_ENUM && !object.isImportedOrExported {
+      var cases List<VariableSymbol> = []
+      for variable in object.variables {
+        if variable.kind == .VARIABLE_ENUM_OR_FLAGS { cases.append(variable) }
+      }
+      cases.shuffle
+      var index = 0
+      for i in 0..object.variables.count {
+        if object.variables[i].kind == .VARIABLE_ENUM_OR_FLAGS {
+          object.variables[i] = cases[index]
+          index++
+        }
+      }
+    }
+    for child in object.objects { shuffle(child) }
+  }
+}

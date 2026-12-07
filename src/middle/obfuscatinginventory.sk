@@ -34,6 +34,17 @@ namespace Skew.Obfuscating {
       }
     }
 
+    def local(scope Scope) string {
+      var index = 0
+      while true {
+        var name = _name(index++)
+        if !(name in names) && !scope.isNameUsed(name) {
+          scope.reserveName(name, null)
+          return name
+        }
+      }
+    }
+
     def fresh(uppercase bool) string {
       var index = uppercase ? _nextUpper : _nextLower
       while true {
