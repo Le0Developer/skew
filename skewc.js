@@ -18325,8 +18325,8 @@
 
   Skew.Obfuscating.ReturnConventions = {};
 
-  // Homogeneous tuples keep the convention valid on native targets too. Junk
-  // slots read initialized locals and private counters without running user code.
+  // JavaScript tuples can mix types; native tuples retain a uniform element
+  // type. Decoys use distinct initialized locals or synthetic scalar values.
   Skew.Obfuscating.ReturnConventions.Context = function(context, inventory, boundaries) {
     this._context = null;
     this._inventory = null;
@@ -18384,7 +18384,9 @@
       }
 
       if (!counts.has(group1)) {
-        in_IntMap.set(counts, group1, 2 + (Math.random() * 3 | 0) | 0);
+        var type1 = this._context.cache.unwrappedType(function1.resolvedType.returnType);
+        var scalar = type1 == this._context.cache.intType || type1 == this._context.cache.doubleType || type1 == this._context.cache.boolType || type1.isEnumOrFlags();
+        in_IntMap.set(counts, group1, !this._heterogeneous() && !scalar ? 2 : 2 + (Math.random() * 3 | 0) | 0);
         in_IntMap.set(slots, group1, Math.random() * in_IntMap.get1(counts, group1) | 0);
       }
 
@@ -18400,15 +18402,15 @@
       this._types.remember(function2.resolvedType);
 
       if (this._slots.has(function2.id) && function2.returnType != null) {
-        function2.returnType = new Skew.Node(Skew.NodeKind.TYPE).withType(this._context.cache.createListType(function2.resolvedType.returnType));
+        function2.returnType = new Skew.Node(Skew.NodeKind.TYPE).withType(this._tupleType(function2.resolvedType.returnType));
       }
     }
 
     for (var i3 = 0, list3 = Array.from(this._types.types.values()), count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
-      var type1 = in_List.get(list3, i3);
+      var type2 = in_List.get(list3, i3);
 
-      if (type1.symbol != null && this._slots.has(type1.symbol.forwarded().id) && type1.argumentTypes != null) {
-        type1.returnType = this._context.cache.createListType(type1.returnType);
+      if (type2.symbol != null && this._slots.has(type2.symbol.forwarded().id) && type2.argumentTypes != null) {
+        type2.returnType = this._tupleType(type2.returnType);
       }
     }
   };
@@ -18519,7 +18521,7 @@
     if (node.kind == Skew.NodeKind.CALL && node.symbol != null && this._slots.has(node.symbol.forwarded().id)) {
       var id = node.symbol.forwarded().id;
       var type = node.resolvedType;
-      var call = node.cloneAndStealChildren().withType(this._context.cache.createListType(type));
+      var call = node.cloneAndStealChildren().withType(this._tupleType(type));
       node.become(Skew.Node.createIndex(call, this._context.cache.createInt(in_IntMap.get1(this._slots, id))).withType(type).withRange(node.range));
     }
 
@@ -18535,18 +18537,70 @@
       saved.value = value;
       assert(node.parent().kind == Skew.NodeKind.BLOCK);
       node.parent().insertChildBefore(node, new Skew.Node(Skew.NodeKind.VARIABLES).appendChild(Skew.Node.createVariable(saved)));
-      var candidates = visible.filter(function(variable) {
-        return variable.resolvedType == type1;
-      });
-      candidates.push(saved);
-      var tuple = new Skew.Node(Skew.NodeKind.INITIALIZER_LIST).withType(this._context.cache.createListType(type1));
 
-      for (var i = 0, count = in_IntMap.get1(this._counts, enclosing.id); i < count; i = i + 1 | 0) {
-        tuple.appendChild(i == in_IntMap.get1(this._slots, enclosing.id) ? Skew.Node.createSymbolReference(saved) : this._junk(type1, candidates, enclosing));
+      // Do not reuse the saved result, its source identifier, or a previous
+      // decoy. JavaScript permits locals of other types in these private slots.
+      var source = value;
+
+      while (source.kind == Skew.NodeKind.CAST) {
+        source = source.castValue();
+      }
+
+      var candidates = [];
+      var origins = new Map();
+      var actual = this._origin(source.symbol);
+
+      for (var i1 = 0, list = visible, count = list.length; i1 < count; i1 = i1 + 1 | 0) {
+        var variable = in_List.get(list, i1);
+
+        if (!this._heterogeneous() && variable.resolvedType != type1) {
+          continue;
+        }
+
+        var origin = this._origin(variable);
+
+        if (origin == actual || origins.has(origin.id)) {
+          continue;
+        }
+
+        in_IntMap.set(origins, origin.id, true);
+        candidates.push(variable);
+      }
+
+      var salt = 1 + (Math.random() * 252 | 0) | 0;
+      var tuple = new Skew.Node(Skew.NodeKind.INITIALIZER_LIST).withType(this._tupleType(type1));
+
+      for (var i = 0, count1 = in_IntMap.get1(this._counts, enclosing.id); i < count1; i = i + 1 | 0) {
+        tuple.appendChild(i == in_IntMap.get1(this._slots, enclosing.id) ? Skew.Node.createSymbolReference(saved) : this._junk(type1, candidates, enclosing, salt + i | 0));
       }
 
       node.appendChild(tuple);
     }
+  };
+
+  Skew.Obfuscating.ReturnConventions.Context.prototype._origin = function(symbol) {
+    if (symbol == null || symbol.kind != Skew.SymbolKind.VARIABLE_LOCAL) {
+      return symbol;
+    }
+
+    var seen = new Map();
+
+    while (symbol != null && symbol.kind == Skew.SymbolKind.VARIABLE_LOCAL && !seen.has(symbol.id)) {
+      in_IntMap.set(seen, symbol.id, true);
+      var value = symbol.asVariableSymbol().value;
+
+      while (value != null && value.kind == Skew.NodeKind.CAST) {
+        value = value.castValue();
+      }
+
+      if (value == null || value.kind != Skew.NodeKind.NAME || value.symbol == null) {
+        break;
+      }
+
+      symbol = value.symbol;
+    }
+
+    return symbol;
   };
 
   Skew.Obfuscating.ReturnConventions.Context.prototype._declared = function(node, visible) {
@@ -18583,16 +18637,12 @@
     return counter;
   };
 
-  Skew.Obfuscating.ReturnConventions.Context.prototype._numeric = function(value, counter) {
-    if (this._context.options.target instanceof Skew.JavaScriptTarget || this._context.options.target instanceof Skew.TypeScriptTarget) {
-      // Erased int types can contain objects. Avoid running valueOf or any
-      // other user conversion while generating fake state.
-      var kind = Skew.Node.createCall(new Skew.Node(Skew.NodeKind.NAME).withContent(new Skew.StringContent('typeof')).withType(Skew.Type.DYNAMIC)).appendChild(value.clone()).withType(this._context.cache.stringType);
-      var number = Skew.Node.createBinary(Skew.NodeKind.EQUAL, kind, this._context.cache.createString('number')).withType(this._context.cache.boolType);
-      return Skew.Node.createHook(number, value, Skew.Node.createSymbolReference(counter)).withType(this._context.cache.intType);
-    }
+  Skew.Obfuscating.ReturnConventions.Context.prototype._heterogeneous = function() {
+    return this._context.options.target instanceof Skew.JavaScriptTarget || this._context.options.target instanceof Skew.TypeScriptTarget;
+  };
 
-    return value;
+  Skew.Obfuscating.ReturnConventions.Context.prototype._tupleType = function(type) {
+    return this._context.cache.createListType(this._heterogeneous() ? Skew.Type.DYNAMIC : type);
   };
 
   Skew.Obfuscating.ReturnConventions.Context.prototype._update = function(enclosing, visible) {
@@ -18606,7 +18656,7 @@
 
     if (!(candidates.length == 0)) {
       var variable = in_List.get(candidates, Math.random() * candidates.length | 0);
-      operand = this._numeric(Skew.Node.createSymbolReference(variable), counter);
+      operand = Skew.Node.createSymbolReference(variable);
       operand = Skew.Node.createBinary(Skew.NodeKind.BITWISE_AND, operand, this._context.cache.createInt(255)).withType(type);
     }
 
@@ -18624,19 +18674,51 @@
     return Skew.Node.createBinary(Skew.NodeKind.ASSIGN, Skew.Node.createSymbolReference(counter), value).withType(type);
   };
 
-  Skew.Obfuscating.ReturnConventions.Context.prototype._junk = function(type, candidates, enclosing) {
-    var candidate = in_List.get(candidates, Math.random() * candidates.length | 0);
-    var local = Skew.Node.createSymbolReference(candidate);
+  Skew.Obfuscating.ReturnConventions.Context.prototype._junk = function(type, candidates, enclosing, salt) {
+    var local = null;
 
-    if (this._context.cache.unwrappedType(type) != this._context.cache.intType) {
-      return local;
+    if (!(candidates.length == 0)) {
+      var index = Math.random() * candidates.length | 0;
+      var variable = in_List.get(candidates, index);
+      in_List.removeAt(candidates, index);
+      local = Skew.Node.createSymbolReference(variable);
+
+      if (variable.resolvedType != this._context.cache.intType) {
+        return local;
+      }
     }
 
-    var counter = this._counter(enclosing);
-    var changed = !this._updates.has(enclosing.id) && Math.random() < 0.1 ? this._update(enclosing, candidates) : Skew.Node.createSymbolReference(counter);
-    local = this._numeric(local, counter);
-    var noise = Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, changed, local).withType(this._context.cache.intType);
-    return Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, noise, this._context.cache.createInt(1 + (Math.random() * 255 | 0) | 0)).withType(type);
+    var integer = this._context.cache.intType;
+    var unwrapped = this._context.cache.unwrappedType(type);
+
+    if (this._heterogeneous() || unwrapped == integer) {
+      var counter = this._counter(enclosing);
+      var state = !this._updates.has(enclosing.id) && Math.random() < 0.1 ? this._update(enclosing, []) : Skew.Node.createSymbolReference(counter);
+
+      if (local != null) {
+        state = Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, state, local).withType(integer);
+      }
+
+      return Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, state, this._context.cache.createInt(salt)).withType(this._heterogeneous() ? integer : type);
+    }
+
+    if (unwrapped == this._context.cache.boolType) {
+      var bits = Skew.Node.createBinary(Skew.NodeKind.BITWISE_AND, Skew.Node.createSymbolReference(this._counter(enclosing)), this._context.cache.createInt(salt)).withType(integer);
+      return Skew.Node.createBinary(Skew.NodeKind.NOT_EQUAL, bits, this._context.cache.createInt(0)).withType(type);
+    }
+
+    if (unwrapped == this._context.cache.doubleType) {
+      return new Skew.Node(Skew.NodeKind.CONSTANT).withContent(new Skew.DoubleContent(salt + Math.random())).withType(type);
+    }
+
+    if (unwrapped.isEnumOrFlags()) {
+      var value = Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, Skew.Node.createSymbolReference(this._counter(enclosing)), this._context.cache.createInt(salt)).withType(integer);
+      return Skew.Node.createCast(value, new Skew.Node(Skew.NodeKind.TYPE).withType(type)).withType(type);
+    }
+
+    // Native reference tuples have one decoy slot when no compatible local
+    // exists, so this fallback is never repeated in the same tuple.
+    return new Skew.Node(Skew.NodeKind.NULL).withType(type);
   };
 
   Skew.Obfuscating.Context = function(_context, _inventory, _boundaries, _families, _types, _virtual, _shuffle) {

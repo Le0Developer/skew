@@ -1,6 +1,6 @@
 namespace Skew.Obfuscating.ReturnConventions {
-  # Homogeneous tuples keep the convention valid on native targets too. Junk
-  # slots read initialized locals and private counters without running user code.
+  # JavaScript tuples can mix types; native tuples retain a uniform element
+  # type. Decoys use distinct initialized locals or synthetic scalar values.
   class Context {
     const _context PassContext
     const _inventory NameInventory
@@ -43,7 +43,9 @@ namespace Skew.Obfuscating.ReturnConventions {
         var group = _families.group(function)
         if group in _blocked { continue }
         if !(group in counts) {
-          counts[group] = 2 + ((Math.random * 3) as int)
+          var type = _context.cache.unwrappedType(function.resolvedType.returnType)
+          var scalar = type == _context.cache.intType || type == _context.cache.doubleType || type == _context.cache.boolType || type.isEnumOrFlags
+          counts[group] = !_heterogeneous && !scalar ? 2 : 2 + ((Math.random * 3) as int)
           slots[group] = (Math.random * counts[group]) as int
         }
         _slots[function.id] = slots[group]
@@ -54,12 +56,12 @@ namespace Skew.Obfuscating.ReturnConventions {
       for function in _families.functions {
         _types.remember(function.resolvedType)
         if function.id in _slots && function.returnType != null {
-          function.returnType = Node.createType(_context.cache.createListType(function.resolvedType.returnType))
+          function.returnType = Node.createType(_tupleType(function.resolvedType.returnType))
         }
       }
       for type in _types.types.values {
         if type.symbol != null && type.symbol.forwarded.id in _slots && type.argumentTypes != null {
-          type.returnType = _context.cache.createListType(type.returnType)
+          type.returnType = _tupleType(type.returnType)
         }
       }
     }
@@ -127,7 +129,7 @@ namespace Skew.Obfuscating.ReturnConventions {
       if node.kind == .CALL && node.symbol != null && node.symbol.forwarded.id in _slots {
         var id = node.symbol.forwarded.id
         var type = node.resolvedType
-        var call = node.cloneAndStealChildren.withType(_context.cache.createListType(type))
+        var call = node.cloneAndStealChildren.withType(_tupleType(type))
         node.become(Node.createIndex(call, _context.cache.createInt(_slots[id])).withType(type).withRange(node.range))
       } else if node.kind == .RETURN && node.returnValue != null && enclosing != null && enclosing.id in _slots {
         var value = node.returnValue.remove
@@ -140,14 +142,40 @@ namespace Skew.Obfuscating.ReturnConventions {
         saved.value = value
         assert(node.parent.kind == .BLOCK)
         node.parent.insertChildBefore(node, Node.createVariables.appendChild(Node.createVariable(saved)))
-        var candidates = visible.filter(variable => variable.resolvedType == type)
-        candidates.append(saved)
-        var tuple = Node.createList.withType(_context.cache.createListType(type))
+        # Do not reuse the saved result, its source identifier, or a previous
+        # decoy. JavaScript permits locals of other types in these private slots.
+        var source = value
+        while source.kind == .CAST { source = source.castValue }
+        var candidates List<VariableSymbol> = []
+        var origins IntMap<bool> = {}
+        var actual = _origin(source.symbol)
+        for variable in visible {
+          if !_heterogeneous && variable.resolvedType != type { continue }
+          var origin = _origin(variable)
+          if origin == actual || origin.id in origins { continue }
+          origins[origin.id] = true
+          candidates.append(variable)
+        }
+        var salt = 1 + ((Math.random * 252) as int)
+        var tuple = Node.createList.withType(_tupleType(type))
         for i in 0.._counts[enclosing.id] {
-          tuple.appendChild(i == _slots[enclosing.id] ? Node.createSymbolReference(saved) : _junk(type, candidates, enclosing))
+          tuple.appendChild(i == _slots[enclosing.id] ? Node.createSymbolReference(saved) : _junk(type, candidates, enclosing, salt + i))
         }
         node.appendChild(tuple)
       }
+    }
+
+    def _origin(symbol Symbol) Symbol {
+      if symbol == null || symbol.kind != .VARIABLE_LOCAL { return symbol }
+      var seen IntMap<bool> = {}
+      while symbol != null && symbol.kind == .VARIABLE_LOCAL && !(symbol.id in seen) {
+        seen[symbol.id] = true
+        var value = symbol.asVariableSymbol.value
+        while value != null && value.kind == .CAST { value = value.castValue }
+        if value == null || value.kind != .NAME || value.symbol == null { break }
+        symbol = value.symbol
+      }
+      return symbol
     }
 
     def _declared(node Node, visible List<VariableSymbol>) {
@@ -177,15 +205,12 @@ namespace Skew.Obfuscating.ReturnConventions {
       return counter
     }
 
-    def _numeric(value Node, counter VariableSymbol) Node {
-      if _context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget {
-        # Erased int types can contain objects. Avoid running valueOf or any
-        # other user conversion while generating fake state.
-        var kind = Node.createCall(Node.createName("typeof").withType(.DYNAMIC)).appendChild(value.clone).withType(_context.cache.stringType)
-        var number = Node.createBinary(.EQUAL, kind, _context.cache.createString("number")).withType(_context.cache.boolType)
-        return Node.createHook(number, value, Node.createSymbolReference(counter)).withType(_context.cache.intType)
-      }
-      return value
+    def _heterogeneous bool {
+      return _context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget
+    }
+
+    def _tupleType(type Type) Type {
+      return _context.cache.createListType(_heterogeneous ? .DYNAMIC : type)
     }
 
     def _update(enclosing FunctionSymbol, visible List<VariableSymbol>) Node {
@@ -196,7 +221,7 @@ namespace Skew.Obfuscating.ReturnConventions {
       var operand Node = null
       if !candidates.isEmpty {
         var variable = candidates[(Math.random * candidates.count) as int]
-        operand = _numeric(Node.createSymbolReference(variable), counter)
+        operand = Node.createSymbolReference(variable)
         operand = Node.createBinary(.BITWISE_AND, operand, _context.cache.createInt(255)).withType(type)
       } else { operand = _context.cache.createInt(1 + ((Math.random * 255) as int)) }
       var operations = [NodeKind.ADD, NodeKind.SUBTRACT, NodeKind.BITWISE_XOR]
@@ -208,15 +233,35 @@ namespace Skew.Obfuscating.ReturnConventions {
       return Node.createBinary(.ASSIGN, Node.createSymbolReference(counter), value).withType(type)
     }
 
-    def _junk(type Type, candidates List<VariableSymbol>, enclosing FunctionSymbol) Node {
-      var candidate = candidates[(Math.random * candidates.count) as int]
-      var local = Node.createSymbolReference(candidate)
-      if _context.cache.unwrappedType(type) != _context.cache.intType { return local }
-      var counter = _counter(enclosing)
-      var changed = !(enclosing.id in _updates) && Math.random < 0.1 ? _update(enclosing, candidates) : Node.createSymbolReference(counter)
-      local = _numeric(local, counter)
-      var noise = Node.createBinary(.BITWISE_XOR, changed, local).withType(_context.cache.intType)
-      return Node.createBinary(.BITWISE_XOR, noise, _context.cache.createInt(1 + ((Math.random * 255) as int))).withType(type)
+    def _junk(type Type, candidates List<VariableSymbol>, enclosing FunctionSymbol, salt int) Node {
+      var local Node = null
+      if !candidates.isEmpty {
+        var index = (Math.random * candidates.count) as int
+        var variable = candidates[index]
+        candidates.removeAt(index)
+        local = Node.createSymbolReference(variable)
+        if variable.resolvedType != _context.cache.intType { return local }
+      }
+      var integer = _context.cache.intType
+      var unwrapped = _context.cache.unwrappedType(type)
+      if _heterogeneous || unwrapped == integer {
+        var counter = _counter(enclosing)
+        var state = !(enclosing.id in _updates) && Math.random < 0.1 ? _update(enclosing, []) : Node.createSymbolReference(counter)
+        if local != null { state = Node.createBinary(.BITWISE_XOR, state, local).withType(integer) }
+        return Node.createBinary(.BITWISE_XOR, state, _context.cache.createInt(salt)).withType(_heterogeneous ? integer : type)
+      }
+      if unwrapped == _context.cache.boolType {
+        var bits = Node.createBinary(.BITWISE_AND, Node.createSymbolReference(_counter(enclosing)), _context.cache.createInt(salt)).withType(integer)
+        return Node.createBinary(.NOT_EQUAL, bits, _context.cache.createInt(0)).withType(type)
+      }
+      if unwrapped == _context.cache.doubleType { return Node.createDouble(salt + Math.random).withType(type) }
+      if unwrapped.isEnumOrFlags {
+        var value = Node.createBinary(.BITWISE_XOR, Node.createSymbolReference(_counter(enclosing)), _context.cache.createInt(salt)).withType(integer)
+        return Node.createCast(value, Node.createType(type)).withType(type)
+      }
+      # Native reference tuples have one decoy slot when no compatible local
+      # exists, so this fallback is never repeated in the same tuple.
+      return Node.createNull.withType(type)
     }
   }
 }
