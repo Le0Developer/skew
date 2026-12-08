@@ -1,0 +1,138 @@
+namespace Skew.Obfuscating {
+  # Physical field representations must stay conventional wherever untyped or
+  # external code can observe an instance. Build this before changing layouts or
+  # field types so every storage transformation uses the same boundary decision.
+  class BoundaryInventory {
+    const _context PassContext
+    const _objects List<ObjectSymbol> = []
+    const _exposed IntMap<bool> = {}
+    const _types IntMap<bool> = {}
+
+    def new(context PassContext) {
+      _context = context
+      _collect(context.global)
+      _object(context.global, false)
+    }
+
+    def isExposed(object ObjectSymbol) bool {
+      return object.id in _exposed
+    }
+
+    def _collect(object ObjectSymbol) {
+      _objects.append(object)
+      for child in object.objects { _collect(child) }
+    }
+
+    def _external(symbol Symbol) bool {
+      return symbol.isImportedOrExported || symbol.isRenamed || symbol.shouldKeepnames
+    }
+
+    def _connected(object ObjectSymbol, other ObjectSymbol) bool {
+      if object.baseClass == other || other.baseClass == object { return true }
+      if object.interfaceTypes != null {
+        for type in object.interfaceTypes { if type.symbol == other { return true } }
+      }
+      if other.interfaceTypes != null {
+        for type in other.interfaceTypes { if type.symbol == object { return true } }
+      }
+      return false
+    }
+
+    def _exposeObject(object ObjectSymbol) {
+      if object.id in _exposed { return }
+      _exposed[object.id] = true
+      # An exposed base or interface can carry an instance of any implementation.
+      # An exposed descendant also exposes its inherited physical storage.
+      for other in _objects {
+        if _connected(object, other) { _exposeObject(other) }
+      }
+      for field in object.variables { _expose(field.resolvedType) }
+      for function in object.functions { _expose(function.resolvedType) }
+    }
+
+    def _expose(type Type) {
+      if type == null || type.id in _types { return }
+      _types[type.id] = true
+      if type.substitutions != null { for child in type.substitutions { _expose(child) } }
+      if type.argumentTypes != null { for child in type.argumentTypes { _expose(child) } }
+      if type.returnType != null { _expose(type.returnType) }
+      if type.isClass || type.isInterface { _exposeObject(type.symbol.asObjectSymbol) }
+      if type.isWrapped { _expose(type.symbol.asObjectSymbol.wrappedType) }
+    }
+
+    def _hasParameter(type Type) bool {
+      if type == null { return false }
+      if type.isParameter { return true }
+      if type.substitutions != null { for child in type.substitutions { if _hasParameter(child) { return true } } }
+      if type.argumentTypes != null { for child in type.argumentTypes { if _hasParameter(child) { return true } } }
+      return _hasParameter(type.returnType)
+    }
+
+    def _value(node Node) {
+      _expose(node.resolvedType)
+      # Dynamic literals and joins can conceal typed values one level below a
+      # pair or another untyped expression. Stop at typed scalar expressions:
+      # passing instance.flag to dynamic code does not expose the instance.
+      if node.resolvedType == null || node.resolvedType == .DYNAMIC {
+        for child = node.firstChild; child != null; child = child.nextSibling { _value(child) }
+      }
+    }
+
+    def _object(object ObjectSymbol, external bool) {
+      external = external || _external(object)
+      if external && (object.kind == .OBJECT_CLASS || object.kind == .OBJECT_INTERFACE) { _exposeObject(object) }
+      for child in object.objects { _object(child, external) }
+      for field in object.variables {
+        if external || _external(field) {
+          _expose(field.resolvedType)
+          if field.kind == .VARIABLE_INSTANCE && (external || field.isImportedOrExported) { _exposeObject(object) }
+        }
+        if field.value != null {
+          if field.resolvedType == .DYNAMIC { _value(field.value) }
+          if field.value.resolvedType == .DYNAMIC { _expose(field.resolvedType) }
+          _node(field.value, null)
+        }
+      }
+      for function in object.functions {
+        if external || _external(function) {
+          _expose(function.resolvedType)
+          if function.kind == .FUNCTION_INSTANCE || function.kind == .FUNCTION_CONSTRUCTOR { _exposeObject(object) }
+        }
+        if function.block != null { _node(function.block, function.resolvedType.returnType) }
+      }
+    }
+
+    def _node(node Node, returnType Type) {
+      if node.kind == .LAMBDA { returnType = node.symbol.asFunctionSymbol.resolvedType.returnType }
+      if node.kind.isExpression && node.resolvedType == .DYNAMIC {
+        for child = node.firstChild; child != null; child = child.nextSibling { _value(child) }
+      }
+      if node.kind == .CAST && node.castValue.resolvedType == .DYNAMIC { _expose(node.resolvedType) }
+      if node.kind == .CALL {
+        var type = node.callValue.resolvedType
+        var arguments = type?.argumentTypes
+        var generic = type != null && type.parameters != null && !type.parameters.isEmpty
+        var index = 0
+        for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+          if generic || arguments == null || index >= arguments.count || arguments[index] == .DYNAMIC || _hasParameter(arguments[index]) { _value(argument) }
+          if argument.resolvedType == .DYNAMIC && arguments != null && index < arguments.count { _expose(arguments[index]) }
+          index++
+        }
+      }
+      if node.kind == .ASSIGN {
+        if node.binaryLeft.resolvedType == .DYNAMIC { _value(node.binaryRight) }
+        if node.binaryRight.resolvedType == .DYNAMIC { _expose(node.binaryLeft.resolvedType) }
+      }
+      if node.kind == .VARIABLE && node.variableValue != null {
+        var type = node.symbol.resolvedType
+        if type == .DYNAMIC { _value(node.variableValue) }
+        if node.variableValue.resolvedType == .DYNAMIC { _expose(type) }
+      }
+      if node.kind == .RETURN && node.returnValue != null {
+        if returnType == .DYNAMIC { _value(node.returnValue) }
+        if node.returnValue.resolvedType == .DYNAMIC { _expose(returnType) }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _node(child, returnType) }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 namespace Skew.Tests {
   def testLibrary {
+    testExpect("boolean list literal storage", => ",".join([true, false, true].map<string>(value => value.toString)), "true,false,true")
     testExpect("sanity check", => toString([1, 2, 3]), "[1, 2, 3]")
     testExpect("sanity check", => toString(["1", "2", "3"]), "[1, 2, 3]")
     testExpect("sanity check", => toString({1: 0.5, 2: -0.5}), "{1: 0.5, 2: -0.5}")

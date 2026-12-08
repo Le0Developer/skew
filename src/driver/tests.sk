@@ -53,11 +53,35 @@ namespace Skew.Tests {
     }
 
     def obfuscate CompilerTest {
+      _options.encodeEnumValues = true
+      _options.splitObjects = true
+      _options.encodeBooleans = true
+      _options.obfuscateReturnValues = true
       _options.shuffleEnumOrder = true
       _options.shuffleArgumentOrder = true
       _options.scrambleObjectLayout = true
       _options.encodeIntegers = true
       _options.obfuscateVirtualMethods = true
+      return self
+    }
+
+    def encodeEnumValues CompilerTest {
+      _options.encodeEnumValues = true
+      return self
+    }
+
+    def splitObjects CompilerTest {
+      _options.splitObjects = true
+      return self
+    }
+
+    def encodeBooleans CompilerTest {
+      _options.encodeBooleans = true
+      return self
+    }
+
+    def obfuscateReturnValues CompilerTest {
+      _options.obfuscateReturnValues = true
       return self
     }
 
@@ -464,6 +488,11 @@ namespace Skew.Tests {
     testParsing
     testObfuscate
     testObfuscateEnums
+    testObfuscateEnumValues
+    testObfuscateBooleans
+    testObfuscateReturns
+    testSplitObjects
+    testAdditionalObfuscationOptions
     testSimple
 
     # Unit tests

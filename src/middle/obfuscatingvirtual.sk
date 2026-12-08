@@ -2,6 +2,7 @@ namespace Skew.Obfuscating.VirtualConventions {
   class Context {
     const _context PassContext
     const _inventory NameInventory
+    const _boundaries BoundaryInventory
     const _families FunctionInventory
     const _types TypeInventory
     const _counts IntMap<int> = {}
@@ -17,7 +18,7 @@ namespace Skew.Obfuscating.VirtualConventions {
         if function.resolvedType.returnType != _context.cache.intType {
           unencoded[_families.group(function)] = true
         }
-        if function.isImportedOrExported || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.kind == .FUNCTION_CONSTRUCTOR {
+        if function.isImportedOrExported || _boundaries.isExposed(function.parent.asObjectSymbol) || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.kind == .FUNCTION_CONSTRUCTOR {
           blocked[_families.group(function)] = true
         }
       }

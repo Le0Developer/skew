@@ -1,0 +1,121 @@
+namespace Skew.Obfuscating.ReturnConventions {
+  # Homogeneous tuples keep the convention valid on native targets too. Junk
+  # slots contain defaults of the return type and never evaluate user code.
+  class Context {
+    const _context PassContext
+    const _inventory NameInventory
+    const _boundaries BoundaryInventory
+    const _families FunctionInventory
+    const _types TypeInventory = TypeInventory.new
+    const _blocked IntMap<bool> = {}
+    const _slots IntMap<int> = {}
+    const _counts IntMap<int> = {}
+
+    def new(context PassContext, inventory NameInventory, boundaries BoundaryInventory) {
+      _context = context
+      _inventory = inventory
+      _boundaries = boundaries
+      _families = FunctionInventory.new(context.global)
+    }
+
+    def run {
+      var returns IntMap<Type> = {}
+      for function in _families.functions {
+        var type = function.resolvedType.returnType
+        var group = _families.group(function)
+        if group in returns && returns[group] != type { _blocked[group] = true }
+        returns[group] = type
+        if type == null || _context.cache.unwrappedType(type).isParameter || function.isImportedOrExported || _boundaries.isExposed(function.parent.asObjectSymbol) || function.shouldKeepnames || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.isGetter || function.isEntryPoint || function.kind == .FUNCTION_CONSTRUCTOR || function.kind == .FUNCTION_ANNOTATION {
+          _blocked[_families.group(function)] = true
+        }
+      }
+      _scanObject(_context.global)
+      var slots IntMap<int> = {}
+      var counts IntMap<int> = {}
+      for function in _families.functions {
+        var group = _families.group(function)
+        if group in _blocked { continue }
+        if !(group in counts) {
+          counts[group] = 2 + ((Math.random * 3) as int)
+          slots[group] = (Math.random * counts[group]) as int
+        }
+        _slots[function.id] = slots[group]
+        _counts[function.id] = counts[group]
+      }
+      _visitObject(_context.global)
+      for function in _families.functions {
+        _types.remember(function.resolvedType)
+        if function.id in _slots && function.returnType != null {
+          function.returnType = Node.createType(_context.cache.createListType(function.resolvedType.returnType))
+        }
+      }
+      for type in _types.types.values {
+        if type.symbol != null && type.symbol.forwarded.id in _slots && type.argumentTypes != null {
+          type.returnType = _context.cache.createListType(type.returnType)
+        }
+      }
+    }
+
+    def _scanObject(object ObjectSymbol) {
+      for child in object.objects { _scanObject(child) }
+      for function in object.functions {
+        if function.block != null { _scan(function.block) }
+      }
+      for variable in object.variables {
+        if variable.value != null { _scan(variable.value) }
+      }
+    }
+
+    def _scan(node Node) {
+      if node.symbol != null && node.symbol.kind.isFunction && node.symbol.forwarded.id in _families.indices {
+        var reference = node
+        if reference.parent != null && reference.parent.kind == .PARAMETERIZE { reference = reference.parent }
+        # Escaped references retain their public callable type. Protect the
+        # entire dispatch family when any reference is not a direct call.
+        if node.kind != .CALL && !(reference.parent != null && reference.parent.kind == .CALL && reference.parent.callValue == reference) {
+          _blocked[_families.group(node.symbol.forwarded.asFunctionSymbol)] = true
+        }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _scan(child) }
+    }
+
+    def _visitObject(object ObjectSymbol) {
+      for child in object.objects { _visitObject(child) }
+      for function in object.functions {
+        if function.block != null { _visit(function.block, function) }
+      }
+      for variable in object.variables {
+        if variable.value != null { _visit(variable.value, null) }
+      }
+    }
+
+    def _visit(node Node, enclosing FunctionSymbol) {
+      _types.remember(node.resolvedType)
+      if node.kind == .LAMBDA { enclosing = node.symbol.asFunctionSymbol }
+      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, enclosing) }
+      if node.kind == .CALL && node.symbol != null && node.symbol.forwarded.id in _slots {
+        var id = node.symbol.forwarded.id
+        var type = node.resolvedType
+        var call = node.cloneAndStealChildren.withType(_context.cache.createListType(type))
+        node.become(Node.createIndex(call, _context.cache.createInt(_slots[id])).withType(type).withRange(node.range))
+      } else if node.kind == .RETURN && node.returnValue != null && enclosing != null && enclosing.id in _slots {
+        var value = node.returnValue.remove
+        var type = enclosing.resolvedType.returnType
+        var tuple = Node.createList.withType(_context.cache.createListType(type))
+        for i in 0.._counts[enclosing.id] {
+          tuple.appendChild(i == _slots[enclosing.id] ? value : _junk(type))
+        }
+        node.appendChild(tuple)
+      }
+    }
+
+    def _junk(type Type) Node {
+      var unwrapped = _context.cache.unwrappedType(type)
+      if unwrapped == _context.cache.intType { return _context.cache.createInt((Math.random * 65536) as int).withType(type) }
+      if unwrapped == _context.cache.doubleType { return Node.createDouble(Math.random).withType(type) }
+      if unwrapped == _context.cache.boolType { return Node.createBool(Math.random < 0.5).withType(type) }
+      if unwrapped.isEnumOrFlags { return Node.createCast(_context.cache.createInt(0), Node.createType(type)).withType(type) }
+      return Node.createNull.withType(type)
+    }
+  }
+}

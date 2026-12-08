@@ -1,0 +1,133 @@
+namespace Skew.Tests {
+  def testObfuscateReturns {
+    var source = "
+var events = \"\"
+def mark(n int) int { events += n.toString
+return n }
+def recurse(n int) int { return n == 0 ? 1 : n * recurse(n - 1) }
+def identity<T>(value T) T { return value }
+def text(unused int) string { return \"text\" }
+def truth(unused int) bool { return true }
+def fraction(unused int) double { return 1.5 }
+def values(unused int) List<int> { return [7, 8] }
+def nullable(unused int) List<int> { return null }
+def escaped(n int) int { return n + 4 }
+var initial = mark(1)
+interface I { def value(n int) int }
+class Base { def value(n int) int { return mark(n) } }
+class Child : Base :: I { over value(n int) int { return super(n) + 10 } }
+@export
+def boundary(n int) int { return recurse(n) }
+@entry
+def main {
+  dynamic.result(initial)
+  dynamic.result(recurse(5))
+  dynamic.result(identity<string>(text(0)))
+  dynamic.result(truth(0))
+  dynamic.result(fraction(0))
+  dynamic.result(values(0)[1])
+  dynamic.result(nullable(0) == null)
+  var captured = (n int) => escaped(n)
+  dynamic.result(captured(3))
+  var arrow = (n int) => mark(n)
+  dynamic.result(arrow(2))
+  var child Base = Child.new
+  var contract I = Child.new
+  dynamic.result(child.value(3))
+  dynamic.result(contract.value(4))
+  dynamic.result(events)
+  dynamic.result(boundary(3))
+}
+"
+    executionTest(source, "
+1
+120
+text
+true
+1.5
+8
+true
+7
+2
+13
+14
+1234
+6
+").obfuscateReturnValues
+    executionTest(source, "1\n120\ntext\ntrue\n1.5\n8\ntrue\n7\n2\n13\n14\n1234\n6").obfuscateReturnValues.release
+    executionTest(source, "1\n120\ntext\ntrue\n1.5\n8\ntrue\n7\n2\n13\n14\n1234\n6").obfuscate.release
+
+    test("return conventions change internal tuple signatures and protect boundaries", expect => {
+      var options = CompilerOptions.new
+      options.target = JavaScriptTarget.new
+      options.obfuscateReturnValues = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", "
+class ReturnBase {}
+class ReturnChild : ReturnBase {}
+def covariant(n int) ReturnBase { return ReturnChild.new }
+def nullReturn(n int) ReturnBase { return null }
+def internal(n int) int { return n + 1 }
+@export
+def boundary(n int) int { return internal(n) }
+def identity<T>(n T) T { return n }
+interface Contract { def value(n int) int }
+class Implementation :: Contract { def value(n int) int { return internal(n) } }
+interface GenericContract<T> { def value(n T) T }
+class GenericImplementation<T> :: GenericContract<T> { def value(n T) T { return n } }
+@entry
+def main {
+  var captured = (n int) => internal(n)
+  var item Contract = Implementation.new
+  var generic GenericContract<string> = GenericImplementation<string>.new
+  dynamic.result(captured(2))
+  dynamic.result(item.value(3))
+  dynamic.result(generic.value(identity<string>(\"four\")))
+}
+")])
+      expect("", log.toString)
+      var wrapped = 0
+      var protected = 0
+      var indexed = 0
+      var tupleReturns = 0
+      var scan fn(Node)
+      scan = node => {
+        if node.kind == .INDEX && node.indexLeft.kind == .CALL { indexed++ }
+        if node.kind == .RETURN && node.returnValue != null && node.returnValue.kind == .INITIALIZER_LIST {
+          expect("true", (node.returnValue.hasChildren && !node.returnValue.hasOneChild).toString)
+          tupleReturns++
+        }
+        for child = node.firstChild; child != null; child = child.nextSibling { scan(child) }
+      }
+      var visit fn(ObjectSymbol)
+      visit = object => {
+        for function in object.functions {
+          if function.name == "internal" || function.name == "value" && (object.name == "Contract" || object.name == "Implementation") {
+            expect("List", function.resolvedType.returnType.symbol.name)
+            wrapped++
+          }
+          if function.name == "boundary" {
+            expect("int", function.resolvedType.returnType.symbol.name)
+            protected++
+          }
+          if function.name == "identity" || function.name == "value" && (object.name == "GenericContract" || object.name == "GenericImplementation") {
+            expect("true", function.resolvedType.returnType.isParameter.toString)
+            protected++
+          }
+          if function.name == "covariant" || function.name == "nullReturn" {
+            var tuple = function.block.firstChild.returnValue
+            expect("ReturnBase", tuple.resolvedType.substitutions[0].symbol.name)
+          }
+          if function.block != null { scan(function.block) }
+        }
+        for child in object.objects { visit(child) }
+      }
+      visit(result.global)
+      expect("3", wrapped.toString)
+      expect("4", protected.toString)
+      expect("true", (indexed >= 3).toString)
+      expect("true", (tupleReturns >= 2).toString)
+    })
+  }
+}

@@ -1,0 +1,88 @@
+namespace Skew.Tests {
+  def testObfuscateBooleans {
+    test("Boolean storage encodes only internal fields", expect => {
+      var options = CompilerOptions.new
+      options.target = JavaScriptTarget.new
+      options.encodeBooleans = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", "
+class InternalFlag {
+  var plain = false
+  @rename(\"publicName\")
+  var named = true
+  @keepnames
+  var stable = false
+}
+class AncestorFlag { var inherited = true }
+@export
+class PublicFlag : AncestorFlag {}
+")])
+      expect("", log.toString)
+      var owner = result.global.members["InternalFlag"].asObjectSymbol
+      expect("int", owner.members["plain"].resolvedType.symbol.name)
+      expect("bool", owner.members["named"].resolvedType.symbol.name)
+      expect("bool", owner.members["stable"].resolvedType.symbol.name)
+      expect("bool", result.global.members["AncestorFlag"].asObjectSymbol.members["inherited"].resolvedType.symbol.name)
+    })
+    var source = "
+class Flag {
+  var value = false
+  var enabled = true
+  def flip bool { value = !value
+return value }
+}
+class FlagBox<T> {
+  var flag = false
+  const item T
+}
+var effects = 0
+var current = Flag.new
+def receiver Flag { effects++
+return current }
+def right bool { effects += 10
+return true }
+@entry
+def main {
+  dynamic.result(current.value)
+  dynamic.result(current.enabled)
+  dynamic.result(receiver.value = right)
+  dynamic.result(effects)
+  dynamic.result(current.value)
+  dynamic.result(receiver.value = false)
+  dynamic.result(effects)
+  dynamic.result(current.flip)
+  dynamic.result(current.flip)
+  var text = FlagBox<string>.new(\"hello\")
+  var number = FlagBox<int>.new(7)
+  text.flag = true
+  dynamic.result(text.flag)
+  dynamic.result(number.flag)
+  dynamic.result(current.value && right)
+  dynamic.result(effects)
+}
+"
+    var expected = "false\ntrue\ntrue\n11\ntrue\nfalse\n12\ntrue\nfalse\ntrue\nfalse\nfalse\n12"
+    executionTest(source, expected).encodeBooleans
+    executionTest(source, expected).encodeBooleans.release
+    executionTest(source, expected).obfuscate.release
+    var constructors = "
+class Parent {
+  def new { observe }
+  def observe {}
+}
+class Child : Parent {
+  var ready = true
+  over observe { dynamic.result(ready) }
+  def read bool { return ready }
+}
+@entry
+def main {
+  var child = Child.new
+  dynamic.result(child.read)
+}
+"
+    executionTest(constructors, "undefined\ntrue").encodeBooleans
+    executionTest(constructors, "undefined\ntrue").encodeBooleans.release
+  }
+}

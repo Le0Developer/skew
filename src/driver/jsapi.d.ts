@@ -49,6 +49,10 @@ declare module "skew" {
     globalizeAllFunctions?: boolean
     inlineAllFunctions?: boolean
     obfuscate?: boolean
+    encodeEnumValues?: boolean
+    splitObjects?: boolean
+    encodeBooleans?: boolean
+    obfuscateReturnValues?: boolean
     shuffleEnumOrder?: boolean
     shuffleArgumentOrder?: boolean
     scrambleObjectLayout?: boolean

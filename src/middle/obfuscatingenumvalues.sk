@@ -1,0 +1,175 @@
+namespace Skew.Obfuscating.EnumValues {
+  # Enum storage uses a bijection on 32-bit integers. Numeric operations are
+  # performed on ordinals; equality and enum-typed storage use encoded values.
+  class Context {
+    const _context PassContext
+    const _keys IntMap<int> = {}
+    const _blocked IntMap<bool> = {}
+    const _visitedTypes IntMap<bool> = {}
+    const _objects List<ObjectSymbol> = []
+
+    def run {
+      _collect(_context.global, false)
+      _scanObject(_context.global, false)
+      for id in _blocked.keys { _keys.remove(id) }
+      _rewriteObject(_context.global)
+    }
+
+    def _key(type Type) int {
+      return type != null && type.symbol != null ? _keys.get(type.symbol.id, 0) : 0
+    }
+
+    def _block(type Type) {
+      if type == null || type.id in _visitedTypes { return }
+      _visitedTypes[type.id] = true
+      if type.symbol != null && type.symbol.kind == .OBJECT_ENUM { _blocked[type.symbol.id] = true }
+      if type.substitutions != null { for child in type.substitutions { _block(child) } }
+      if type.argumentTypes != null { for child in type.argumentTypes { _block(child) } }
+      if type.returnType != null { _block(type.returnType) }
+      if type.isClass || type.isInterface {
+        var object = type.symbol.asObjectSymbol
+        for field in object.variables { _block(field.resolvedType) }
+        for function in object.functions { _block(function.resolvedType) }
+        for other in _objects {
+          if object.baseClass == other || other.baseClass == object { _block(other.resolvedType) }
+          if object.interfaceTypes != null {
+            for interfaceType in object.interfaceTypes {
+              if interfaceType.symbol == other { _block(other.resolvedType) }
+            }
+          }
+          if other.interfaceTypes != null {
+            for interfaceType in other.interfaceTypes {
+              if interfaceType.symbol == object { _block(other.resolvedType) }
+            }
+          }
+        }
+      }
+      if type.isWrapped { _block(type.symbol.asObjectSymbol.wrappedType) }
+    }
+
+    def _collect(object ObjectSymbol, external bool) {
+      _objects.append(object)
+      external = external || object.isImportedOrExported
+      if object.kind == .OBJECT_ENUM && !external {
+        _keys[object.id] = 256 + (Math.random * 1073741568) as int
+      }
+      for child in object.objects { _collect(child, external) }
+    }
+
+    def _scanObject(object ObjectSymbol, external bool) {
+      external = external || object.isImportedOrExported
+      for child in object.objects { _scanObject(child, external) }
+      for variable in object.variables {
+        if external || variable.isImportedOrExported { _block(variable.resolvedType) }
+        if variable.value != null {
+          if variable.resolvedType == .DYNAMIC { _block(variable.value.resolvedType) }
+          if variable.value.resolvedType == .DYNAMIC { _block(variable.resolvedType) }
+          _scan(variable.value, null)
+        }
+      }
+      for function in object.functions {
+        if external || function.isImportedOrExported {
+          _block(function.resolvedType)
+          if object.kind == .OBJECT_ENUM { _block(object.resolvedType) }
+        }
+        if function.block != null { _scan(function.block, function.resolvedType.returnType) }
+      }
+    }
+
+    def _hasParameter(type Type) bool {
+      if type == null { return false }
+      if type.isParameter { return true }
+      if type.substitutions != null { for child in type.substitutions { if _hasParameter(child) { return true } } }
+      if type.argumentTypes != null { for child in type.argumentTypes { if _hasParameter(child) { return true } } }
+      return _hasParameter(type.returnType)
+    }
+
+    def _isEnumReverseLookup(node Node) bool {
+      if !(_context.options.target is TypeScriptTarget) || node.kind != .INDEX { return false }
+      var symbol = node.indexLeft.symbol
+      return symbol != null && symbol.kind == .OBJECT_ENUM && node.indexRight.resolvedType.symbol == symbol
+    }
+
+    def _scan(node Node, returnType Type) {
+      if node.kind == .LAMBDA { returnType = node.symbol.asFunctionSymbol.resolvedType.returnType }
+      # An untyped boundary may inspect or serialize a number or a collection.
+      # Keep the entire enum conventional if that boundary cannot be translated.
+      if node.kind.isExpression && node.resolvedType == .DYNAMIC && !_isEnumReverseLookup(node) {
+        for child = node.firstChild; child != null; child = child.nextSibling { _block(child.resolvedType) }
+      }
+      if node.kind == .CALL {
+        var type = node.callValue.resolvedType
+        var arguments = type?.argumentTypes
+        var index = 0
+        for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+          if arguments == null || index >= arguments.count || arguments[index] == .DYNAMIC || _hasParameter(arguments[index]) || type.parameters != null && !type.parameters.isEmpty { _block(argument.resolvedType) }
+          if argument.resolvedType == .DYNAMIC && arguments != null && index < arguments.count { _block(arguments[index]) }
+          index++
+        }
+      }
+      if node.kind == .ASSIGN {
+        if node.binaryLeft.resolvedType == .DYNAMIC { _block(node.binaryRight.resolvedType) }
+        if node.binaryRight.resolvedType == .DYNAMIC { _block(node.binaryLeft.resolvedType) }
+      }
+      if node.kind == .VARIABLE {
+        var variable = node.symbol.asVariableSymbol
+        if node.variableValue != null {
+          if variable.resolvedType == .DYNAMIC { _block(node.variableValue.resolvedType) }
+          if node.variableValue.resolvedType == .DYNAMIC { _block(variable.resolvedType) }
+        }
+      }
+      if node.kind == .RETURN && node.returnValue != null {
+        if returnType == .DYNAMIC { _block(node.returnValue.resolvedType) }
+        if node.returnValue.resolvedType == .DYNAMIC { _block(returnType) }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _scan(child, returnType) }
+    }
+
+    def _xor(value Node, key int, type Type) Node {
+      var integer = Node.createCast(value, Node.createType(_context.cache.intType)).withType(_context.cache.intType)
+      var result = Node.createBinary(.BITWISE_XOR, integer, _context.cache.createInt(key)).withType(_context.cache.intType)
+      return type == _context.cache.intType ? result : Node.createCast(result, Node.createType(type)).withType(type)
+    }
+
+    def _rewriteObject(object ObjectSymbol) {
+      for child in object.objects { _rewriteObject(child) }
+      for variable in object.variables { if variable.value != null { _rewrite(variable.value) } }
+      for function in object.functions { if function.block != null { _rewrite(function.block) } }
+    }
+
+    def _rewrite(node Node) {
+      for child = node.firstChild; child != null; child = child.nextSibling { _rewrite(child) }
+      if node.isInt {
+        var key = _key(node.resolvedType)
+        if key != 0 { node.become(Node.createInt(node.asInt ^ key).withType(node.resolvedType)) }
+      } else if node.kind == .CAST {
+        var from = node.castValue.resolvedType
+        var to = node.resolvedType
+        var fromKey = _key(from)
+        var toKey = _key(to)
+        if fromKey != toKey && (fromKey != 0 || toKey != 0) {
+          var value = node.castValue.remove
+          if fromKey != 0 { value = _xor(value, fromKey, _context.cache.intType) }
+          if toKey != 0 {
+            # Cast to int first to preserve truncation of floating point input.
+            value = _xor(value, toKey, to)
+          } else { value = Node.createCast(value, Node.createType(to)).withType(to) }
+          node.become(value)
+        }
+      } else if node.kind.isBinaryComparison {
+        for child = node.firstChild; child != null; child = child.nextSibling {
+          var key = _key(child.resolvedType)
+          if key != 0 { child.become(_xor(child.cloneAndStealChildren, key, _context.cache.intType)) }
+        }
+      } else if node.kind == .INDEX && _key(node.indexRight.resolvedType) != 0 {
+        var target = node.indexLeft
+        # Map<Enum, T> deliberately keeps enum keys encoded. The generated
+        # TypeScript reverse enum table is already keyed by encoded integers.
+        if target.resolvedType != .DYNAMIC && !(target.resolvedType.substitutions != null && _key(target.resolvedType.substitutions[0]) != 0) {
+          var value = node.indexRight
+          value.become(_xor(value.cloneAndStealChildren, _key(value.resolvedType), _context.cache.intType))
+        }
+      }
+    }
+  }
+}

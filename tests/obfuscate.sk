@@ -1058,6 +1058,10 @@ def main { dynamic.result(combine(1, 2, 3)) }
   options.scrambleObjectLayout = false
   options.encodeIntegers = false
   options.obfuscateVirtualMethods = false
+  options.encodeEnumValues = false
+  options.splitObjects = false
+  options.encodeBooleans = false
+  options.obfuscateReturnValues = false
 })
 
 # Storage shapes are ordinary objects or arrays with direct field accesses.

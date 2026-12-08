@@ -4,6 +4,10 @@ Visit https://evanw.github.io/skew-lang.org/ for more information and a live dem
 
 Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
+- `--encode-enum-values`: randomize internal enum values, translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.
+- `--split-objects`: distribute internal fields among two to four eager storage records, preserving object identity and aliases.
+- `--encode-booleans`: store internal booleans as randomized integer pairs, with inline reads and writes.
+- `--obfuscate-return-values`: return eligible internal results in randomized array slots and rewrite callers; escaped functions and public signatures retain their conventions. This adds an array allocation per transformed return.
 - `--shuffle-enum-order`: shuffle internal enum declarations while preserving numeric values; flags and imported/exported enums stay fixed.
 - `--shuffle-argument-order`: shuffle internal function parameters and update callers; arrow signatures stay fixed.
 - `--scramble-object-layout`: split internal fields into eagerly initialized objects or arrays, with short reused properties and numeric indexes.
@@ -12,7 +16,7 @@ Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
 An explicit individual `=false` overrides `--obfuscate`, independent of argument order. Imported/exported interfaces remain stable. Obfuscation uses fresh randomness and is independent of `--release`.
 
-The JavaScript API exposes `obfuscate`, `shuffleEnumOrder`, `shuffleArgumentOrder`, `scrambleObjectLayout`, `encodeIntegers`, and `obfuscateVirtualMethods` boolean options. Explicit individual `false` values override `obfuscate: true`.
+The JavaScript API exposes `obfuscate`, `shuffleEnumOrder`, `shuffleArgumentOrder`, `scrambleObjectLayout`, `encodeIntegers`, `obfuscateVirtualMethods`, `encodeEnumValues`, `splitObjects`, `encodeBooleans`, and `obfuscateReturnValues` boolean options. Explicit individual `false` values override `obfuscate: true`.
 
 Imported JavaScript classes whose constructors require native construction can use
 `@jsclass`:

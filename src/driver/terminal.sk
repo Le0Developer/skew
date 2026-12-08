@@ -14,6 +14,10 @@ namespace Skew {
     MESSAGE_LIMIT
     NO_OUTPUT
     OBFUSCATE
+    ENCODE_ENUM_VALUES
+    SPLIT_OBJECTS
+    ENCODE_BOOLEANS
+    OBFUSCATE_RETURN_VALUES
     SHUFFLE_ENUM_ORDER
     SHUFFLE_ARGUMENT_ORDER
     SCRAMBLE_OBJECT_LAYOUT
@@ -256,6 +260,10 @@ namespace Skew {
       "Pass 0 to disable the message limit. The default is \(DEFAULT_MESSAGE_LIMIT).")
     parser.define(.STRING_LIST, .DEFINE, "--define", "Override variable values at compile time.")
     parser.define(.BOOL, .OBFUSCATE, "--obfuscate", "Enable all obfuscation options. Individual options can override this with =false.")
+    parser.define(.BOOL, .ENCODE_ENUM_VALUES, "--encode-enum-values", "Randomize internal enum representations and preserve ordinal conversions.")
+    parser.define(.BOOL, .SPLIT_OBJECTS, "--split-objects", "Partition internal object fields into randomized eager storage records.")
+    parser.define(.BOOL, .ENCODE_BOOLEANS, "--encode-booleans", "Encode internal boolean fields as randomized integer pairs.")
+    parser.define(.BOOL, .OBFUSCATE_RETURN_VALUES, "--obfuscate-return-values", "Return internal function results through randomized tuple slots.")
     parser.define(.BOOL, .SHUFFLE_ENUM_ORDER, "--shuffle-enum-order", "Randomize internal enum declaration order while preserving numeric values.")
     parser.define(.BOOL, .SHUFFLE_ARGUMENT_ORDER, "--shuffle-argument-order", "Randomize internal function argument order, excluding arrow functions.")
     parser.define(.BOOL, .SCRAMBLE_OBJECT_LAYOUT, "--scramble-object-layout", "Redistribute internal fields into typed storage objects with short reusable property names.")
@@ -299,6 +307,10 @@ namespace Skew {
     options.globalizeAllFunctions = parser.boolForOption(.GLOBALIZE_FUNCTIONS, releaseFlag)
     options.inlineAllFunctions = parser.boolForOption(.INLINE_FUNCTIONS, releaseFlag)
     var obfuscateFlag = parser.boolForOption(.OBFUSCATE, false)
+    options.encodeEnumValues = parser.boolForOption(.ENCODE_ENUM_VALUES, obfuscateFlag)
+    options.splitObjects = parser.boolForOption(.SPLIT_OBJECTS, obfuscateFlag)
+    options.encodeBooleans = parser.boolForOption(.ENCODE_BOOLEANS, obfuscateFlag)
+    options.obfuscateReturnValues = parser.boolForOption(.OBFUSCATE_RETURN_VALUES, obfuscateFlag)
     options.shuffleEnumOrder = parser.boolForOption(.SHUFFLE_ENUM_ORDER, obfuscateFlag)
     options.shuffleArgumentOrder = parser.boolForOption(.SHUFFLE_ARGUMENT_ORDER, obfuscateFlag)
     options.scrambleObjectLayout = parser.boolForOption(.SCRAMBLE_OBJECT_LAYOUT, obfuscateFlag)

@@ -2,6 +2,7 @@ namespace Skew.Obfuscating.Layout {
   class Context {
     const _context PassContext
     const _inventory NameInventory
+    const _boundaries BoundaryInventory
     const _objects List<ObjectSymbol> = []
     const _slots IntMap<VariableSymbol> = {}
     const _owners IntMap<ObjectSymbol> = {}
@@ -48,7 +49,7 @@ namespace Skew.Obfuscating.Layout {
     }
 
     def _split(owner ObjectSymbol) {
-      if owner.kind != .OBJECT_CLASS || owner.isImportedOrExported { return }
+      if owner.kind != .OBJECT_CLASS || owner.isImportedOrExported || _boundaries.isExposed(owner) { return }
       # An imported base can contain properties invisible to the compiler.
       for base = owner.baseClass; base != null; base = base.baseClass {
         if base.isImported || base.id in _earlyConstruction { return }
@@ -71,7 +72,8 @@ namespace Skew.Obfuscating.Layout {
       var constructors List<FunctionSymbol> = []
       var environments List<Environment> = []
       var indexed List<bool> = []
-      var count = Math.min(2, fields.count)
+      var split = _context.options.obfuscate || _context.options.splitObjects
+      var count = split && fields.count > 1 ? 2 + (Math.random * (Math.min(4, fields.count) - 1)) as int : Math.min(2, fields.count)
       var next = 0
       for i in 0..count {
         while _name(next) in used { next++ }

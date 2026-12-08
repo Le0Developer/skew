@@ -2,21 +2,28 @@ namespace Skew.Obfuscating {
   def run(context PassContext) {
     var options = context.options
     if options.obfuscate || options.shuffleEnumOrder { EnumOrder.shuffle(context.global) }
-    var layout = options.obfuscate || options.scrambleObjectLayout
+    if options.obfuscate || options.encodeEnumValues { EnumValues.Context.new(context).run }
+    var layout = options.obfuscate || options.scrambleObjectLayout || options.splitObjects
+    var booleans = options.obfuscate || options.encodeBooleans
+    var returns = options.obfuscate || options.obfuscateReturnValues
     var integers = options.obfuscate || options.encodeIntegers
     var virtual = options.obfuscate || options.obfuscateVirtualMethods
     var shuffle = options.obfuscate || options.shuffleArgumentOrder
-    var names = layout || integers || virtual || shuffle ? NameInventory.new(context.global) : null
+    var names = layout || integers || virtual || shuffle || booleans || returns ? NameInventory.new(context.global) : null
+
+    var boundaries = BoundaryInventory.new(context)
 
     # Layout construction must precede encoding physical integer storage.
     # Subsequent passes reuse the names instead of rescanning every body.
-    if layout { Layout.Context.new(context, names).run }
-    if integers { IntegerEncoding.Encoding.new(context, names).run }
+    if layout { Layout.Context.new(context, names, boundaries).run }
+    if booleans { BooleanEncoding.Context.new(context, names, boundaries).run }
+    if integers { IntegerEncoding.Encoding.new(context, names, boundaries).run }
     if virtual || shuffle {
       var families = FunctionInventory.new(context.global)
       var types = TypeInventory.new
-      var conventions = virtual ? VirtualConventions.Context.new(context, names, families, types) : null
-      Context.new(context, names, families, types, conventions, shuffle).run
+      var conventions = virtual ? VirtualConventions.Context.new(context, names, boundaries, families, types) : null
+      Context.new(context, names, boundaries, families, types, conventions, shuffle).run
     }
+    if returns { ReturnConventions.Context.new(context, names, boundaries).run }
   }
 }

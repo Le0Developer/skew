@@ -47,6 +47,10 @@ namespace Skew {
     # Direct compiler users may enable the umbrella; CLI/API expand it into
     # individual options so explicit false values can override the umbrella.
     var obfuscate = false
+    var encodeEnumValues = false
+    var splitObjects = false
+    var encodeBooleans = false
+    var obfuscateReturnValues = false
     var shuffleEnumOrder = false
     var shuffleArgumentOrder = false
     var scrambleObjectLayout = false
@@ -71,7 +75,7 @@ namespace Skew {
         ParsingPass.new,
         MergingPass.new,
         ResolvingPass.new,
-        ObfuscatingPass.new.onlyRunWhen(=> _continueAfterResolve && (obfuscate || shuffleEnumOrder || shuffleArgumentOrder || scrambleObjectLayout || encodeIntegers || obfuscateVirtualMethods)),
+        ObfuscatingPass.new.onlyRunWhen(=> _continueAfterResolve && (obfuscate || encodeEnumValues || splitObjects || encodeBooleans || obfuscateReturnValues || shuffleEnumOrder || shuffleArgumentOrder || scrambleObjectLayout || encodeIntegers || obfuscateVirtualMethods)),
         LambdaConversionPass.new.onlyRunWhen(=> _continueAfterResolve && target.needsLambdaLifting),
         InterfaceRemovalPass.new.onlyRunWhen(=> _continueAfterResolve && target.removeSingletonInterfaces && globalizeAllFunctions),
 

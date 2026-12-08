@@ -2,6 +2,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
   class Encoding {
     const _context PassContext
     const _inventory NameInventory
+    const _boundaries BoundaryInventory
     const _keys IntMap<int> = {}
 
     def run {
@@ -10,7 +11,7 @@ namespace Skew.Obfuscating.IntegerEncoding {
     }
 
     def _collect(object ObjectSymbol, external bool) {
-      external = external || object.isImportedOrExported
+      external = external || object.isImportedOrExported || _boundaries.isExposed(object)
       for child in object.objects { _collect(child, external) }
       if external { return }
       for field in object.variables {

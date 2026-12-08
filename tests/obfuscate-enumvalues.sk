@@ -1,0 +1,78 @@
+namespace Skew.Tests {
+  def testObfuscateEnumValues {
+    test("enum encodings vary and preserve exported cases", expect => {
+      var observed StringMap<bool> = {}
+      for iteration in 0..4 {
+        var options = CompilerOptions.new
+        options.encodeEnumValues = true
+        options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+        var log = Log.new
+        var result = compile(log, options, [Source.new("<stdin>", "enum Private { A, B }\n@export\nenum Public { A, B }\nflags Bits { A, B }")])
+        expect("", log.toString)
+        var cases = result.global.members["Private"].asObjectSymbol.variables
+        expect("true", (cases[0].value.asInt > 1).toString)
+        expect("1", (cases[0].value.asInt ^ cases[1].value.asInt).toString)
+        observed[cases[0].value.asInt.toString] = true
+        expect("1", result.global.members["Public"].asObjectSymbol.variables[1].value.asInt.toString)
+        expect("2", result.global.members["Bits"].asObjectSymbol.variables[1].value.asInt.toString)
+      }
+      expect("true", (observed.count > 1).toString)
+    })
+    test("TypeScript reverse lookup retains active enum encoding", expect => {
+      var options = CompilerOptions.new
+      options.target = TypeScriptTarget.new
+      options.encodeEnumValues = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", "enum Cases { A, B }\n@entry\ndef main { dynamic.result(Cases.B.toString) }")])
+      expect("", log.toString)
+      expect("true", (result.global.members["Cases"].asObjectSymbol.variables[0].value.asInt > 1).toString)
+    })
+    executionTest("
+enum Color { A, B }
+interface Container {}
+class ContainerImpl :: Container { var color Color = .B }
+def expose(value Container) dynamic { return value }
+@entry
+def main {
+  dynamic.result(dynamic.JSON.stringify(expose(ContainerImpl.new)))
+}
+", "{\"color\":1}").encodeEnumValues
+    executionTest("
+enum Color { RED, GREEN, BLUE }
+class Holder {
+  var color Color
+  def new {}
+}
+def identity(value Color) Color { return value }
+@entry
+def main {
+  dynamic.result(Color.RED as int)
+  dynamic.result(Color.GREEN as int)
+  dynamic.result(Color.BLUE as int)
+  dynamic.result(Color.RED < Color.BLUE)
+  dynamic.result(Color.BLUE > Color.GREEN)
+  dynamic.result(identity(Color.GREEN) == 1 as Color)
+  dynamic.result(Color.BLUE.toString)
+  dynamic.result((1 as Color).toString)
+  dynamic.result((99 as Color) as int)
+  var items = [10, 20, 30]
+  dynamic.result(items[Color.GREEN])
+  dynamic.result(Holder.new.color == Color.RED)
+}
+", "0\n1\n2\ntrue\ntrue\ntrue\nBLUE\nGREEN\n99\n20\ntrue").encodeEnumValues
+    executionTest("
+enum Private { A, B }
+@export
+enum Public { A, B }
+flags Bits { A, B }
+@entry
+def main {
+  var value dynamic = Private.B
+  dynamic.result(value)
+  dynamic.result(Public.B as int)
+  dynamic.result(Bits.B as int)
+}
+", "1\n1\n2").encodeEnumValues
+  }
+}

@@ -478,7 +478,7 @@ Skew::List<T>::List() {
 }
 
 template <typename T>
-Skew::List<T>::List(const std::initializer_list<T> &x) : _data{x} {
+Skew::List<T>::List(const std::initializer_list<T> &x) : _data(x.begin(), x.end()) {
 }
 
 #ifdef SKEW_GC_MARK_AND_SWEEP

@@ -58,6 +58,10 @@ namespace Skew.API {
     options.globalizeAllFunctions = !!args.globalizeAllFunctions || release
     options.inlineAllFunctions = !!args.inlineAllFunctions || release
     var obfuscate = !!args.obfuscate
+    options.encodeEnumValues = dynamic.typeof(args.encodeEnumValues) == "undefined" ? obfuscate : !!args.encodeEnumValues
+    options.splitObjects = dynamic.typeof(args.splitObjects) == "undefined" ? obfuscate : !!args.splitObjects
+    options.encodeBooleans = dynamic.typeof(args.encodeBooleans) == "undefined" ? obfuscate : !!args.encodeBooleans
+    options.obfuscateReturnValues = dynamic.typeof(args.obfuscateReturnValues) == "undefined" ? obfuscate : !!args.obfuscateReturnValues
     options.shuffleEnumOrder = dynamic.typeof(args.shuffleEnumOrder) == "undefined" ? obfuscate : !!args.shuffleEnumOrder
     options.shuffleArgumentOrder = dynamic.typeof(args.shuffleArgumentOrder) == "undefined" ? obfuscate : !!args.shuffleArgumentOrder
     options.scrambleObjectLayout = dynamic.typeof(args.scrambleObjectLayout) == "undefined" ? obfuscate : !!args.scrambleObjectLayout

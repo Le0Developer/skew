@@ -16,6 +16,7 @@ namespace Skew.Obfuscating {
   class Context {
     const _context PassContext
     const _inventory NameInventory
+    const _boundaries BoundaryInventory
     const _families FunctionInventory
     const _types TypeInventory
     const _virtual VirtualConventions.Context
@@ -36,7 +37,7 @@ namespace Skew.Obfuscating {
     def _prepare {
       var blocked IntMap<bool> = {}
       for function in _families.functions {
-        if function.isImportedOrExported || function.kind == .FUNCTION_ANNOTATION || function.arguments.count < 2 {
+        if function.isImportedOrExported || _boundaries.isExposed(function.parent.asObjectSymbol) || function.kind == .FUNCTION_ANNOTATION || function.arguments.count < 2 {
           blocked[_families.group(function)] = true
         }
       }

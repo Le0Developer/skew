@@ -1,0 +1,127 @@
+namespace Skew.Tests {
+  def testSplitObjects {
+    testObfuscateBoundaries
+    var source = "
+class Partition<T> {
+  var first T
+  var second int
+  var third string
+  var fourth bool
+  var fifth int
+  def change(value int) { second = value
+    fifth += value }
+}
+@entry
+def main {
+  var item = Partition<string>.new(\"one\", 2, \"three\", true, 5)
+  var alias = item
+  alias.change(7)
+  dynamic.result(item == alias)
+  dynamic.result(item.first)
+  dynamic.result(item.second)
+  dynamic.result(item.third)
+  dynamic.result(item.fourth)
+  dynamic.result(item.fifth)
+}
+"
+    executionTest(source, "true\none\n7\nthree\ntrue\n12").splitObjects
+    executionTest(source, "true\none\n7\nthree\ntrue\n12").splitObjects.release
+    executionTest(source, "true\none\n7\nthree\ntrue\n12").obfuscate.release
+    test("Object partitioning uses bounded eager storage records", expect => {
+      var options = CompilerOptions.new
+      options.splitObjects = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", source)])
+      expect("", log.toString)
+      var owner = result.global.members["Partition"].asObjectSymbol
+      var slots = owner.variables.filter(field => field.kind == .VARIABLE_INSTANCE)
+      expect("true", (slots.count >= 2 && slots.count <= 4).toString)
+      var fields = 0
+      for slot in slots {
+        expect("true", slot.resolvedType.symbol.asObjectSymbol.isObfuscationRecord.toString)
+        fields += slot.resolvedType.symbol.asObjectSymbol.variables.count
+      }
+      expect("5", fields.toString)
+    })
+  }
+
+  def testAdditionalObfuscationOptions {
+    test("Additional obfuscation CLI flags and umbrella overrides", expect => {
+      var flags = ["--encode-enum-values", "--split-objects", "--encode-booleans", "--obfuscate-return-values"]
+      var parse = (arguments List<string>) string => {
+        var log = Log.new
+        arguments.append("--no-output")
+        arguments.append("--target=js")
+        var options = parseOptions(log, Options.Parser.new, arguments)
+        expect("", log.toString)
+        return options.encodeEnumValues.toString + "," + options.splitObjects.toString + "," + options.encodeBooleans.toString + "," + options.obfuscateReturnValues.toString
+      }
+      expect("false,false,false,false", parse([]))
+      expect("true,true,true,true", parse(["--obfuscate"]))
+      for i in 0..flags.count {
+        var expected = ["false", "false", "false", "false"]
+        expected[i] = "true"
+        expect(",".join(expected), parse([flags[i]]))
+        expected = ["true", "true", "true", "true"]
+        expected[i] = "false"
+        expect(",".join(expected), parse(["--obfuscate", flags[i] + "=false"]))
+        expect(",".join(expected), parse([flags[i] + "=false", "--obfuscate"]))
+      }
+    })
+    testAdditionalObfuscationAPI
+  }
+  if TARGET == .JAVASCRIPT {
+    def testAdditionalObfuscationAPI {
+      test("Additional obfuscation API options and umbrella overrides", expect => {
+        var fields = ["encodeEnumValues", "splitObjects", "encodeBooleans", "obfuscateReturnValues"]
+        var parse = (json string) string => {
+          var arguments = dynamic.JSON.parse(json)
+          arguments.inputs = []
+          arguments.target = "js"
+          var options = API.parseOptions(arguments, [])
+          return options.encodeEnumValues.toString + "," + options.splitObjects.toString + "," + options.encodeBooleans.toString + "," + options.obfuscateReturnValues.toString
+        }
+        expect("false,false,false,false", parse("{}"))
+        expect("true,true,true,true", parse("{\"obfuscate\":true}"))
+        for i in 0..fields.count {
+          var expected = ["false", "false", "false", "false"]
+          expected[i] = "true"
+          expect(",".join(expected), parse("{\"" + fields[i] + "\":true}"))
+          expected = ["true", "true", "true", "true"]
+          expected[i] = "false"
+          expect(",".join(expected), parse("{\"obfuscate\":true,\"" + fields[i] + "\":false}"))
+        }
+      })
+    }
+  } else {
+    def testAdditionalObfuscationAPI {}
+  }
+}
+
+namespace Skew.Tests {
+  def testObfuscateBoundaries {
+    var source = "
+enum VisibleState { FIRST, SECOND }
+class ObservableValue {
+  var enabled = true
+  var count = 7
+  var state VisibleState = .SECOND
+}
+class ObservableHolder { var values = [ObservableValue.new] }
+@entry
+def main {
+  var holder dynamic = ObservableHolder.new
+  var value = dynamic.Object.values(holder)[0][0]
+  dynamic.result(dynamic.JSON.stringify(dynamic.Object.values(value)))
+}
+"
+    var expected = "[true,7,1]"
+    executionTest(source, expected).encodeBooleans
+    executionTest(source, expected).encodeEnumValues
+    executionTest(source, expected).obfuscateReturnValues
+    executionTest(source, expected).splitObjects
+    executionTest(source, expected).obfuscate
+    executionTest(source, expected).obfuscate.release
+  }
+}
