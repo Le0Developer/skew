@@ -1,9 +1,48 @@
 namespace Skew.Obfuscating.EnumValues {
-  # Enum storage uses a bijection on 32-bit integers. Numeric operations are
-  # performed on ordinals; equality and enum-typed storage use encoded values.
+  # Shuffle the low byte (or a larger power-of-two domain for large enums).
+  # Keeping all upper bits makes casts of unknown and negative ints reversible.
+  class Encoding {
+    const mask int
+    const forward List<int>
+    const inverse List<int>
+    var forwardTable VariableSymbol = null
+    var inverseTable VariableSymbol = null
+
+    def new(count int) {
+      var size = 256
+      while size < count { size *= 2 }
+      mask = size - 1
+      forward = []
+      inverse = []
+      for i in 0..size { forward.append(i)
+        inverse.append(0) }
+      # Reject neighboring codes in source order, including for large enums.
+      while true {
+        forward.shuffle
+        var separated = forward[0] > 1
+        for i in 1..count {
+          if Math.abs(forward[i - 1] - forward[i]) <= 1 { separated = false
+            break }
+        }
+        if separated { break }
+      }
+      for i in 0..size { inverse[forward[i]] = i }
+    }
+
+    def transform(value int, encode bool) int {
+      return (value & ~mask) | (encode ? forward : inverse)[value & mask]
+    }
+  }
   class Context {
     const _context PassContext
-    const _keys IntMap<int> = {}
+    const _keys IntMap<Encoding> = {}
+    const _inventory NameInventory
+    const _tables List<VariableSymbol> = []
+
+    def new(context PassContext, inventory NameInventory) {
+      _context = context
+      _inventory = inventory
+    }
     const _blocked IntMap<bool> = {}
     const _visitedTypes IntMap<bool> = {}
     const _objects List<ObjectSymbol> = []
@@ -12,11 +51,13 @@ namespace Skew.Obfuscating.EnumValues {
       _collect(_context.global, false)
       _scanObject(_context.global, false)
       for id in _blocked.keys { _keys.remove(id) }
+      _encodeCases(_context.global)
       _rewriteObject(_context.global)
+      _context.global.variables.insert(0, _tables)
     }
 
     def _key(type Type) int {
-      return type != null && type.symbol != null ? _keys.get(type.symbol.id, 0) : 0
+      return type != null && type.symbol != null && type.symbol.id in _keys ? type.symbol.id : 0
     }
 
     def _block(type Type) {
@@ -51,7 +92,9 @@ namespace Skew.Obfuscating.EnumValues {
       _objects.append(object)
       external = external || object.isImportedOrExported
       if object.kind == .OBJECT_ENUM && !external {
-        _keys[object.id] = 256 + (Math.random * 1073741568) as int
+        var count = 0
+        for variable in object.variables { if variable.kind == .VARIABLE_ENUM_OR_FLAGS { count++ } }
+        _keys[object.id] = Encoding.new(count)
       }
       for child in object.objects { _collect(child, external) }
     }
@@ -125,23 +168,117 @@ namespace Skew.Obfuscating.EnumValues {
       for child = node.firstChild; child != null; child = child.nextSibling { _scan(child, returnType) }
     }
 
-    def _xor(value Node, key int, type Type) Node {
-      var integer = Node.createCast(value, Node.createType(_context.cache.intType)).withType(_context.cache.intType)
-      var result = Node.createBinary(.BITWISE_XOR, integer, _context.cache.createInt(key)).withType(_context.cache.intType)
+    def _encodeCases(object ObjectSymbol) {
+      for child in object.objects { _encodeCases(child) }
+      if object.id in _keys {
+        for variable in object.variables {
+          if variable.kind == .VARIABLE_ENUM_OR_FLAGS {
+            variable.value = Node.createInt(_keys[object.id].transform(variable.value.asInt, true)).withType(variable.resolvedType)
+          }
+        }
+      }
+    }
+
+    def _table(encoding Encoding, encode bool) VariableSymbol {
+      var table = encode ? encoding.forwardTable : encoding.inverseTable
+      if table == null {
+        table = VariableSymbol.new(.VARIABLE_GLOBAL, _inventory.fresh(false))
+        table.initializeWithType(_context.cache.createListType(_context.cache.intType))
+        table.flags |= .IS_CONST | .IS_AUTOMATICALLY_GENERATED
+        table.scope = _context.global.scope
+        table.parent = _context.global
+        table.value = Node.createList.withType(table.resolvedType)
+        for value in encode ? encoding.forward : encoding.inverse { table.value.appendChild(_context.cache.createInt(value)) }
+        _tables.append(table)
+        if encode { encoding.forwardTable = table }
+        else { encoding.inverseTable = table }
+      }
+      return table
+    }
+
+    def _expression(value Node, encoding Encoding, encode bool) Node {
+      var type = _context.cache.intType
+      var high = Node.createBinary(.BITWISE_AND, value.clone, _context.cache.createInt(~encoding.mask)).withType(type)
+      var low = Node.createBinary(.BITWISE_AND, value, _context.cache.createInt(encoding.mask)).withType(type)
+      var lookup = Node.createIndex(Node.createSymbolReference(_table(encoding, encode)), low).withType(type)
+      return Node.createBinary(.BITWISE_OR, high, lookup).withType(type)
+    }
+
+    def _lambda(parent Symbol, scope Scope) FunctionSymbol {
+      var lambda = FunctionSymbol.new(.FUNCTION_LOCAL, "a")
+      lambda.scope = FunctionScope.new(scope, lambda)
+      lambda.parent = parent
+      lambda.state = .INITIALIZED
+      lambda.block = Node.createBlock
+      lambda.resolvedType = Type.new(.SYMBOL, lambda)
+      lambda.resolvedType.argumentTypes = []
+      lambda.resolvedType.returnType = _context.cache.intType
+      lambda.returnType = Node.createType(_context.cache.intType)
+      return lambda
+    }
+
+    def _convert(value Node, key int, encode bool, type Type, enclosing FunctionSymbol) Node {
+      var encoding = _keys[key]
+      if value.kind == .CAST && value.castValue.isInt { value = value.castValue.remove }
+      var result Node = null
+      if value.isInt {
+        result = _context.cache.createInt(encoding.transform(value.asInt, encode))
+      } else if (value.kind == .NAME || value.kind == .DOT) && value.symbol != null && value.symbol.kind == .VARIABLE_ENUM_OR_FLAGS {
+        result = _context.cache.createInt(encoding.transform(value.symbol.asVariableSymbol.value.asInt, encode))
+      } else {
+        _table(encoding, encode)
+        value = Node.createCast(value, Node.createType(_context.cache.intType)).withType(_context.cache.intType)
+        if _context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget {
+          var variable = VariableSymbol.new(.VARIABLE_LOCAL, _inventory.local(enclosing.scope))
+          variable.initializeWithType(_context.cache.intType)
+          variable.scope = enclosing.scope
+          enclosing.block.prependChild(Node.createVariables.appendChild(Node.createVariable(variable)))
+          var raw = Node.createSymbolReference(variable)
+          result = Node.createSequence.withType(_context.cache.intType)
+            .appendChild(Node.createBinary(.ASSIGN, raw.clone, value).withType(_context.cache.intType))
+            .appendChild(_expression(raw, encoding, encode))
+        } else {
+          # A per-site lambda parameter evaluates the source once and remains
+          # valid inside C++/C# constructor base initializers.
+          var lambda = _lambda(enclosing, enclosing.scope)
+          var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, _inventory.local(lambda.scope))
+          argument.initializeWithType(_context.cache.intType)
+          argument.scope = lambda.scope
+          lambda.arguments.append(argument)
+          lambda.resolvedType.argumentTypes = [_context.cache.intType]
+          lambda.argumentOnlyType = _context.cache.createLambdaType(lambda.resolvedType.argumentTypes, null)
+          lambda.block.appendChild(Node.createReturn(_expression(Node.createSymbolReference(argument), encoding, encode)))
+          result = Node.createCall(Node.createLambda(lambda).withType(_context.cache.createLambdaType(lambda.resolvedType.argumentTypes, _context.cache.intType)))
+            .appendChild(value).withType(_context.cache.intType)
+        }
+      }
       return type == _context.cache.intType ? result : Node.createCast(result, Node.createType(type)).withType(type)
     }
 
     def _rewriteObject(object ObjectSymbol) {
       for child in object.objects { _rewriteObject(child) }
-      for variable in object.variables { if variable.value != null { _rewrite(variable.value) } }
-      for function in object.functions { if function.block != null { _rewrite(function.block) } }
+      for variable in object.variables {
+        if variable.value != null && variable.kind != .VARIABLE_ENUM_OR_FLAGS {
+          var lambda = _lambda(variable.parent, variable.scope)
+          var type = variable.value.resolvedType
+          lambda.resolvedType.returnType = type
+          lambda.returnType = Node.createType(type)
+          _rewrite(variable.value, lambda)
+          if lambda.block.hasChildren {
+            lambda.block.appendChild(Node.createReturn(variable.value))
+            variable.value = Node.createCall(Node.createLambda(lambda).withType(_context.cache.createLambdaType([], type))).withType(type)
+          }
+        }
+      }
+      for function in object.functions { if function.block != null { _rewrite(function.block, function) } }
     }
 
-    def _rewrite(node Node) {
-      for child = node.firstChild; child != null; child = child.nextSibling { _rewrite(child) }
+    def _rewrite(node Node, enclosing FunctionSymbol) {
+      if node.kind == .LAMBDA { enclosing = node.symbol.asFunctionSymbol }
+      for child = node.firstChild; child != null; child = child.nextSibling { _rewrite(child, enclosing) }
       if node.isInt {
         var key = _key(node.resolvedType)
-        if key != 0 { node.become(Node.createInt(node.asInt ^ key).withType(node.resolvedType)) }
+        if key != 0 { node.become(Node.createInt(_keys[key].transform(node.asInt, true)).withType(node.resolvedType)) }
       } else if node.kind == .CAST {
         var from = node.castValue.resolvedType
         var to = node.resolvedType
@@ -149,25 +286,23 @@ namespace Skew.Obfuscating.EnumValues {
         var toKey = _key(to)
         if fromKey != toKey && (fromKey != 0 || toKey != 0) {
           var value = node.castValue.remove
-          if fromKey != 0 { value = _xor(value, fromKey, _context.cache.intType) }
-          if toKey != 0 {
-            # Cast to int first to preserve truncation of floating point input.
-            value = _xor(value, toKey, to)
-          } else { value = Node.createCast(value, Node.createType(to)).withType(to) }
+          if fromKey != 0 { value = _convert(value, fromKey, false, _context.cache.intType, enclosing) }
+          if toKey != 0 { value = _convert(value, toKey, true, to, enclosing) }
+          else { value = Node.createCast(value, Node.createType(to)).withType(to) }
           node.become(value)
         }
       } else if node.kind.isBinaryComparison {
         for child = node.firstChild; child != null; child = child.nextSibling {
           var key = _key(child.resolvedType)
-          if key != 0 { child.become(_xor(child.cloneAndStealChildren, key, _context.cache.intType)) }
+          if key != 0 { child.become(_convert(child.cloneAndStealChildren, key, false, _context.cache.intType, enclosing)) }
         }
       } else if node.kind == .INDEX && _key(node.indexRight.resolvedType) != 0 {
         var target = node.indexLeft
-        # Map<Enum, T> deliberately keeps enum keys encoded. The generated
-        # TypeScript reverse enum table is already keyed by encoded integers.
+        # Map<Enum, T> keeps encoded keys. TypeScript's reverse enum table is
+        # likewise already keyed by the encoded representation.
         if target.resolvedType != .DYNAMIC && !(target.resolvedType.substitutions != null && _key(target.resolvedType.substitutions[0]) != 0) {
           var value = node.indexRight
-          value.become(_xor(value.cloneAndStealChildren, _key(value.resolvedType), _context.cache.intType))
+          value.become(_convert(value.cloneAndStealChildren, _key(value.resolvedType), false, _context.cache.intType, enclosing))
         }
       }
     }

@@ -57,6 +57,81 @@ true
     executionTest(source, "1\n120\ntext\ntrue\n1.5\n8\ntrue\n7\n2\n13\n14\n1234\n6").obfuscateReturnValues.release
     executionTest(source, "1\n120\ntext\ntrue\n1.5\n8\ntrue\n7\n2\n13\n14\n1234\n6").obfuscate.release
 
+    var effects = "
+var events = \"\"
+class Watch {
+  var reads = 0
+  def value int { reads++
+return reads }
+}
+class Fault {}
+def fail(n int) int { events += \"t\"
+throw Fault.new }
+def through(n int) int { return fail(n) }
+def post(n int) int { var local = n
+return local++ }
+def read(w Watch) int { return w.value }
+def reference(flag bool, left List<int>, right List<int>) List<int> {
+  var local = left
+  if flag { var hidden = right
+return hidden }
+  var later List<int>
+  if later != null { return later }
+  return local
+}
+def echo(value dynamic) dynamic { return value }
+def initialValue(n int) int { events += \"i\"
+return n }
+var initialCounter = initialValue(9)
+@entry
+def main {
+  dynamic.result(initialCounter)
+  dynamic.result(post(4))
+  var watch = Watch.new
+  dynamic.result(read(watch))
+  dynamic.result(watch.reads)
+  dynamic.result(reference(true, [1], [2])[0])
+  dynamic.result(reference(false, [3], [4])[0])
+  dynamic.result(echo(null) == null)
+  try { through(0) } catch fault Fault { events += \"c\" }
+  dynamic.result(events)
+}
+"
+    executionTest(effects, "9\n4\n1\n1\n2\n3\ntrue\nitc").obfuscateReturnValues
+    executionTest(effects, "9\n4\n1\n1\n2\n3\ntrue\nitc").obfuscateReturnValues.release
+    executionTest(effects, "9\n4\n1\n1\n2\n3\ntrue\nitc").obfuscate.release
+
+    var erasedCasts = "
+var coercions = 0
+@import
+@rename(\"__returnPoison\")
+var poison int
+@import
+@rename(\"__returnNull\")
+var absent int
+@import
+@rename(\"__returnUndefined\")
+var missing int
+def passthrough(n int) int { return n }
+@entry
+def main {
+  var object = dynamic.Object.create(null)
+  var convert fn() int = => { coercions++
+return 7 }
+  object.valueOf = convert
+  dynamic.globalThis.__returnPoison = object
+  dynamic.globalThis.__returnNull = null
+  dynamic.globalThis.__returnUndefined = dynamic.void(0)
+  dynamic.result((passthrough(poison) as dynamic) == object)
+  dynamic.result((passthrough(absent) as dynamic) == null)
+  dynamic.result((passthrough(missing) as dynamic) == dynamic.void(0))
+  dynamic.result(coercions)
+}
+"
+    executionTest(erasedCasts, "true\ntrue\ntrue\n0").obfuscateReturnValues
+    executionTest(erasedCasts, "true\ntrue\ntrue\n0").obfuscateReturnValues.release
+    executionTest(erasedCasts, "true\ntrue\ntrue\n0").obfuscate.release
+
     test("return conventions change internal tuple signatures and protect boundaries", expect => {
       var options = CompilerOptions.new
       options.target = JavaScriptTarget.new
@@ -69,6 +144,18 @@ class ReturnChild : ReturnBase {}
 def covariant(n int) ReturnBase { return ReturnChild.new }
 def nullReturn(n int) ReturnBase { return null }
 def internal(n int) int { return n + 1 }
+def decoyA(n int) int { return n }
+def decoyB(n int) int { return n }
+def decoyC(n int) int { return n }
+def decoyD(n int) int { return n }
+def decoyE(n int) int { return n }
+def decoyF(n int) int { return n }
+def scoped(flag bool, first string, second string) string {
+  var local = first
+  if flag { var hidden = second
+return hidden }
+  return local
+}
 @export
 def boundary(n int) int { return internal(n) }
 def identity<T>(n T) T { return n }
@@ -91,12 +178,37 @@ def main {
       var protected = 0
       var indexed = 0
       var tupleReturns = 0
+      var updates = 0
+      var modifiedLocals = 0
+      var referenceDecoys = 0
+      var globalNames StringMap<bool> = {}
+      var counters = 0
+      for variable in result.global.variables {
+        if variable.isAutomaticallyGenerated {
+          globalNames[variable.name] = true
+          counters++
+        }
+      }
+      expect("true", (counters >= 2 && counters <= 5).toString)
       var scan fn(Node)
       scan = node => {
+        if node.kind == .VARIABLE && node.symbol.kind == .VARIABLE_LOCAL {
+          expect("false", (node.symbol.name in globalNames).toString)
+          expect("true", (node.symbol.parent == null).toString)
+        }
         if node.kind == .INDEX && node.indexLeft.kind == .CALL { indexed++ }
+        if node.kind == .ASSIGN && node.binaryLeft.symbol != null && node.binaryLeft.symbol.isAutomaticallyGenerated {
+          expect("true", (node.binaryRight.kind == .BITWISE_AND && node.binaryRight.binaryRight.asInt == 255).toString)
+          updates++
+        }
+        if node.kind == .BITWISE_XOR && node.binaryRight.kind == .HOOK && node.binaryRight.hookTrue.kind == .NAME { modifiedLocals++ }
         if node.kind == .RETURN && node.returnValue != null && node.returnValue.kind == .INITIALIZER_LIST {
           expect("true", (node.returnValue.hasChildren && !node.returnValue.hasOneChild).toString)
           tupleReturns++
+          for child = node.returnValue.firstChild; child != null; child = child.nextSibling {
+            expect("false", (child.kind == .NULL).toString)
+            if node.returnValue.resolvedType.substitutions[0].isReference && child.kind == .NAME { referenceDecoys++ }
+          }
         }
         for child = node.firstChild; child != null; child = child.nextSibling { scan(child) }
       }
@@ -115,8 +227,15 @@ def main {
             expect("true", function.resolvedType.returnType.isParameter.toString)
             protected++
           }
+          if function.name == "scoped" {
+            var tuple = function.block.lastChild.returnValue
+            for child = tuple.firstChild; child != null; child = child.nextSibling {
+              expect("true", (child.kind == .NAME).toString)
+              expect("false", (child.symbol.name == "hidden").toString)
+            }
+          }
           if function.name == "covariant" || function.name == "nullReturn" {
-            var tuple = function.block.firstChild.returnValue
+            var tuple = function.block.lastChild.returnValue
             expect("ReturnBase", tuple.resolvedType.substitutions[0].symbol.name)
           }
           if function.block != null { scan(function.block) }
@@ -128,6 +247,11 @@ def main {
       expect("4", protected.toString)
       expect("true", (indexed >= 3).toString)
       expect("true", (tupleReturns >= 2).toString)
+      expect("true", (updates >= 2).toString)
+      expect("true", (modifiedLocals >= 2).toString)
+      expect("true", (referenceDecoys >= 4).toString)
+      expect("true", result.global.variables.first.isAutomaticallyGenerated.toString)
+      expect("true", (result.global.variables.first.value.asInt >= 0 && result.global.variables.first.value.asInt <= 255).toString)
     })
   }
 }

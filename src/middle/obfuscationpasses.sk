@@ -2,15 +2,16 @@ namespace Skew.Obfuscating {
   def run(context PassContext) {
     var options = context.options
     if options.obfuscate || options.shuffleEnumOrder { EnumOrder.shuffle(context.global) }
-    if options.obfuscate || options.encodeEnumValues { EnumValues.Context.new(context).run }
+    var enums = options.obfuscate || options.encodeEnumValues
     var layout = options.obfuscate || options.scrambleObjectLayout || options.splitObjects
     var booleans = options.obfuscate || options.encodeBooleans
     var returns = options.obfuscate || options.obfuscateReturnValues
     var integers = options.obfuscate || options.encodeIntegers
     var virtual = options.obfuscate || options.obfuscateVirtualMethods
     var shuffle = options.obfuscate || options.shuffleArgumentOrder
-    var names = layout || integers || virtual || shuffle || booleans || returns ? NameInventory.new(context.global) : null
+    var names = enums || layout || integers || virtual || shuffle || booleans || returns ? NameInventory.new(context.global) : null
 
+    if enums { EnumValues.Context.new(context, names).run }
     var boundaries = BoundaryInventory.new(context)
 
     # Layout construction must precede encoding physical integer storage.

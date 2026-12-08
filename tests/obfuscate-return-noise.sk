@@ -1,0 +1,86 @@
+namespace Skew.Tests {
+  def testObfuscateReturnNoise {
+    test("Decoy counters update throughout void functions and nested blocks", expect => {
+      var options = CompilerOptions.new
+      options.target = JavaScriptTarget.new
+      options.obfuscateReturnValues = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", "
+def work(n int) {
+  var first = n + 1
+  if n > 0 {
+    var hidden = first + 2
+    dynamic.result(hidden)
+  }
+  for i in 0..3 {
+    var next = first + i
+    dynamic.result(next)
+  }
+  dynamic.result(first)
+}
+@export
+def boundary(n int) { work(n) }
+@entry
+def main { work(7) }
+")])
+      expect("", log.toString)
+      var globals IntMap<bool> = {}
+      for variable in result.global.variables {
+        if variable.isAutomaticallyGenerated { globals[variable.id] = true }
+      }
+      var statements = 0
+      var operands = 0
+      var scan fn(Node)
+      scan = node => {
+        if node.kind == .EXPRESSION && node.expressionValue.kind == .ASSIGN {
+          var update = node.expressionValue
+          if update.binaryLeft.symbol != null && update.binaryLeft.symbol.id in globals {
+            statements++
+            expect("true", (update.binaryRight.kind == .BITWISE_AND && update.binaryRight.binaryRight.asInt == 255).toString)
+            var operation = update.binaryRight.binaryLeft
+            expect("true", (operation.kind == .ADD || operation.kind == .SUBTRACT || operation.kind == .BITWISE_XOR).toString)
+            var find fn(Node)
+            find = value => {
+              if value.kind == .NAME && value.symbol != null && (value.symbol.kind == .VARIABLE_ARGUMENT || value.symbol.kind == .VARIABLE_LOCAL) { operands++ }
+              for child = value.firstChild; child != null; child = child.nextSibling { find(child) }
+            }
+            find(operation.binaryRight)
+          }
+        }
+        for child = node.firstChild; child != null; child = child.nextSibling { scan(child) }
+      }
+      var work = result.global.members["work"].asFunctionSymbol
+      expect("true", (work.resolvedType.returnType == null).toString)
+      scan(work.block)
+      expect("true", (statements >= 3).toString)
+      expect("true", (operands >= statements).toString)
+      statements = 0
+      scan(result.global.members["boundary"].asFunctionSymbol.block)
+      expect("0", statements.toString)
+    })
+    var source = "
+var events = \"\"
+def mark(n int) { events += n.toString + \",\" }
+def work(seed int) int {
+  var local = seed
+  mark(local)
+  for i in 0..3 {
+    local += i
+    mark(local)
+    if i == 1 { var hidden = -1
+mark(hidden) }
+  }
+  return local
+}
+@entry
+def main {
+  dynamic.result(work(2))
+  dynamic.result(events)
+}
+"
+    executionTest(source, "5\n2,2,3,-1,5,").obfuscateReturnValues
+    executionTest(source, "5\n2,2,3,-1,5,").obfuscateReturnValues.release
+    executionTest(source, "5\n2,2,3,-1,5,").obfuscate.release
+  }
+}

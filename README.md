@@ -4,10 +4,10 @@ Visit https://evanw.github.io/skew-lang.org/ for more information and a live dem
 
 Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
-- `--encode-enum-values`: randomize internal enum values, translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.
+- `--encode-enum-values`: permute internal enum values within 0–255 (a larger power-of-two range for enums with more than 256 cases), translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.
 - `--split-objects`: distribute internal fields among two to four eager storage records, preserving object identity and aliases.
 - `--encode-booleans`: store internal booleans as randomized integer pairs, with inline reads and writes.
-- `--obfuscate-return-values`: return eligible internal results in randomized array slots and rewrite callers; escaped functions and public signatures retain their conventions. This adds an array allocation per transformed return.
+- `--obfuscate-return-values`: return eligible internal results among decoys drawn from local values, modified integers, and private counters, and rewrite callers; scatter counter updates through internal function bodies using available integer locals; escaped functions and public signatures retain their conventions. This adds an array allocation per transformed return.
 - `--shuffle-enum-order`: shuffle internal enum declarations while preserving numeric values; flags and imported/exported enums stay fixed.
 - `--shuffle-argument-order`: shuffle internal function parameters and update callers; arrow signatures stay fixed.
 - `--scramble-object-layout`: split internal fields into eagerly initialized objects or arrays, with short reused properties and numeric indexes.

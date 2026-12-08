@@ -491,6 +491,7 @@ namespace Skew.Tests {
     testObfuscateEnumValues
     testObfuscateBooleans
     testObfuscateReturns
+    testObfuscateReturnNoise
     testSplitObjects
     testAdditionalObfuscationOptions
     testSimple

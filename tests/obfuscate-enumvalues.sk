@@ -7,16 +7,48 @@ namespace Skew.Tests {
         options.encodeEnumValues = true
         options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
         var log = Log.new
-        var result = compile(log, options, [Source.new("<stdin>", "enum Private { A, B }\n@export\nenum Public { A, B }\nflags Bits { A, B }")])
+        var result = compile(log, options, [Source.new("<stdin>", "enum Private { A, B, C, D, E, F, G, H }\n@export\nenum Public { A, B }\nflags Bits { A, B }")])
         expect("", log.toString)
         var cases = result.global.members["Private"].asObjectSymbol.variables
         expect("true", (cases[0].value.asInt > 1).toString)
-        expect("1", (cases[0].value.asInt ^ cases[1].value.asInt).toString)
+        expect("true", (Math.abs(cases[0].value.asInt - cases[1].value.asInt) > 1).toString)
+        var used IntMap<bool> = {}
+        var previous = -256
+        for item in cases {
+          if item.kind != .VARIABLE_ENUM_OR_FLAGS { continue }
+          var value = item.value.asInt
+          expect("true", (value >= 0 && value < 256).toString)
+          expect("true", (Math.abs(value - previous) > 1).toString)
+          previous = value
+          expect("false", (value in used).toString)
+          used[value] = true
+        }
+        expect("8", used.count.toString)
         observed[cases[0].value.asInt.toString] = true
         expect("1", result.global.members["Public"].asObjectSymbol.variables[1].value.asInt.toString)
         expect("2", result.global.members["Bits"].asObjectSymbol.variables[1].value.asInt.toString)
       }
       expect("true", (observed.count > 1).toString)
+    })
+    test("large enum permutations expand to the next power of two", expect => {
+      var source = "enum Large {\n"
+      for i in 0..300 { source += "C" + i.toString + "\n" }
+      source += "}"
+      var options = CompilerOptions.new
+      options.encodeEnumValues = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, ObfuscatingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", source)])
+      expect("", log.toString)
+      var used IntMap<bool> = {}
+      for item in result.global.members["Large"].asObjectSymbol.variables {
+        if item.kind != .VARIABLE_ENUM_OR_FLAGS { continue }
+        var value = item.value.asInt
+        expect("true", (value >= 0 && value < 512).toString)
+        expect("false", (value in used).toString)
+        used[value] = true
+      }
+      expect("300", used.count.toString)
     })
     test("TypeScript reverse lookup retains active enum encoding", expect => {
       var options = CompilerOptions.new
@@ -61,6 +93,26 @@ def main {
   dynamic.result(Holder.new.color == Color.RED)
 }
 ", "0\n1\n2\ntrue\ntrue\ntrue\nBLUE\nGREEN\n99\n20\ntrue").encodeEnumValues
+    executionTest("
+enum Color { RED, GREEN, BLUE }
+var calls = 0
+def number(value int) int { calls++
+return value }
+def color(value Color) Color { calls++
+return value }
+var initial = number(-257) as Color
+@entry
+def main {
+  dynamic.result(initial as int)
+  for value in [-2147483648, -65537, -257, -1, 0, 1, 99, 255, 256, 65537, 2147483647] {
+    dynamic.result((number(value) as Color) as int)
+  }
+  dynamic.result(color(.BLUE).toString)
+  var x = number(99) as Color
+  dynamic.result(color(x) as int)
+  dynamic.result(calls)
+}
+", "-257\n-2147483648\n-65537\n-257\n-1\n0\n1\n99\n255\n256\n65537\n2147483647\nBLUE\n99\n15").encodeEnumValues
     executionTest("
 enum Private { A, B }
 @export

@@ -4,6 +4,7 @@ namespace Skew.Obfuscating {
     const names StringMap<bool> = {}
     const _symbols IntMap<bool> = {}
     const _reserved StringMap<bool> = {}
+    const _locals StringMap<bool> = {}
     var _nextLower = 0
     var _nextUpper = 0
 
@@ -40,6 +41,7 @@ namespace Skew.Obfuscating {
         var name = _name(index++)
         if !(name in names) && !scope.isNameUsed(name) {
           scope.reserveName(name, null)
+          _locals[name] = true
           return name
         }
       }
@@ -50,7 +52,7 @@ namespace Skew.Obfuscating {
       while true {
         var name = _name(index++)
         if uppercase { name = name.toUpperCase }
-        if !(name in names) {
+        if !(name in names) && !(name in _locals) {
           if uppercase { _nextUpper = index }
           else { _nextLower = index }
           reserve(name)

@@ -1,6 +1,6 @@
 namespace Skew.Obfuscating.ReturnConventions {
   # Homogeneous tuples keep the convention valid on native targets too. Junk
-  # slots contain defaults of the return type and never evaluate user code.
+  # slots read initialized locals and private counters without running user code.
   class Context {
     const _context PassContext
     const _inventory NameInventory
@@ -10,6 +10,10 @@ namespace Skew.Obfuscating.ReturnConventions {
     const _blocked IntMap<bool> = {}
     const _slots IntMap<int> = {}
     const _counts IntMap<int> = {}
+    const _scatter IntMap<bool> = {}
+    const _counters List<VariableSymbol> = []
+    const _counterLimit = 2 + ((Math.random * 4) as int)
+    const _functionCounters IntMap<VariableSymbol> = {}
 
     def new(context PassContext, inventory NameInventory, boundaries BoundaryInventory) {
       _context = context
@@ -25,7 +29,9 @@ namespace Skew.Obfuscating.ReturnConventions {
         var group = _families.group(function)
         if group in returns && returns[group] != type { _blocked[group] = true }
         returns[group] = type
-        if type == null || _context.cache.unwrappedType(type).isParameter || function.isImportedOrExported || _boundaries.isExposed(function.parent.asObjectSymbol) || function.shouldKeepnames || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.isGetter || function.isEntryPoint || function.kind == .FUNCTION_CONSTRUCTOR || function.kind == .FUNCTION_ANNOTATION {
+        var protected = function.isImportedOrExported || _boundaries.isExposed(function.parent.asObjectSymbol) || function.shouldKeepnames || function.parent.isImportedOrExported || function.isRenamed || function.rename != null || function.kind == .FUNCTION_CONSTRUCTOR || function.kind == .FUNCTION_ANNOTATION
+        if !protected { _scatter[function.id] = true }
+        if protected || type == null || _context.cache.unwrappedType(type).isParameter || function.isGetter || function.isEntryPoint {
           _blocked[_families.group(function)] = true
         }
       }
@@ -43,6 +49,7 @@ namespace Skew.Obfuscating.ReturnConventions {
         _counts[function.id] = counts[group]
       }
       _visitObject(_context.global)
+      _context.global.variables.insert(0, _counters)
       for function in _families.functions {
         _types.remember(function.resolvedType)
         if function.id in _slots && function.returnType != null {
@@ -82,17 +89,42 @@ namespace Skew.Obfuscating.ReturnConventions {
     def _visitObject(object ObjectSymbol) {
       for child in object.objects { _visitObject(child) }
       for function in object.functions {
-        if function.block != null { _visit(function.block, function) }
+        if function.block != null { _visit(function.block, function, function.arguments) }
       }
       for variable in object.variables {
-        if variable.value != null { _visit(variable.value, null) }
+        if variable.value != null { _visit(variable.value, null, []) }
       }
     }
 
-    def _visit(node Node, enclosing FunctionSymbol) {
+    def _visit(node Node, enclosing FunctionSymbol, visible List<VariableSymbol>) {
       _types.remember(node.resolvedType)
-      if node.kind == .LAMBDA { enclosing = node.symbol.asFunctionSymbol }
-      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, enclosing) }
+      if node.kind == .LAMBDA {
+        enclosing = node.symbol.asFunctionSymbol
+        visible = enclosing.arguments
+      }
+      if node.kind == .BLOCK {
+        # Only declarations preceding this statement in the same lexical block
+        # become candidates. Branches, loops and lambdas cannot leak locals.
+        visible = visible.clone
+        var scatter = enclosing != null && enclosing.id in _scatter
+        var anchor = (Math.random * node.childCount) as int
+        var index = 0
+        var child = node.firstChild
+        while child != null {
+          var next = child.nextSibling
+          # Scatter only synthetic state writes. The operand is a plain read
+          # of an already initialized local, never a user field or expression.
+          if scatter && (index == anchor || Math.random < 0.3) {
+            node.insertChildBefore(child, Node.createExpression(_update(enclosing, visible)))
+          }
+          _visit(child, enclosing, visible)
+          _declared(child, visible)
+          index++
+          child = next
+        }
+      } else {
+        for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, enclosing, visible) }
+      }
       if node.kind == .CALL && node.symbol != null && node.symbol.forwarded.id in _slots {
         var id = node.symbol.forwarded.id
         var type = node.resolvedType
@@ -101,21 +133,90 @@ namespace Skew.Obfuscating.ReturnConventions {
       } else if node.kind == .RETURN && node.returnValue != null && enclosing != null && enclosing.id in _slots {
         var value = node.returnValue.remove
         var type = enclosing.resolvedType.returnType
+        # Evaluate the real expression once, before reading any decoys. The
+        # resolver places statement returns in lexical blocks on all targets.
+        var saved = VariableSymbol.new(.VARIABLE_LOCAL, _inventory.local(enclosing.scope))
+        saved.initializeWithType(type)
+        saved.scope = enclosing.scope
+        saved.value = value
+        assert(node.parent.kind == .BLOCK)
+        node.parent.insertChildBefore(node, Node.createVariables.appendChild(Node.createVariable(saved)))
+        var candidates = visible.filter(variable => variable.resolvedType == type)
+        candidates.append(saved)
         var tuple = Node.createList.withType(_context.cache.createListType(type))
         for i in 0.._counts[enclosing.id] {
-          tuple.appendChild(i == _slots[enclosing.id] ? value : _junk(type))
+          tuple.appendChild(i == _slots[enclosing.id] ? Node.createSymbolReference(saved) : _junk(type, candidates, enclosing))
         }
         node.appendChild(tuple)
       }
     }
 
-    def _junk(type Type) Node {
-      var unwrapped = _context.cache.unwrappedType(type)
-      if unwrapped == _context.cache.intType { return _context.cache.createInt((Math.random * 65536) as int).withType(type) }
-      if unwrapped == _context.cache.doubleType { return Node.createDouble(Math.random).withType(type) }
-      if unwrapped == _context.cache.boolType { return Node.createBool(Math.random < 0.5).withType(type) }
-      if unwrapped.isEnumOrFlags { return Node.createCast(_context.cache.createInt(0), Node.createType(type)).withType(type) }
-      return Node.createNull.withType(type)
+    def _declared(node Node, visible List<VariableSymbol>) {
+      if node.kind == .VARIABLES {
+        for child = node.firstChild; child != null; child = child.nextSibling { _declared(child, visible) }
+      } else if node.kind == .VARIABLE && node.variableValue != null {
+        visible.append(node.symbol.asVariableSymbol)
+      }
+    }
+
+    def _counter(function FunctionSymbol) VariableSymbol {
+      var counter = _functionCounters.get(function.id, null)
+      if counter == null && _counters.count >= _counterLimit {
+        counter = _counters[(Math.random * _counters.count) as int]
+        _functionCounters[function.id] = counter
+      }
+      if counter == null {
+        counter = VariableSymbol.new(.VARIABLE_GLOBAL, _inventory.fresh(false))
+        counter.initializeWithType(_context.cache.intType)
+        counter.flags |= .IS_AUTOMATICALLY_GENERATED
+        counter.scope = _context.global.scope
+        counter.parent = _context.global
+        counter.value = _context.cache.createInt((Math.random * 256) as int)
+        _counters.append(counter)
+        _functionCounters[function.id] = counter
+      }
+      return counter
+    }
+
+    def _numeric(value Node, counter VariableSymbol) Node {
+      if _context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget {
+        # Erased int types can contain objects. Avoid running valueOf or any
+        # other user conversion while generating fake state.
+        var kind = Node.createCall(Node.createName("typeof").withType(.DYNAMIC)).appendChild(value.clone).withType(_context.cache.stringType)
+        var number = Node.createBinary(.EQUAL, kind, _context.cache.createString("number")).withType(_context.cache.boolType)
+        return Node.createHook(number, value, Node.createSymbolReference(counter)).withType(_context.cache.intType)
+      }
+      return value
+    }
+
+    def _update(enclosing FunctionSymbol, visible List<VariableSymbol>) Node {
+      var type = _context.cache.intType
+      var counter = _counter(enclosing)
+      var candidates = visible.filter(variable => variable.resolvedType == type)
+      var operand Node = null
+      if !candidates.isEmpty {
+        var variable = candidates[(Math.random * candidates.count) as int]
+        operand = _numeric(Node.createSymbolReference(variable), counter)
+        operand = Node.createBinary(.BITWISE_AND, operand, _context.cache.createInt(255)).withType(type)
+      } else { operand = _context.cache.createInt(1 + ((Math.random * 255) as int)) }
+      var operations = [NodeKind.ADD, NodeKind.SUBTRACT, NodeKind.BITWISE_XOR]
+      var operation = operations[(Math.random * operations.count) as int]
+      # Both operands stay within a byte, including on native targets where
+      # overflowing a signed addition would otherwise be undefined behavior.
+      var value = Node.createBinary(operation, Node.createSymbolReference(counter), operand).withType(type)
+      value = Node.createBinary(.BITWISE_AND, value, _context.cache.createInt(255)).withType(type)
+      return Node.createBinary(.ASSIGN, Node.createSymbolReference(counter), value).withType(type)
+    }
+
+    def _junk(type Type, candidates List<VariableSymbol>, enclosing FunctionSymbol) Node {
+      var candidate = candidates[(Math.random * candidates.count) as int]
+      var local = Node.createSymbolReference(candidate)
+      if _context.cache.unwrappedType(type) != _context.cache.intType { return local }
+      var counter = _counter(enclosing)
+      var changed = _update(enclosing, candidates)
+      local = _numeric(local, counter)
+      var noise = Node.createBinary(.BITWISE_XOR, changed, local).withType(_context.cache.intType)
+      return Node.createBinary(.BITWISE_XOR, noise, _context.cache.createInt(1 + ((Math.random * 255) as int))).withType(type)
     }
   }
 }
