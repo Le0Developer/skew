@@ -1,6 +1,6 @@
 namespace Skew.Tests {
   def testObfuscateReturnNoise {
-    test("Decoy counters update throughout void functions and nested blocks", expect => {
+    test("Decoy counter updates stay sparse across nested blocks", expect => {
       var options = CompilerOptions.new
       options.target = JavaScriptTarget.new
       options.obfuscateReturnValues = true
@@ -53,7 +53,7 @@ def main { work(7) }
       var work = result.global.members["work"].asFunctionSymbol
       expect("true", (work.resolvedType.returnType == null).toString)
       scan(work.block)
-      expect("true", (statements >= 3).toString)
+      expect("true", (statements <= 1).toString)
       expect("true", (operands >= statements).toString)
       statements = 0
       scan(result.global.members["boundary"].asFunctionSymbol.block)

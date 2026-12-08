@@ -18337,6 +18337,7 @@
     this._slots = new Map();
     this._counts = new Map();
     this._scatter = new Map();
+    this._updates = new Map();
     this._counters = [];
     this._counterLimit = 2 + (Math.random() * 4 | 0) | 0;
     this._functionCounters = new Map();
@@ -18491,22 +18492,20 @@
       // become candidates. Branches, loops and lambdas cannot leak locals.
       visible = visible.slice();
       var scatter = enclosing != null && this._scatter.has(enclosing.id);
-      var anchor = Math.random() * node.childCount() | 0;
-      var index = 0;
       var child = node.firstChild();
 
       while (child != null) {
         var next = child.nextSibling();
 
+        // At most one occasional write per function, including return decoys.
         // Scatter only synthetic state writes. The operand is a plain read
         // of an already initialized local, never a user field or expression.
-        if (scatter && (index == anchor || Math.random() < 0.3)) {
+        if (scatter && !this._updates.has(enclosing.id) && Math.random() < 0.04) {
           node.insertChildBefore(child, Skew.Node.createExpression(this._update(enclosing, visible)));
         }
 
         this._visit(child, enclosing, visible);
         this._declared(child, visible);
-        index = index + 1 | 0;
         child = next;
       }
     }
@@ -18597,6 +18596,7 @@
   };
 
   Skew.Obfuscating.ReturnConventions.Context.prototype._update = function(enclosing, visible) {
+    in_IntMap.set(this._updates, enclosing.id, true);
     var type = this._context.cache.intType;
     var counter = this._counter(enclosing);
     var candidates = visible.filter(function(variable) {
@@ -18633,7 +18633,7 @@
     }
 
     var counter = this._counter(enclosing);
-    var changed = this._update(enclosing, candidates);
+    var changed = !this._updates.has(enclosing.id) && Math.random() < 0.1 ? this._update(enclosing, candidates) : Skew.Node.createSymbolReference(counter);
     local = this._numeric(local, counter);
     var noise = Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, changed, local).withType(this._context.cache.intType);
     return Skew.Node.createBinary(Skew.NodeKind.BITWISE_XOR, noise, this._context.cache.createInt(1 + (Math.random() * 255 | 0) | 0)).withType(type);

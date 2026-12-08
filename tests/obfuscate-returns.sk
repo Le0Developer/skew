@@ -238,7 +238,11 @@ def main {
             var tuple = function.block.lastChild.returnValue
             expect("ReturnBase", tuple.resolvedType.substitutions[0].symbol.name)
           }
-          if function.block != null { scan(function.block) }
+          if function.block != null {
+            var before = updates
+            scan(function.block)
+            expect("true", (updates - before <= 1).toString)
+          }
         }
         for child in object.objects { visit(child) }
       }
@@ -247,7 +251,6 @@ def main {
       expect("4", protected.toString)
       expect("true", (indexed >= 3).toString)
       expect("true", (tupleReturns >= 2).toString)
-      expect("true", (updates >= 2).toString)
       expect("true", (modifiedLocals >= 2).toString)
       expect("true", (referenceDecoys >= 4).toString)
       expect("true", result.global.variables.first.isAutomaticallyGenerated.toString)

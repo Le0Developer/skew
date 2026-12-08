@@ -11,6 +11,7 @@ namespace Skew.Obfuscating.ReturnConventions {
     const _slots IntMap<int> = {}
     const _counts IntMap<int> = {}
     const _scatter IntMap<bool> = {}
+    const _updates IntMap<bool> = {}
     const _counters List<VariableSymbol> = []
     const _counterLimit = 2 + ((Math.random * 4) as int)
     const _functionCounters IntMap<VariableSymbol> = {}
@@ -107,19 +108,17 @@ namespace Skew.Obfuscating.ReturnConventions {
         # become candidates. Branches, loops and lambdas cannot leak locals.
         visible = visible.clone
         var scatter = enclosing != null && enclosing.id in _scatter
-        var anchor = (Math.random * node.childCount) as int
-        var index = 0
         var child = node.firstChild
         while child != null {
           var next = child.nextSibling
+          # At most one occasional write per function, including return decoys.
           # Scatter only synthetic state writes. The operand is a plain read
           # of an already initialized local, never a user field or expression.
-          if scatter && (index == anchor || Math.random < 0.3) {
+          if scatter && !(enclosing.id in _updates) && Math.random < 0.04 {
             node.insertChildBefore(child, Node.createExpression(_update(enclosing, visible)))
           }
           _visit(child, enclosing, visible)
           _declared(child, visible)
-          index++
           child = next
         }
       } else {
@@ -190,6 +189,7 @@ namespace Skew.Obfuscating.ReturnConventions {
     }
 
     def _update(enclosing FunctionSymbol, visible List<VariableSymbol>) Node {
+      _updates[enclosing.id] = true
       var type = _context.cache.intType
       var counter = _counter(enclosing)
       var candidates = visible.filter(variable => variable.resolvedType == type)
@@ -213,7 +213,7 @@ namespace Skew.Obfuscating.ReturnConventions {
       var local = Node.createSymbolReference(candidate)
       if _context.cache.unwrappedType(type) != _context.cache.intType { return local }
       var counter = _counter(enclosing)
-      var changed = _update(enclosing, candidates)
+      var changed = !(enclosing.id in _updates) && Math.random < 0.1 ? _update(enclosing, candidates) : Node.createSymbolReference(counter)
       local = _numeric(local, counter)
       var noise = Node.createBinary(.BITWISE_XOR, changed, local).withType(_context.cache.intType)
       return Node.createBinary(.BITWISE_XOR, noise, _context.cache.createInt(1 + ((Math.random * 255) as int))).withType(type)
