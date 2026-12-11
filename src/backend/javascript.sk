@@ -1393,18 +1393,38 @@ namespace Skew {
       }
     }
 
-    # Returns true if the provided call node must be parenthesized due to being inside a dot expression
-    def _checkForDotParentOfCall(node Node) bool {
+    # A constructor's empty argument list cannot be omitted when a postfix
+    # operation uses its result: new C().field, new C()[key], or new C()().
+    def _newResultHasPostfixParent(node Node) bool {
       assert(node.kind == .CALL)
+      var child = node
       var p = node.parent
       while p != null {
         switch p.kind {
-          case .CAST, .PARAMETERIZE { p = p.parent }
+          case .CAST, .PARAMETERIZE { child = p
+            p = p.parent
+          }
           case .DOT { return true }
+          case .INDEX { return child == p.indexLeft }
+          case .CALL { return child == p.callValue }
           default { break }
         }
       }
       return false
+    }
+
+    # A constructor target containing a call is a CallExpression in JavaScript,
+    # not a MemberExpression. Without parentheses, "new factory()(value)"
+    # constructs factory itself and then calls its result as a normal function.
+    def _newTargetNeedsParentheses(node Node) bool {
+      switch node.kind {
+        case .CALL { return true }
+        case .DOT { return _newTargetNeedsParentheses(node.dotTarget) }
+        case .INDEX { return _newTargetNeedsParentheses(node.indexLeft) }
+        case .CAST { return _newTargetNeedsParentheses(node.castValue) }
+        case .PARAMETERIZE { return _newTargetNeedsParentheses(node.parameterizeValue) }
+        default { return false }
+      }
     }
 
     def _emitExpression(node Node, precedence Precedence) {
@@ -1474,7 +1494,10 @@ namespace Skew {
             isNew = true
           } else if !call && value.kind == .DOT && value.asString == "new" {
             _emit("new ")
+            var wrapTarget = _newTargetNeedsParentheses(value.dotTarget)
+            if wrapTarget { _emit("(") }
             _emitExpression(value.dotTarget, .MEMBER)
+            if wrapTarget { _emit(")") }
             isNew = true
           } else {
             if nativeSuper { _emit("super") } else { _emitExpression(value, .UNARY_POSTFIX) }
@@ -1488,7 +1511,7 @@ namespace Skew {
           }
 
           # Omit parentheses during mangling when possible
-          if !isNew || !_mangle || call || value.nextSibling != null || _checkForDotParentOfCall(node) {
+          if !isNew || !_mangle || call || value.nextSibling != null || _newResultHasPostfixParent(node) {
             _emit(isKeyword ? " " : "(")
 
             var hasReceiver = call && !nativeSuper

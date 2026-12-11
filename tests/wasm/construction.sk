@@ -1,0 +1,27 @@
+@export
+def make dynamic { return dynamic.Object.new() }
+
+@export
+def makeWithArg(value int) dynamic { return dynamic.Constructor.new(value) }
+
+@export
+def makeViaFactory(value int) dynamic { return dynamic.getConstructor().new(value) }
+
+@export
+def makeViaMember(value int) dynamic { return dynamic.getHolder().Constructor.new(value) }
+
+@export
+def makeViaIndex(value int) dynamic {
+  return dynamic.getConstructors()[dynamic.getIndex()].new(value)
+}
+
+@export
+def makeViaCast(value int) dynamic {
+  return (dynamic.getConstructor() as dynamic).new(value)
+}
+
+@export
+def readAfterNew int { return dynamic.Registry.new()[dynamic.getIndex()].value as int }
+
+@export
+def invokeAfterNew(value int) int { return dynamic.Callable.new()(value) as int }

@@ -1,0 +1,300 @@
+@jsclass
+@import
+@rename("Error")
+class NativeError {
+  var message string
+  def new(message string)
+  def toString string
+}
+
+@export
+class ClapError : NativeError {
+  var code int
+  def new(message string, code int) {
+    super(message)
+    self.code = code
+  }
+  over toString string { return super + ":" + code.toString }
+}
+
+@export
+class MoreError : ClapError {
+  var extra = 10
+  def new { super("more", 5) }
+}
+
+@jsclass
+@import
+@rename("EventTarget")
+class NativeTarget {
+  def new
+  def addEventListener(name string, callback fn(dynamic))
+  def dispatchEvent(event dynamic) bool
+}
+
+@export
+class Widget : NativeTarget {
+  var count = 0
+  def new { super }
+  def watch {
+    addEventListener("ping", (event dynamic) => { count++ })
+  }
+  def send(event dynamic) bool { return dispatchEvent(event) }
+}
+
+@import
+@rename("Promise")
+class NativePromise {
+  def new(executor fn(fn(dynamic), fn(dynamic)))
+  def then(callback fn(dynamic) dynamic) NativePromise
+}
+
+@export
+def promised(value int) dynamic {
+  var promise = NativePromise.new((resolve fn(dynamic), reject fn(dynamic)) => {
+    resolve(value)
+  })
+  return promise.then((result dynamic) => result + 1)
+}
+
+@export
+def makeCounter(start int) fn() int {
+  var value = start
+  return => { value++
+    return value }
+}
+
+@export
+def apply(callback fn(int) int, value int) int { return callback(value) }
+
+@export
+def recursive(value int) int {
+  var callback fn(int) int
+  callback = (n int) => n == 0 ? 1 : n * callback(n - 1)
+  return callback(value)
+}
+
+@export
+def loopCallbacks List<fn() int> {
+  var result List<fn() int> = []
+  for i in 0..3 { result.append(=> i) }
+  return result
+}
+
+@export
+def listCallbacks List<fn() int> {
+  var result List<fn() int> = []
+  for value in [4, 5, 6] { result.append(=> value) }
+  return result
+}
+
+@export
+def manualLoopCallbacks List<fn() int> {
+  var result List<fn() int> = []
+  for i = 0; i < 3; i++ { result.append(=> i) }
+  return result
+}
+
+@export
+def popup(value int) dynamic {
+  return value > 0 ? {"left": value, "top": value + 1} : {"left": 0, "top": 0}
+}
+
+@export
+def errorCode(code string) int {
+  switch code {
+    case "invalid", "expired" { return 1 }
+    case "busy" { return 2 }
+    default { return 3 }
+  }
+}
+
+@export
+def switchLoop int {
+  var total = 0
+  for i in 0..5 {
+    switch i {
+      case 1 { continue }
+      case 3 { break }
+      default { total += i }
+    }
+  }
+  return total
+}
+
+@export
+def isClap(value dynamic) bool { return value is ClapError }
+
+@export
+def isNative(value dynamic) bool { return value is NativeError }
+
+@export
+def valueTypes(value dynamic) List<bool> {
+  return [value is int, value is double, value is string, value is bool, value is fn() int]
+}
+
+var events = ""
+
+@export
+def getEvents string { return events }
+
+@export
+def caught(value int) int {
+  var result = 0
+  events = ""
+  try {
+    if value == 0 { throw ClapError.new("bad", 42) }
+    if value == 1 { dynamic.host.fail() }
+    result = 1
+  } catch fault ClapError { result = fault.code }
+  catch error dynamic { result = 9 }
+  finally { events += "f" }
+  return result
+}
+
+@export
+def finalized(value int) int {
+  events = ""
+  try { return value } finally { events += "f" }
+  return -1
+}
+
+@export
+def finalizerLoop int {
+  events = ""
+  for i in 0..4 {
+    try {
+      if i == 1 { continue }
+      if i == 3 { break }
+      events += i.toString
+    } finally { events += "f" }
+  }
+  return 7
+}
+
+@export
+def rethrow(value dynamic) {
+  events = ""
+  try { throw value } finally { events += "r" }
+}
+
+@export
+def finallyThrows {
+  events = ""
+  try { events += "t"
+    return }
+  catch error dynamic { events += "c" }
+  finally { events += "f"
+    throw "finally" }
+}
+
+@export
+def nestedFinally int {
+  events = ""
+  try {
+    try { return 5 } finally { events += "i" }
+  } finally { events += "o" }
+  return -1
+}
+
+@export
+def catchCallback fn() string {
+  var callback fn() string
+  try { throw ClapError.new("captured", 8) }
+  catch error ClapError { callback = => error.message }
+  return callback
+}
+
+@export
+def catchRaw(value dynamic) dynamic {
+  var result dynamic
+  try { dynamic.host.throwValue(value) }
+  catch error dynamic { result = error }
+  return result
+}
+
+@export
+def callAndCatch(callback fn()) bool {
+  var caught = false
+  try { callback() } catch error dynamic { caught = true }
+  return caught
+}
+
+var saved ClapError
+
+@export
+def createSaved { saved = ClapError.new("saved", 77) }
+
+@export
+def readSaved string { return saved.message }
+
+@export
+class Holder { var child ClapError }
+
+@export
+def nativeHolder dynamic { return Holder.new(ClapError.new("child", 33)) }
+
+@entry
+def installWrappers {
+  dynamic.exports["wrappedCounter"] = (start int) => makeCounter(start)
+  dynamic.module.exports["wrappedApply"] = (callback fn(int) int, value int) => apply(callback, value)
+}
+
+@export
+def switchEffects(value int) string {
+  events = ""
+  switch dynamic.host.label(value) as int {
+    case dynamic.host.label(1) as int, dynamic.host.label(2) as int { events += "match" }
+    default { events += "default" }
+  }
+  return events
+}
+
+@export
+def catchBindings List<fn() string> {
+  var callbacks List<fn() string> = []
+  for i in 0..3 {
+    try { throw ClapError.new(i.toString, i) }
+    catch error ClapError { callbacks.append(=> error.message) }
+  }
+  return callbacks
+}
+
+@export
+def finallyOverrides int {
+  try { return 1 } finally { return 2 }
+  return -1
+}
+
+@export
+def compound(value dynamic) dynamic {
+  dynamic.host.getObject(value)[dynamic.host.getKey()] += 2
+  return value
+}
+
+@jsclass
+@import
+@rename("Error")
+class BareError { def new(message string) }
+
+@export
+class OwnMessageError : BareError {
+  var message = "own"
+  var name = "Custom"
+  def new { super("base") }
+}
+
+@export
+def dictionary(value int) dynamic { return {"__proto__": null, "value": value} }
+
+@export
+def finallyCatchesThrow int {
+  try { throw "ignored" } finally { return 6 }
+  return -1
+}
+
+enum Code { INVALID
+  BUSY }
+
+@export
+def isCode(value dynamic) bool { return value is Code }

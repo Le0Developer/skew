@@ -1,0 +1,27 @@
+@jsclass
+@import
+@rename("HTMLElement")
+class NativeElement {
+  var textContent string
+  var tagName string
+  def new
+}
+
+@export
+class WasmElement : NativeElement {
+  var connectedCount = 0
+  var disconnectedCount = 0
+  def new { super }
+  def connectedCallback {
+    connectedCount++
+    textContent = "connected"
+  }
+  def disconnectedCallback { disconnectedCount++ }
+  def readTag string { return tagName }
+}
+
+@export
+class WasmChildElement : WasmElement {
+  var extra = 3
+  def new { super }
+}

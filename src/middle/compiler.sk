@@ -8,6 +8,7 @@ namespace Skew {
     def supportsNestedTypes bool { return false }
     def supportsNativeNullishCoalescing bool { return false }
     def needsLambdaLifting bool { return false }
+    def copyLoopCaptures bool { return true }
     def removeSingletonInterfaces bool { return false }
     def stringEncoding Unicode.Encoding { return .UTF32 }
     def editOptions(options CompilerOptions) {}

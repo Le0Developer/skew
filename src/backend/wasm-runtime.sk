@@ -4,12 +4,15 @@ namespace Skew {
 # JavaScript host state. Heap addresses and handles stay dynamic numbers so the
 # JS backend never truncates them to signed 32-bit integers.
 var root = dynamic.globalThis
+var hostModule = dynamic.typeof(dynamic.module) != \"undefined\" ? dynamic.module : dynamic.void(0)
+var hostRequire = dynamic.typeof(dynamic.require) != \"undefined\" ? dynamic.require : dynamic.void(0)
 var exported dynamic
 var instance dynamic
 var memory dynamic
 var layouts dynamic = []
 var top dynamic = 8
 var depth = 0
+var exceptionTag dynamic
 var blocks = dynamic.Map.new()
 var free dynamic = []
 var foreign = dynamic.Map.new()
@@ -17,6 +20,11 @@ var nextHandle dynamic = 1
 var pending = dynamic.Set.new()
 var wrappers = dynamic.Map.new()
 var pointers = dynamic.WeakMap.new()
+var nativeFunctionPointers = dynamic.WeakMap.new()
+var nativeFunctionType = -1
+# Ephemeron edges retain native descendants while their JS owner is alive,
+# without making a native object its own permanent strong GC root.
+var nativeOwners = dynamic.WeakMap.new()
 var globalRoots fn() dynamic = => []
 var globalForeignRoots fn() dynamic = => []
 
@@ -129,7 +137,19 @@ def wrap(pointer dynamic) dynamic {
   if value { return value }
   var block = blocks.get(pointer)
   if !block { throw dynamic.Error.new(\"Invalid Skew WASM pointer\") }
-  value = dynamic.Object.create(layouts[block.type].proto)
+  var layout = layouts[block.type]
+  if layout.nativeFunction { return read(load(pointer + 8)) }
+  if layout.call != null {
+    value = () dynamic => {
+      var args = dynamic.arguments
+      return boundary(=> layout.call(pointer, args))
+    }
+  } else {
+    if layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
+      throw dynamic.TypeError.new(\"Native base constructor has not completed\")
+    }
+    value = dynamic.Object.create(layout.proto)
+  }
   pointers.set(value, pointer)
   wrappers.set(pointer, dynamic.WeakRef.new(value))
   return value
@@ -177,8 +197,14 @@ def boundary(callback fn() dynamic) dynamic {
   if depth == 0 { collect }
   depth++
   var result dynamic
-  try { result = callback() } finally {
-    if --depth == 0 { pending.clear() }
+  try { result = callback() } catch error dynamic {
+    if isWrappedException(error) { throw error.getArg(exceptionTag, 0) }
+    throw error
+  } finally {
+    if --depth == 0 {
+      pending.clear()
+      retainNativeObjects
+    }
   }
   return result
 }
@@ -213,6 +239,118 @@ def publish(name string, value dynamic) {
     target = target[part]
   }
   target[parts.last] = value
+}
+
+
+def functionPointer(value dynamic) dynamic {
+  if value == null || value == dynamic.void(0) { return 0 }
+  var pointer = pointers.get(value)
+  if pointer { return pointer }
+  if dynamic.typeof(value) != \"function\" { throw dynamic.TypeError.new(\"Expected a callback\") }
+  var previous = nativeFunctionPointers.get(value)
+  if previous && blocks.get(previous.p) == previous.block { return previous.p }
+  pointer = alloc(nativeFunctionType, 16)
+  store(pointer + 8, hold(value))
+  nativeFunctionPointers.set(value, {\"p\": pointer, \"block\": blocks.get(pointer)})
+  return pointer
+}
+
+def isInt(value dynamic) bool {
+  return dynamic.typeof(value) == \"number\" && (value | 0) == value
+}
+
+def isInstance(value dynamic, constructor dynamic) dynamic {
+  return constructor[dynamic.Symbol.hasInstance](value)
+}
+
+def isHeapType(pointer dynamic, type dynamic) bool {
+  if !pointer { return false }
+  var block = blocks.get(pointer)
+  return block != dynamic.void(0) && layouts[block.type].types.indexOf(type) >= 0
+}
+
+def isObjectType(value dynamic, type dynamic) bool {
+  if value == null || value == dynamic.void(0) { return false }
+  return isHeapType(pointers.get(value), type)
+}
+
+def makeObject(values dynamic) dynamic {
+  var result dynamic = {}
+  for i = 0; i < values.length; i += 2 {
+    var value = values[i + 1]
+    if values[i] == \"__proto__\" {
+      if value == null || dynamic.typeof(value) == \"object\" || dynamic.typeof(value) == \"function\" {
+        dynamic.Object.setPrototypeOf(result, value)
+      }
+    } else {
+      dynamic.Object.defineProperty(result, values[i], {
+        \"value\": value, \"enumerable\": true, \"writable\": true, \"configurable\": true,
+      })
+    }
+  }
+  return result
+}
+
+
+def adoptNative(pointer dynamic, constructor dynamic, args dynamic) dynamic {
+  var block = blocks.get(pointer)
+  var layout = layouts[block.type]
+  var value = dynamic.Reflect.construct(constructor, args, layout.ctor)
+  layout.fields.forEach((name dynamic) => {
+    var previous = dynamic.Object.getOwnPropertyDescriptor(value, name)
+    var descriptor = dynamic.Object.getOwnPropertyDescriptor(layout.proto, name)
+    descriptor.enumerable = previous ? previous.enumerable : true
+    descriptor.configurable = true
+    dynamic.Object.defineProperty(value, name, descriptor)
+  })
+  pointers.set(value, pointer)
+  wrappers.set(pointer, dynamic.WeakRef.new(value))
+  return pointer
+}
+
+def nativeDescendants(roots dynamic) dynamic {
+  var result dynamic = []
+  var visited = dynamic.Set.new()
+  var stack = roots.slice()
+  while stack.length {
+    var pointer = stack.pop()
+    if !pointer || visited.has(pointer) { continue }
+    visited.add(pointer)
+    var block = blocks.get(pointer)
+    if !block { continue }
+    var layout = layouts[block.type]
+    if layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
+      var reference = wrappers.get(pointer)
+      var value = reference ? reference.deref() : null
+      if value { result.push(value) }
+    }
+    layout.refs.forEach((offset dynamic) => { stack.push(load(pointer + offset)) })
+  }
+  return result
+}
+
+def retainNativeObjects {
+  nativeOwners.set(root, nativeDescendants(globalRoots()))
+  wrappers.forEach((reference dynamic, pointer dynamic) => {
+    var owner = reference.deref()
+    if owner { nativeOwners.set(owner, nativeDescendants([pointer])) }
+  })
+}
+
+
+def isWrappedException(value dynamic) bool {
+  return exceptionTag != null && value is dynamic.WebAssembly.Exception && value[\"is\"](exceptionTag)
+}
+
+def protect(callback dynamic) dynamic {
+  return () dynamic => {
+    var args = dynamic.arguments
+    try { return callback.apply(null, args) } catch error dynamic {
+      if isWrappedException(error) { throw error }
+      throw dynamic.WebAssembly.Exception.new(exceptionTag, [error])
+    }
+    return dynamic.void(0)
+  }
 }
 "
 }

@@ -9,7 +9,9 @@ namespace Skew {
     }
 
     over run(context PassContext) {
-      Skew.LambdaConversion.Converter.new(context.global, context.cache).run
+      var converter = Skew.LambdaConversion.Converter.new(context.global, context.cache)
+      converter.copyLoopCaptures = context.options.target.copyLoopCaptures
+      converter.run
     }
   }
 }
@@ -19,6 +21,7 @@ namespace Skew.LambdaConversion {
     FUNCTION
     LAMBDA
     LOOP
+    CATCH
   }
 
   class Definition {
@@ -121,6 +124,7 @@ namespace Skew.LambdaConversion {
   }
 
   class Converter {
+    var copyLoopCaptures = true
     const _global ObjectSymbol
     const _cache TypeCache
     const _scopes List<Scope> = []
@@ -210,6 +214,7 @@ namespace Skew.LambdaConversion {
             }
 
             case .LAMBDA {
+              object.isLambdaEnvironment = true
               var function = scope.node.symbol.asFunctionSymbol
               function.kind = .FUNCTION_INSTANCE
               function.name = "run"
@@ -236,7 +241,7 @@ namespace Skew.LambdaConversion {
               interfaceFunction.implementations.append(function)
             }
 
-            case .LOOP {
+            case .LOOP, .CATCH {
               # Store the environment instance in a variable
               var variable = _createVariable(.VARIABLE_LOCAL, scope.enclosingFunction.scope.generateName("env"), object.resolvedType)
               variable.value = constructorCall
@@ -249,13 +254,14 @@ namespace Skew.LambdaConversion {
                 node.kind == .FOR ? node.forBlock :
                 node.kind == .FOREACH ? node.foreachBlock :
                 node.kind == .WHILE ? node.whileBlock :
+                node.kind == .CATCH ? node.catchBlock :
                 null
               block.prependChild(variables)
 
-              # Assign captured loop variables
+              # Initialize captured loop or catch bindings
               var previous = variables
               for definition in scope.definitions {
-                if definition.isCaptured && definition.symbol.isLoopVariable {
+                if definition.isCaptured && (scope.kind == .CATCH || definition.symbol.isLoopVariable && (definition.node == null || definition.node.parent.parent == scope.node)) {
                   var assignment = _createAssignment(variable, definition.member, definition.symbol)
                   block.insertChildAfter(previous, assignment)
                   previous = assignment
@@ -313,12 +319,23 @@ namespace Skew.LambdaConversion {
         if scope.hasCapturedDefinitions {
           for definition in scope.definitions {
             if definition.isCaptured && definition.node != null {
+              if definition.symbol.isLoopVariable && definition.node.parent.parent == scope.node { continue }
+              if definition.node.parent.parent.kind == .FOR {
+                var loop = definition.node.parent.parent
+                var setup = loop.forSetup
+                setup.replaceWith(Node.createSequence.withType(.NULL))
+                loop.parent.insertChildBefore(loop, setup)
+              }
               assert(definition.node.kind == .VARIABLE)
               assert(definition.node.parent.kind == .VARIABLES)
               definition.node.extractVariableFromVariables
-              definition.node.parent.replaceWith(Node.createExpression(Node.createBinary(.ASSIGN,
-                Node.createMemberReference(Node.createSymbolReference(scope.environmentVariable), definition.member),
-                definition.symbol.value.remove).withType(definition.member.resolvedType)))
+              if definition.symbol.value != null {
+                definition.node.parent.replaceWith(Node.createExpression(Node.createBinary(.ASSIGN,
+                  Node.createMemberReference(Node.createSymbolReference(scope.environmentVariable), definition.member),
+                  definition.symbol.value.remove).withType(definition.member.resolvedType)))
+              } else {
+                definition.node.parent.remove
+              }
             }
           }
         }
@@ -326,6 +343,12 @@ namespace Skew.LambdaConversion {
         # Replace all references to captured variables with a member access from the appropriate environment
         for use in scope.uses {
           if use.definition.isCaptured {
+            if use.definition.symbol.isLoopVariable {
+              var loop = use.definition.scope.node
+              var child = use.node
+              while child.parent != null && child.parent != loop { child = child.parent }
+              if child.parent == loop && loop.kind == .FOR && child != loop.forBlock { continue }
+            }
             use.node.become(Node.createMemberReference(
               scope.createReferenceToScope(use.definition.scope),
               use.definition.member))
@@ -392,23 +415,28 @@ namespace Skew.LambdaConversion {
         _visit(node.foreachValue)
 
         # Visit loop body
-        var scope = _pushScope(.LOOP, node, _stack.last)
+        var scope = copyLoopCaptures ? _pushScope(.LOOP, node, _stack.last) : _stack.last
         scope.recordDefinition(symbol.asVariableSymbol, null)
         _visit(node.foreachBlock)
-        _stack.removeLast
+        if copyLoopCaptures { _stack.removeLast }
         return
       }
 
-      else if kind == .FOR || kind == .WHILE {
+      else if (kind == .FOR || kind == .WHILE) && copyLoopCaptures {
         _pushScope(.LOOP, node, _stack.last)
       }
 
       else if kind == .VARIABLE {
-        _stack.last.recordDefinition(symbol.asVariableSymbol, node)
+        var scope = _stack.last
+        if scope.kind == .LOOP && scope.node.kind == .FOR && node.parent == scope.node.forSetup && !symbol.isLoopVariable {
+          scope = scope.parent
+        }
+        scope.recordDefinition(symbol.asVariableSymbol, node)
       }
 
       else if kind == .CATCH {
-        # TODO
+        var scope = _pushScope(.CATCH, node, _stack.last)
+        if symbol != null { scope.recordDefinition(symbol.asVariableSymbol, null) }
       }
 
       else if kind == .CALL {
@@ -429,7 +457,7 @@ namespace Skew.LambdaConversion {
         _enclosingFunction = oldEnclosingFunction
       }
 
-      else if kind.isLoop {
+      else if kind == .CATCH || kind.isLoop && copyLoopCaptures {
         _stack.removeLast
       }
     }
@@ -476,6 +504,7 @@ namespace Skew.LambdaConversion {
         _ensureSkewNamespaceExists
         object = _createObject(.OBJECT_INTERFACE, (hasReturnType ? "Fn" : "FnVoid") + count.toString, _skewNamespace)
         object.flags |= .IS_IMPORTED
+        object.isLambdaInterface = true
         _interfaces[key] = object
 
         var function = _createFunction(object, .FUNCTION_INSTANCE, "run", .ABSTRACT)

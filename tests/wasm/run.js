@@ -13,7 +13,7 @@ function compile(source, flags = [], target = true) {
   const output = path.join(dir, 'output-' + sequence++ + '.wasm.js');
   fs.writeFileSync(input, source);
   execFileSync(process.execPath, [compiler, input, '--output-file=' + output,
-    ...(target ? ['--target=wasm'] : []), '--message-limit=0', ...flags], {stdio: 'pipe'});
+    ...(target ? ['--target=' + (target === true ? 'wasm' : target)] : []), '--message-limit=0', ...flags], {stdio: 'pipe'});
   return {code: fs.readFileSync(output, 'utf8'), output};
 }
 function reject(source, expected, flags = []) {
@@ -174,6 +174,51 @@ try {
     assert.strictEqual(api.add(3, 4), 7);
     assert.strictEqual(global.add, undefined);
   }
+  const construction = fs.readFileSync(path.join(__dirname, 'construction.sk'), 'utf8');
+  for (const target of ['js', 'wasm']) {
+    for (const flags of [[], ['--js-minify'], ['--js-mangle'], ['--release']]) {
+      const {code} = compile(construction, flags, target);
+      let lookups = 0;
+      class Constructor {
+        constructor(value) {
+          assert.strictEqual(new.target, Constructor);
+          this.value = value;
+        }
+      }
+      const context = vm.createContext({
+        Constructor,
+        Registry: class { constructor() { this[0] = {value: 27}; } },
+        Callable: class { constructor() { return value => value + 4; } },
+        getConstructor() { lookups++; return Constructor; },
+        getHolder() { lookups++; return {Constructor}; },
+        getConstructors() { lookups++; return [Constructor]; },
+        getIndex() { lookups++; return 0; },
+      });
+      vm.runInContext(code, context);
+      const first = context.make();
+      const second = context.make();
+      const object = vm.runInContext('Object', context);
+      const mode = target + ' ' + flags.join(' ');
+      assert.strictEqual(typeof first, 'object', mode);
+      assert.notStrictEqual(first, second, mode);
+      assert.notStrictEqual(first, object, mode);
+      assert.strictEqual(Object.getPrototypeOf(first), object.prototype, mode);
+      first.marker = 42;
+      assert.strictEqual(second.marker, undefined, mode);
+      assert.strictEqual(object.marker, undefined, mode);
+      assert.strictEqual(context.readAfterNew(), 27, mode);
+      assert.strictEqual(context.invokeAfterNew(17), 21, mode);
+      for (const [name, expectedLookups] of [
+        ['makeWithArg', 0], ['makeViaFactory', 1], ['makeViaMember', 1], ['makeViaIndex', 2], ['makeViaCast', 1],
+      ]) {
+        lookups = 0;
+        const value = context[name](17);
+        assert(value instanceof Constructor, mode + ' ' + name);
+        assert.strictEqual(value.value, 17, mode + ' ' + name);
+        assert.strictEqual(lookups, expectedLookups, mode + ' ' + name);
+      }
+    }
+  }
   const inferred = compile('@export\ndef value int { return 42 }', [], false);
   assert.strictEqual(require(inferred.output).value(), 42);
   const entry = compile('@entry\ndef main { dynamic.host.report(42) }');
@@ -182,8 +227,6 @@ try {
   assert.strictEqual(reported, 42);
   const empty = compile('');
   vm.runInNewContext(empty.code, {});
-  reject('@export\ndef make fn() int { return => 1 }', 'closures are not supported');
-  reject('@import\nclass Native { def new }\n@export\nclass Child : Native {}', 'subclasses of imported classes are not supported');
   reject('@export\ndef value int { return 1 }', 'source maps are not supported', ['--js-source-map']);
   console.log('WASM runtime regressions passed (debug, minify, mangle, and release)');
 } finally {

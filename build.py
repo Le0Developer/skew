@@ -280,7 +280,10 @@ def test_js():
 def test_wasm():
   mkdir('out')
   skewc_js('skewc.js', 'out/skewc.js', build='SKEWC')
+  skewc_js('out/skewc.js', 'out/skew-api.js', build='API')
   run_js('tests/wasm/run.js', ['out/skewc.js'])
+  run_js('tests/wasm/features.js', ['out/skewc.js', 'out/skew-api.js'])
+  run_js('tests/wasm/build-browser.js', ['out/skewc.js'])
 
 @job
 def test_cs():

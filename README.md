@@ -85,18 +85,45 @@ memory grows without shrinking. JS wrappers use `WeakRef`, so their reclamation
 also depends on JavaScript GC. Cycles that cross through foreign JS objects can
 retain wrappers and are not fully collected by this runtime.
 
-This target supports numeric and boolean expressions, variables, direct calls and
-recursion, conditionals, loops, ordinary classes and inheritance, exported functions
-and fields, and dynamic/imported JS interop. It is an initial backend, not complete
-language coverage: closures/function values, interfaces, type tests, switch and
-try/catch statements, multiple constructors, exported overloads, subclasses of
-imported classes, source maps, and entry-point arguments are not supported.
-Unsupported constructs produce compiler diagnostics. The runtime requires
-WebAssembly and `WeakRef` support. `TARGET` remains `JAVASCRIPT` to select the
-JavaScript host library. The runtime and generated bridges are written in Skew
-and compiled through the JavaScript backend: normal output is formatted,
+This target supports numeric and boolean expressions, variables, calls and
+recursion, conditionals, loops, switch statements, object literals, type tests,
+ordinary classes, inheritance, exported functions and fields, and dynamic/imported
+JS interop. Closures use heap environment structs with shared captured bindings;
+JS adapters allow callbacks to cross the boundary in both directions, including
+Promise executors and event listeners. Loop captures follow the JavaScript target's
+shared-binding behavior; catch bindings get a separate environment per catch.
+Generated `exports` and `module.exports` wrapper assignments work without changes.
+
+Subclasses of imported classes use `Reflect.construct` to create the native object
+with the Skew subclass prototype. The native object is also the JS wrapper, so
+native private state, `instanceof`, inherited methods, and Skew fields remain
+available. Native descendants reachable from globals or live wrappers are retained
+using explicit roots and ephemeron edges. Overrides of existing native own
+properties require those properties to be configurable.
+
+Try/catch/finally uses WASM exception handling with an imported tag. JS imports
+wrap exceptions for WASM catches, and public boundaries restore the original thrown
+value and identity. Typed catches, rethrows, and finally blocks on returns and loop
+exits are supported. Programs using try/catch require `WebAssembly.Tag` and
+`WebAssembly.Exception`, in addition to the baseline WebAssembly and `WeakRef`
+requirements. This remains an experimental backend: arbitrary foreign objects are
+not adapted to Skew interface pointers, and multiple constructors, exported
+overloads, source maps, and entry-point arguments are not supported.
+
+`TARGET` remains `JAVASCRIPT` to select the JavaScript host library. The runtime and
+generated bridges are written in Skew and compiled through the JavaScript backend:
+normal output is formatted,
 `--js-minify` removes whitespace, `--js-mangle` shortens internal names, and
 `--release` enables both alongside common compiler optimizations.
 
 Run `python build.py test_wasm` for WASM runtime regressions, or `npm test` for
-the compiler, native JS classes, and WASM tests together.
+the compiler, native JS classes, and WASM tests together. The WASM tests exercise
+CLI and API outputs in debug and release, compare the covered constructs against
+the JavaScript target, and check native-object retention with forced JS GC.
+
+For real DOM custom-element tests, build pages with
+`node tests/wasm/build-browser.js out/skewc.js` and open
+`out/wasm-browser/wasm-debug.html` and `out/wasm-browser/wasm-release.html`.
+The corresponding `js-debug.html` and `js-release.html` pages provide the JS
+reference behavior. Each page reports success after registration, native
+construction, lifecycle callbacks, and inherited DOM access.
