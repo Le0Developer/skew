@@ -63,8 +63,9 @@ The `.wasm.js` suffix also selects this target automatically. The JavaScript API
 accepts `target: "wasm"`. Output is one JavaScript file containing a base64-encoded
 WASM binary and its glue code. Loading it synchronously instantiates the module;
 no WASM assembler, separate binary, fetch, or asynchronous initialization is needed.
-Exports appear on `module.exports` in CommonJS and on the global object in browsers.
-Imported names are resolved against the global object.
+Exports appear on `module.exports` in CommonJS and on the enclosing `this` receiver
+(or the global object) otherwise. Imported and dynamic names resolve lexical host
+bindings, including private bindings in bundler wrappers.
 
 Ordinary Skew classes become structs in WASM linear memory. The initial ABI uses
 an eight-byte header and eight-byte fields, with numbers, 32-bit addresses, and

@@ -172,8 +172,19 @@ namespace Skew {
         _isSpecialVariableNeeded[create.id] = 0
       }
 
+      var closureParameters List<string> = []
+      var closureArguments List<string> = []
+      if _exportsNamespace != null {
+        closureParameters.append(_mangleName(_exportsNamespace))
+        closureArguments.append("this")
+      }
+      if _options.jsHostThis != null {
+        closureParameters.append(_options.jsHostThis)
+        closureArguments.append("this")
+      }
+
       # The entire body of code is wrapped in a closure for safety
-      _emit(_indent + "(function(" + (_exportsNamespace != null ? _mangleName(_exportsNamespace) : "") + ")" + _space + "{" + _newline + "")
+      _emit(_indent + "(function(" + ", ".join(closureParameters) + ")" + _space + "{" + _newline + "")
       _increaseIndent
 
       # Emit special-cased variables that must come first
@@ -233,7 +244,7 @@ namespace Skew {
 
       # End the closure wrapping everything
       _decreaseIndent
-      _emit(_indent + "})(" + (_exportsNamespace != null ? "this" : "") + ");\n")
+      _emit(_indent + "})(" + ", ".join(closureArguments) + ");\n")
 
       var codeName = _options.outputDirectory != null ? _options.outputDirectory + "/compiled.js" : _options.outputFile
       var mapName = codeName != null ? codeName + ".map" : null
@@ -539,6 +550,7 @@ namespace Skew {
 
       # Collect all reserved names together into one big set for querying
       var reservedNames StringMap<int> = _isKeyword.clone
+      if _options.jsHostThis != null { reservedNames[_options.jsHostThis] = 0 }
       for symbol in _allSymbols {
         if !_shouldRenameSymbol(symbol) {
           reservedNames[symbol.name] = 0

@@ -64,8 +64,8 @@ try {
       debugSize = code.length;
       debugLines = code.split('\n').length;
       debugBinary = binary;
-      assert(code.includes('function collect('));
-      assert(code.includes('\n  function '));
+      assert(code.includes('.collect = function('));
+      assert(code.includes('\n  var '));
     } else {
       if (!flags.includes('--release')) assert.strictEqual(binary, debugBinary);
       assert(code.length < debugSize, 'JS options must shrink the glue');
