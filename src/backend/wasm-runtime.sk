@@ -9,6 +9,7 @@ var hostRequire = dynamic.typeof(dynamic.require) != \"undefined\" ? dynamic.req
 var exported dynamic
 var instance dynamic
 var memory dynamic
+var cachedView dynamic
 var bridges = dynamic.Map.new()
 var top dynamic = 8
 var depth = 0
@@ -99,16 +100,21 @@ def getProperty(object dynamic, key dynamic) dynamic {
   return hold(read(object)[propertyKey(key)])
 }
 
-def nonnull(pointer dynamic) dynamic {
-  pointer = pointer >>> 0
-  if !pointer { throw dynamic.TypeError.new(\"Null Skew object\") }
-  return pointer
+def nullPointer dynamic {
+  throw dynamic.TypeError.new(\"Null Skew object\")
+}
+
+def memoryView dynamic {
+  if cachedView == null || cachedView.buffer != memory.buffer {
+    cachedView = dynamic.DataView.new(memory.buffer)
+  }
+  return cachedView
 }
 
 # Numeric descriptors live in the module's data segment. The first four words
 # are counts for heap offsets, foreign offsets, dispatch pairs, and type IDs.
 def word(address dynamic) dynamic {
-  return dynamic.DataView.new(memory.buffer).getUint32(address, true)
+  return memoryView.getUint32(address, true)
 }
 
 def descriptor(type dynamic) dynamic { return word(8 + type * 4) }
@@ -124,29 +130,24 @@ def traceForeign(pointer dynamic, handles dynamic) {
   for i in 0..(word(address + 4) as int) { handles.add(word(pointer + word(start + i * 4))) }
 }
 
-def dispatch(pointer dynamic, slot dynamic) dynamic {
-  var address = descriptor(blocks.get(nonnull(pointer)).type)
-  var start = address + 16 + (word(address) + word(address + 4)) * 4
-  for i in 0..(word(address + 8) as int) {
-    if word(start + i * 8) == slot { return word(start + i * 8 + 4) }
-  }
+def missingVirtual dynamic {
   throw dynamic.TypeError.new(\"Missing virtual method\")
 }
 
 def load(address dynamic) dynamic {
-  return dynamic.DataView.new(memory.buffer).getFloat64(address, true)
+  return memoryView.getFloat64(address, true)
 }
 
 def loadInt(address dynamic) dynamic {
-  return dynamic.DataView.new(memory.buffer).getInt32(address, true)
+  return memoryView.getInt32(address, true)
 }
 
 def storeInt(address dynamic, value dynamic) {
-  dynamic.DataView.new(memory.buffer).setInt32(address, value, true)
+  memoryView.setInt32(address, value, true)
 }
 
 def store(address dynamic, value dynamic) {
-  dynamic.DataView.new(memory.buffer).setFloat64(address, value, true)
+  memoryView.setFloat64(address, value, true)
 }
 
 def alloc(type dynamic, size dynamic) dynamic {
@@ -173,7 +174,7 @@ def alloc(type dynamic, size dynamic) dynamic {
     top = end
   }
   dynamic.Uint8Array.new(memory.buffer, pointer, size).fill(0)
-  dynamic.DataView.new(memory.buffer).setUint32(pointer, type, true)
+  memoryView.setUint32(pointer, type, true)
   blocks.set(pointer, {\"type\": type, \"size\": size})
   return pointer
 }

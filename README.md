@@ -63,6 +63,11 @@ The `.wasm.js` suffix also selects this target automatically. The JavaScript API
 accepts `target: "wasm"`. Output is one JavaScript file containing a base64-encoded
 WASM binary and its glue code. Loading it synchronously instantiates the module;
 no WASM assembler, separate binary, fetch, or asynchronous initialization is needed.
+Function signatures are interned, call and literal relocations use minimal LEB
+encodings, and adjacent local declarations are grouped. Only glue entry points
+and globals needed by public APIs or GC are exported. See
+[WASM optimization measurements](docs/wasm-optimization.md) for profiling and
+optional Binaryen post-processing.
 Exports appear on `module.exports` in CommonJS and on the enclosing `this` receiver
 (or the global object) otherwise. Imported and dynamic names resolve lexical host
 bindings, including private bindings in bundler wrappers.
@@ -72,7 +77,8 @@ eight-byte header, aligned four-byte integer/reference fields, and eight-byte
 double fields. Integers, booleans, heap pointers, and foreign handles use `i32`
 parameters, returns, locals, and globals; doubles use `f64`. Integer arithmetic
 retains signed 32-bit semantics. Derived structs preserve their base fields, and overridden methods use
-WASM indirect calls. Numeric tracing offsets, dispatch slots, and type IDs live
+WASM indirect calls; methods without overrides call directly. Null checks,
+virtual dispatch, and type checks between heap types run inside WASM. Numeric tracing offsets, dispatch slots, and type IDs live
 in a WASM data segment. Internal structs have no named JavaScript layout or
 prototype. Opaque JS wrappers preserve identity for storage in foreign containers
 without exposing struct members. Named accessors are generated for public typed
