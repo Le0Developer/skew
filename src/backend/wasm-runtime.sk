@@ -23,6 +23,7 @@ var pointers = dynamic.WeakMap.new()
 var nativeFunctionPointers = dynamic.WeakMap.new()
 var nativeFunctionType = -1
 var stringType = -1
+var propertyNames = dynamic.Map.new()
 # Ephemeron edges retain native descendants while their JS owner is alive,
 # without making a native object its own permanent strong GC root.
 var nativeOwners = dynamic.WeakMap.new()
@@ -76,6 +77,26 @@ def equal(left dynamic, right dynamic, strict bool) bool {
     if right == dynamic.void(0) { right = null }
   }
   return left == right
+}
+
+# Static property names are immutable UTF-16 literals in WASM. Decode each
+# once at the JS boundary; dynamically allocated string addresses may be reused.
+def propertyKey(pointer dynamic) dynamic {
+  pointer = pointer >>> 0
+  var block = blocks.get(pointer)
+  if block && block.literal {
+    var key = propertyNames.get(pointer)
+    if key == dynamic.void(0) {
+      key = toJSString(pointer)
+      propertyNames.set(pointer, key)
+    }
+    return key
+  }
+  return toJSString(pointer)
+}
+
+def getProperty(object dynamic, key dynamic) dynamic {
+  return hold(read(object)[propertyKey(key)])
 }
 
 def nonnull(pointer dynamic) dynamic {

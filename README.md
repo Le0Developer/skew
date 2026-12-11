@@ -74,14 +74,17 @@ parameters, returns, locals, and globals; doubles use `f64`. Integer arithmetic
 retains signed 32-bit semantics. Derived structs preserve their base fields, and overridden methods use
 WASM indirect calls. Numeric tracing offsets, dispatch slots, and type IDs live
 in a WASM data segment. Internal structs have no named JavaScript layout or
-prototype. JS wrappers preserve object identity and expose fields and methods
-for types crossing the JS boundary, while their storage remains in linear memory.
+prototype. Opaque JS wrappers preserve identity for storage in foreign containers
+without exposing struct members. Named accessors are generated for public typed
+interfaces, typed host contracts, exceptions, and source-level dynamic views;
+compiler-generated boxing does not expose a class. Storage remains in linear memory.
 Strings use traced UTF-16 buffers in linear memory, with literals embedded in
 the WASM data segment. Concatenation, comparison, indexing, slicing, searching,
 splitting, joining, and ASCII case conversion run in WASM. Strings convert at JS
 boundaries; Unicode case conversion uses JS as a fallback. JS-backed collections,
 imported objects, dynamic values, and erased generic values use JS-table handles.
-Dynamic operations and imported calls cross generated WASM imports.
+Dynamic operations and imported calls cross generated WASM imports. Named and
+string-keyed property reads share getter imports; literal keys are decoded once.
 
 The runtime traces struct references from globals and live JS wrappers, reclaims
 unreachable structs (including cycles), releases unused foreign handles, and reuses

@@ -327,6 +327,7 @@ namespace Skew {
   class ObjectSymbol : Symbol {
     # Closure conversion metadata used by runtimes with a separate host ABI.
     var isLambdaEnvironment = false
+    var hasWasmJSShape = false # Source-level JS member exposure, separate from identity wrappers
     var isLambdaInterface = false
 
     # Typed internal storage, emitted as a plain object by JavaScript targets.

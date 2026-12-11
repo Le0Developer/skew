@@ -16,6 +16,7 @@ for (const target of ['js', 'wasm']) {
     vm.runInContext(code, context);
     assert.strictEqual(context.value(), 'new');
     const lexical = compile(target, flags, '@entry\ndef main { dynamic.__clapExports.answer = 42 }');
+    if (target === 'wasm') assert(!/Object\.defineProperties\(\s*\{\s*\}\s*,/.test(lexical), 'lexical bindings must not allocate descriptor objects');
     const scope = vm.createContext({});
     vm.runInContext('const __clapExports = {};\n(function(){\n' + lexical + '\n})();', scope);
     assert.strictEqual(vm.runInContext('__clapExports.answer', scope), 42);
@@ -59,6 +60,18 @@ ${native}
     assert.strictEqual(vm.runInContext('new __clapExports.Derived(8) instanceof __clapBase', privateScope), true);
     assert.strictEqual(privateScope.Derived, undefined);
     const live = compile(target, flags, `
+@import
+@rename("mutableImported")
+var importedBinding int
+@import
+@rename("privateNamespace")
+namespace ImportedNamespace { var value int }
+@export
+def readImported int { return importedBinding }
+@export
+def setImported(value int) int { return importedBinding = value }
+@export
+def setNamespace(value int) int { return ImportedNamespace.value = value }
 @export
 def readBinding int { return dynamic.host.value }
 @export
@@ -67,13 +80,20 @@ def setBinding(value int) { dynamic.mutableBinding = value }
 def discard dynamic { return dynamic.void(dynamic.touch()) }
 `);
     const liveScope = vm.createContext({});
-    vm.runInContext('let host = {value: 1}; let mutableBinding = 0; function touch() { host.value = 4; }\n' + live, liveScope);
+    vm.runInContext('let host = {value: 1}; let mutableBinding = 0; let mutableImported = 6; const privateNamespace = {value: 0}; function touch() { host.value = 4; }\n' + live, liveScope);
     assert.strictEqual(liveScope.readBinding(), 1);
     vm.runInContext('host = {value: 2}', liveScope);
     assert.strictEqual(liveScope.readBinding(), 2);
     assert.strictEqual(liveScope.discard(), undefined);
     assert.strictEqual(liveScope.readBinding(), 4);
     liveScope.setBinding(3);
+    assert.strictEqual(liveScope.readImported(), 6);
+    assert.strictEqual(liveScope.setImported(8), 8);
+    assert.strictEqual(vm.runInContext('mutableImported', liveScope), 8);
+    vm.runInContext('mutableImported = 10', liveScope);
+    assert.strictEqual(liveScope.readImported(), 10);
+    assert.strictEqual(liveScope.setNamespace(12), 12);
+    assert.strictEqual(vm.runInContext('privateNamespace.value', liveScope), 12);
     assert.strictEqual(vm.runInContext('mutableBinding', liveScope), 3);
     console.log(target + ' ' + JSON.stringify(flags) + ' host bindings passed');
   }

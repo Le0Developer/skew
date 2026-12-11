@@ -18,6 +18,49 @@ namespace Skew {
     over createEmitter(context PassContext) Emitter { return WebAssemblyEmitter.new(context) }
   }
 
+  enum PassKind { WASM_JS_SHAPES }
+
+  # Identity crossing a host boundary does not expose a struct's members. Record
+  # source-level shape requests before obfuscation introduces opaque JS boxes.
+  class WebAssemblyShapePass : Pass {
+    var _cache TypeCache = null
+    over kind PassKind { return .WASM_JS_SHAPES }
+    over run(context PassContext) {
+      _cache = context.cache
+      _object(context.global)
+    }
+    def _surface(type Type) {
+      if type == null { return }
+      type = _cache.unwrappedType(type)
+      if type.kind == .LAMBDA {
+        _surface(type.returnType)
+        for argument in type.argumentTypes { _surface(argument) }
+      }
+      if type.substitutions != null { for substitution in type.substitutions { _surface(substitution) } }
+      if type.isClass && !type.symbol.isImported { type.symbol.asObjectSymbol.hasWasmJSShape = true }
+    }
+    def _object(object ObjectSymbol) {
+      for child in object.objects { _object(child) }
+      for variable in object.variables {
+        if variable.isExported { _surface(variable.resolvedType) }
+        _node(variable.value)
+      }
+      for function in object.functions {
+        if function.isExported || function.isImported {
+          _surface(function.resolvedType.returnType)
+          for argument in function.arguments { _surface(argument.resolvedType) }
+        }
+        _node(function.block)
+      }
+    }
+    def _node(node Node) {
+      if node == null { return }
+      if node.kind == .CAST && node.resolvedType == .DYNAMIC { _surface(node.castValue.resolvedType) }
+      if node.kind == .THROW { _surface(node.throwValue.resolvedType) }
+      for child = node.firstChild; child != null; child = child.nextSibling { _node(child) }
+    }
+  }
+
   enum PassKind { WASM_STRINGS }
 
   class WebAssemblyStringPass : Pass {
@@ -374,10 +417,7 @@ namespace Skew {
       if _context.cache.isEquivalentToString(type) { return "toJSString(" + value + ")" }
       if _context.cache.isEquivalentToBool(type) { return "!!" + value }
       if _foreign(type) { return "read(" + value + ")" }
-      if _heap(type) {
-        _bridgeType(type)
-        return "wrap(" + value + ")"
-      }
+      if _heap(type) { return "wrap(" + value + ")" }
       return value
     }
 
@@ -709,15 +749,15 @@ namespace Skew {
         var parameter = "__wasmValue"
         while parameter == name { parameter += "_" }
         bindings += "@import\n@rename(" + _quote(name) + ")\nvar " + alias + "Raw dynamic\n"
-        bindings += "var " + alias + " = dynamic.Object.defineProperties({}, {\"value\": {\"get\": () dynamic => { return " + alias + "Raw }"
+        # These small functions keep lexical lookup outside runtime-local scopes.
+        # Do not inline them: an imported name can match a caller's local name.
+        bindings += "@neverinline\ndef " + alias + " dynamic { return " + alias + "Raw }\n"
         if name in _assignedHostBindings {
-          bindings += ", \"set\": (" + parameter + " dynamic) => { " + alias + "Raw = " + parameter + " }"
+          bindings += "@neverinline\ndef " + alias + "Set(" + parameter + " dynamic) dynamic { " + alias + "Raw = " + parameter + "\nreturn " + parameter + " }\n"
         }
-        bindings += "}"
         if name in _hostTypeBindings {
-          bindings += ", \"type\": {\"get\": () dynamic => { return dynamic.typeof(" + alias + "Raw) }}"
+          bindings += "@neverinline\ndef " + alias + "Type string { return dynamic.typeof(" + alias + "Raw) }\n"
         }
-        bindings += "})\n"
       }
       var runtime = "__wasmRuntime"
       while runtime in _hostBindings { runtime += "_" }
@@ -964,7 +1004,7 @@ namespace Skew {
     # the JS mangler. Runtime helpers live in a separate namespace.
     def _binding(name string) string {
       if !(name in _hostBindings) { _hostBindings[name] = "__wasmBinding" + _hostBindings.count.toString }
-      return _hostBindings[name] + ".value"
+      return _hostBindings[name]
     }
 
     def _importName(symbol Symbol) string {
@@ -986,6 +1026,13 @@ namespace Skew {
       }
     }
 
+    def _getProperty(receiver Type, value Type) {
+      if _foreign(receiver) && _foreign(value) { _host("getProperty(a0,a1)", 2) }
+      else {
+        _host(_encode(_decode("a0", receiver) + "[propertyKey(a1)]", value), 2, _wasmType(value))
+      }
+    }
+
     def _hostReference(node Node) {
       var symbol = node.symbol
       if node.kind == .NAME && symbol == null && node.asString == "dynamic" {
@@ -998,7 +1045,8 @@ namespace Skew {
       }
       if node.kind == .DOT && (symbol == null || !symbol.kind.isGlobalReference) {
         _expression(node.dotTarget)
-        _host(_encode(_decode("a0", node.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : node.asString) + "]", node.resolvedType), 1, _wasmType(node.resolvedType))
+        _literalString(symbol != null ? _externalName(symbol) : node.asString)
+        _getProperty(node.dotTarget.resolvedType, node.resolvedType)
       } else if symbol != null && symbol.isImported {
         _host(_encode(_importName(symbol), node.resolvedType), 0, _wasmType(node.resolvedType))
       } else {
@@ -1104,10 +1152,15 @@ namespace Skew {
         _host(_encode("(" + _decode("a0", left.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : left.asString) + "]=" + _decode("a1", right.resolvedType) + ")", left.resolvedType), 2, _wasmType(left.resolvedType))
       } else if left.kind == .NAME && (symbol == null || symbol.isImported) {
         _expression(right)
-        var hostName = symbol != null ? _fullName(symbol).split(".")[0] : left.asString
-        _assignedHostBindings[hostName] = 0
+        var hostName = symbol != null ? _fullName(symbol) : left.asString
         var name = symbol != null ? _importName(symbol) : _dynamicName(left.asString)
-        _host(_encode("(" + name + "=" + _decode("a0", right.resolvedType) + ")", left.resolvedType), 1, _wasmType(left.resolvedType))
+        var value = _decode("a0", right.resolvedType)
+        var assignment = "(" + name + "=" + value + ")"
+        if hostName in _hostBindings {
+          _assignedHostBindings[hostName] = 0
+          assignment = _hostBindings[hostName] + "Set(" + value + ")"
+        }
+        _host(_encode(assignment, left.resolvedType), 1, _wasmType(left.resolvedType))
       } else {
         _error(left, "unsupported assignment target")
         _number(0)
@@ -1136,7 +1189,8 @@ namespace Skew {
         case .INDEX {
           _expression(node.indexLeft)
           _expression(node.indexRight)
-          _host(_encode(_decode("a0", node.indexLeft.resolvedType) + "[" + _decode("a1", node.indexRight.resolvedType) + "]", node.resolvedType), 2, _wasmType(node.resolvedType))
+          if _context.cache.isEquivalentToString(node.indexRight.resolvedType) { _getProperty(node.indexLeft.resolvedType, node.resolvedType) }
+          else { _host(_encode(_decode("a0", node.indexLeft.resolvedType) + "[" + _decode("a1", node.indexRight.resolvedType) + "]", node.resolvedType), 2, _wasmType(node.resolvedType)) }
         }
         case .ASSIGN_INDEX {
           _expression(node.assignIndexLeft)
@@ -1437,7 +1491,7 @@ namespace Skew {
         if value.asString == "typeof" && arg.kind == .NAME && arg.symbol == null && arg.asString != "dynamic" && arg.asString != "void" && arg.asString != "undefined" && arg.asString != "this" && arg.asString != "exports" && arg.asString != "module" && arg.asString != "require" {
           _binding(arg.asString)
           _hostTypeBindings[arg.asString] = 0
-          _host("hold(" + _hostBindings[arg.asString] + ".type)", 0)
+          _host("hold(" + _hostBindings[arg.asString] + "Type)", 0)
           return
         }
         _expression(arg)
@@ -1505,9 +1559,34 @@ namespace Skew {
       var count = 0
       var target = ""
       var indexed = value.kind == .INDEX
+      var named = false
+      var storedField = value.kind == .DOT && symbol != null && symbol.kind == .VARIABLE_INSTANCE && symbol.id in _offsets
       var construct = symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR || value.kind == .DOT && value.asString == "new"
       if symbol != null && symbol.isImported && symbol.kind != .FUNCTION_INSTANCE {
         target = _importName(construct ? symbol.parent : symbol)
+      } else if storedField {
+        # A callable stored in a struct is a memory load, not a JS property.
+        _expression(value.dotTarget)
+        _host("nonnull(a0)", 1)
+        var receiver = _local(127)
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(receiver)
+        _loadField(symbol)
+        _get(receiver)
+        target = "root.Reflect.apply(" + _decode("a0", value.resolvedType) + ", " + _decode("a1", value.dotTarget.resolvedType) + ", ["
+        count = 2
+      } else if value.kind == .DOT && !construct && !(symbol != null && symbol.parent.kind.isObject && symbol.parent.asObjectSymbol.isLambdaInterface) {
+        # Resolve the method before evaluating arguments, retaining its receiver.
+        named = true
+        _expression(value.dotTarget)
+        var receiver = _local(_wasmType(value.dotTarget.resolvedType))
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(receiver)
+        _literalString(symbol != null ? _externalName(symbol) : value.asString)
+        _getProperty(value.dotTarget.resolvedType, .DYNAMIC)
+        _get(receiver)
+        target = "root.Reflect.apply(read(a0), " + _decode("a1", value.dotTarget.resolvedType) + ", ["
+        count = 2
       } else if value.kind == .DOT {
         _expression(value.dotTarget)
         target = _decode("a0", value.dotTarget.resolvedType)
@@ -1520,7 +1599,8 @@ namespace Skew {
         _op(WasmOpcode.LOCAL_TEE)
         _body.code.uint(receiver)
         _expression(value.indexRight)
-        _host("hold(" + _decode("a0", value.indexLeft.resolvedType) + "[" + _decode("a1", value.indexRight.resolvedType) + "])", 2)
+        if _context.cache.isEquivalentToString(value.indexRight.resolvedType) { _getProperty(value.indexLeft.resolvedType, .DYNAMIC) }
+        else { _host("hold(" + _decode("a0", value.indexLeft.resolvedType) + "[" + _decode("a1", value.indexRight.resolvedType) + "])", 2) }
         _get(receiver)
         target = "root.Reflect.apply(read(a0), " + _decode("a1", value.indexLeft.resolvedType) + ", ["
         count = 2
@@ -1533,7 +1613,7 @@ namespace Skew {
         _expression(arg)
         args.append(_decode("a" + count++.toString, arg.resolvedType))
       }
-      var call = indexed ? target + ", ".join(args) + "])" : (construct ? "(" + target + ").new" : target) + "(" + ", ".join(args) + ")"
+      var call = indexed || storedField || named ? target + ", ".join(args) + "])" : (construct ? "(" + target + ").new" : target) + "(" + ", ".join(args) + ")"
       _host(_encode(call, node.resolvedType), count, _wasmType(node.resolvedType))
     }
 
@@ -1697,7 +1777,14 @@ namespace Skew {
     }
 
     def _bridgeType(type Type) {
-      if type != null { type = _context.cache.unwrappedType(type) }
+      if type != null {
+        type = _context.cache.unwrappedType(type)
+        if type.kind == .LAMBDA {
+          _bridgeType(type.returnType)
+          for argument in type.argumentTypes { _bridgeType(argument) }
+        }
+        if type.substitutions != null { for substitution in type.substitutions { _bridgeType(substitution) } }
+      }
       if !_heap(type) || type.symbol == null || type.symbol.id in _bridgeTypes { return }
       _bridgeTypes[type.symbol.id] = 0
       for object in _classes {
@@ -1708,7 +1795,7 @@ namespace Skew {
     }
 
     def _prepareBridges {
-      for object in _classes { if object.isExported { _bridgeObject(object) } }
+      for object in _classes { if object.isExported || object.hasWasmJSShape { _bridgeObject(object) } }
       for function in _functions {
         if function.isExported && function.kind == .FUNCTION_GLOBAL { _bridgeType(function.resolvedType.returnType) }
       }

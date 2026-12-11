@@ -34,6 +34,8 @@ def invalidTask dynamic { return dynamic.Promise.resolve().then((ignored dynamic
   return 42
 }) }
 @export
+def dottedCall dynamic { return dynamic.receiver().method(dynamic.argument()) }
+@export
 def indexedCall dynamic { return dynamic.receiver()[dynamic.key()](dynamic.argument()) }
 `);
       const events = [];
@@ -69,6 +71,9 @@ def indexedCall dynamic { return dynamic.receiver()[dynamic.key()](dynamic.argum
       await assert.rejects(scope.invalidTask(), /Invalid task/);
       assert.strictEqual(scope.indexedCall(), 42);
       assert.deepStrictEqual(events, ['receiver', 'key', 'get', 'argument', 'call']);
+      events.length = 0;
+      assert.strictEqual(scope.dottedCall(), 42);
+      assert.deepStrictEqual(events, ['receiver', 'get', 'argument', 'call']);
       const script = compile(target, flags, '@export\nenum Kind { FIRST\n SECOND }\n@entry\ndef main { dynamic.result = Kind.FIRST.toString }');
       const scriptScope = vm.createContext({});
       vm.runInContext(script, scriptScope);
