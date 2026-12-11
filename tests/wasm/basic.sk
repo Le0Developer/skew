@@ -1,0 +1,200 @@
+@import
+namespace host {
+  def report(value int) int
+}
+
+@export
+def add(a int, b int) int { return a + b }
+
+@export
+def twice(a int) int { return add(a, a) }
+
+@export
+def notify(a int) int { return host.report(a + 1) }
+
+@export
+class Point {
+  var x int
+  var y = 2
+  def new(x int) { self.x = x }
+  def sum int { return x + y }
+  def set(value int) { x = value }
+}
+
+@export
+def sumPoint(p Point) int { return p.sum }
+
+@export
+def dynamicCall(x int) int { return dynamic.host.report(x) as int }
+
+@export
+def factorial(n int) int {
+  var result = 1
+  while n > 1 {
+    result = result * n
+    n = n - 1
+  }
+  return result
+}
+
+@export
+def choose(x bool, a double, b double) double { return x ? a : b }
+
+@export
+def describe(p Point) string { return dynamic.host.describe(p) as string }
+
+@import
+class Foreign {
+  var value int
+  def new(x int)
+  def increase(x int) int
+}
+
+@export
+def foreignTest(x int) int {
+  var obj = Foreign.new(x)
+  obj.value = obj.value + 3
+  return obj.increase(5)
+}
+
+@export
+def divide(a int, b int) int { return a / b }
+
+@export
+def loop(n int) int {
+  var sum = 0
+  for i in 0..n {
+    if i == 2 { continue }
+    if i == 7 { break }
+    sum += i
+  }
+  return sum
+}
+
+@export
+class Link {
+  var next Link
+  var payload dynamic
+  def new(next Link, payload dynamic) {
+    self.next = next
+    self.payload = payload
+  }
+}
+
+var saved Link
+
+@export
+def save(p Link) { saved = p }
+
+@export
+def getSaved Link { return saved }
+
+@export
+def makeCycle(n int) {
+  for i in 0..n {
+    var a = Link.new(null, null)
+    var b = Link.new(a, null)
+    a.next = b
+  }
+}
+
+@export
+def concat(a string, b string) string { return a + b }
+
+@export
+class OffsetPoint : Point {
+  var offset = 10
+  def new(x int) { super(x) }
+  over sum int { return super + offset }
+}
+
+@export
+def asPoint(p OffsetPoint) Point { return p }
+
+@export
+def negate(x int) int { return -x }
+
+@export
+def castInt(x double) int { return x as int }
+
+@export
+def modulo(x int, y int) int { return x % y }
+
+@export
+def literalDouble double { return 1.25 }
+
+@export
+def infinity double { return 1 / 0.0 }
+
+@export
+def notANumber double { return 0 / 0.0 }
+
+@export
+def typeOf(value dynamic) string { return dynamic.typeof(value) as string }
+
+@export
+def callback(p Point) Point { return dynamic.host.callback(p) as Point }
+
+@export
+def stringLength(s string) int { return s.count }
+
+@export
+def listTest(n int) int {
+  var values = [1, 2, n]
+  values.append(5)
+  return values[2] + values.count
+}
+
+class Hidden {
+  var value int
+  def new(x int) { value = x }
+  def read int { return value * 3 }
+}
+
+@export
+def privateObject(x int) int { return Hidden.new(x).read }
+
+@export
+var counter = 7
+
+var foreignSaved dynamic
+
+@export
+def saveForeign(value dynamic) { foreignSaved = value }
+
+@export
+def getForeign dynamic { return foreignSaved }
+
+@export
+def preserveOnImport(value int) int {
+  var p = Hidden.new(value)
+  dynamic.host.reenter()
+  return p.read
+}
+
+class Container<T> {
+  var value T
+  def new(value T) { self.value = value }
+  def get T { return value }
+}
+
+@export
+def boxed(x int) int {
+  var box = Container<int>.new(x)
+  box.value = x + 1
+  return box.get
+}
+
+@export
+def fibonacci(n int) int {
+  return n < 2 ? n : fibonacci(n - 1) + fibonacci(n - 2)
+}
+
+@export
+def assigned(value int) dynamic { return dynamic.host.assigned = value }
+
+@export
+def selected(flag bool, value dynamic) dynamic { return flag ? 42 : value }
+
+@export
+def dynamicUnary(value dynamic) dynamic { return ~value }

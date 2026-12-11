@@ -1,0 +1,218 @@
+namespace Skew {
+  # Skew source compiled with JavaScriptTarget alongside each module's bridges.
+  const WASM_RUNTIME = "
+# JavaScript host state. Heap addresses and handles stay dynamic numbers so the
+# JS backend never truncates them to signed 32-bit integers.
+var root = dynamic.globalThis
+var exported dynamic
+var instance dynamic
+var memory dynamic
+var layouts dynamic = []
+var top dynamic = 8
+var depth = 0
+var blocks = dynamic.Map.new()
+var free dynamic = []
+var foreign = dynamic.Map.new()
+var nextHandle dynamic = 1
+var pending = dynamic.Set.new()
+var wrappers = dynamic.Map.new()
+var pointers = dynamic.WeakMap.new()
+var globalRoots fn() dynamic = => []
+var globalForeignRoots fn() dynamic = => []
+
+def decode64(text string) dynamic {
+  var alphabet = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\"
+  var out dynamic = []
+  var value = 0
+  var bits = 0
+  for i in 0..text.count {
+    var character = (text as dynamic)[i]
+    if character == \"=\" { break }
+    value = (value << 6) | alphabet.indexOf(character)
+    bits += 6
+    if bits >= 8 {
+      bits -= 8
+      out.push((value >>> bits) & 255)
+    }
+  }
+  return dynamic.Uint8Array.new(out)
+}
+
+def hold(value dynamic) dynamic {
+  if value == null { return 0 }
+  var handle = nextHandle++
+  foreign.set(handle, value)
+  pending.add(handle)
+  return handle
+}
+
+def read(handle dynamic) dynamic {
+  if handle == 0 { return null }
+  if !foreign.has(handle) { throw dynamic.Error.new(\"Invalid foreign handle\") }
+  return foreign.get(handle)
+}
+
+def raise(value dynamic) dynamic { throw value }
+def number(value dynamic) dynamic { return +value }
+def intNumber(value dynamic) dynamic { return value | 0 }
+def booleanNumber(value dynamic) dynamic { return +((!!value) as dynamic) }
+def discard(value dynamic) dynamic { return dynamic.void(0) }
+def discardNumber(value dynamic) dynamic { return 0 }
+
+def equal(left dynamic, right dynamic, strict bool) bool {
+  if !strict {
+    if left == dynamic.void(0) { left = null }
+    if right == dynamic.void(0) { right = null }
+  }
+  return left == right
+}
+
+def nonnull(pointer dynamic) dynamic {
+  if !pointer { throw dynamic.TypeError.new(\"Null Skew object\") }
+  return pointer
+}
+
+def dispatch(pointer dynamic, slot dynamic) dynamic {
+  return layouts[blocks.get(nonnull(pointer)).type].methods[slot]
+}
+
+def load(address dynamic) dynamic {
+  return dynamic.DataView.new(memory.buffer).getFloat64(address, true)
+}
+
+def store(address dynamic, value dynamic) {
+  dynamic.DataView.new(memory.buffer).setFloat64(address, value, true)
+}
+
+def alloc(type dynamic, size dynamic) dynamic {
+  var pointer dynamic = 0
+  for i in 0..(free.length as int) {
+    if free[i].size >= size {
+      pointer = free[i].p
+      if free[i].size == size {
+        free.splice(i, 1)
+      } else {
+        free[i].p += size
+        free[i].size -= size
+      }
+      break
+    }
+  }
+  if !pointer {
+    pointer = top
+    var end = pointer + size
+    if end > 4294967295.0 { throw dynamic.RangeError.new(\"Skew WASM heap exhausted\") }
+    if end > memory.buffer.byteLength {
+      memory.grow(dynamic.Math.ceil((end - memory.buffer.byteLength) / 65536))
+    }
+    top = end
+  }
+  dynamic.Uint8Array.new(memory.buffer, pointer, size).fill(0)
+  dynamic.DataView.new(memory.buffer).setUint32(pointer, type, true)
+  blocks.set(pointer, {\"type\": type, \"size\": size})
+  return pointer
+}
+
+def unwrap(value dynamic) dynamic {
+  if value == null || value == dynamic.void(0) { return 0 }
+  var pointer = pointers.get(value)
+  if !pointer || !blocks.has(pointer) {
+    throw dynamic.TypeError.new(\"Expected a Skew WASM object\")
+  }
+  return pointer
+}
+
+def wrap(pointer dynamic) dynamic {
+  if !pointer { return null }
+  var old = wrappers.get(pointer)
+  var value = old ? old.deref() : null
+  if value { return value }
+  var block = blocks.get(pointer)
+  if !block { throw dynamic.Error.new(\"Invalid Skew WASM pointer\") }
+  value = dynamic.Object.create(layouts[block.type].proto)
+  pointers.set(value, pointer)
+  wrappers.set(pointer, dynamic.WeakRef.new(value))
+  return value
+}
+
+def collect {
+  # Collection only runs with no suspended WASM frames, including reentrant imports.
+  var marked = dynamic.Set.new()
+  var handles = dynamic.Set.new(pending)
+  var stack = globalRoots().slice()
+  globalForeignRoots().forEach((handle dynamic) => { handles.add(handle) })
+  wrappers.forEach((reference dynamic, pointer dynamic) => {
+    if reference.deref() { stack.push(pointer) } else { wrappers.delete(pointer) }
+  })
+  while stack.length {
+    var pointer = stack.pop()
+    if !pointer || marked.has(pointer) { continue }
+    var block = blocks.get(pointer)
+    if !block { throw dynamic.Error.new(\"Invalid heap reference\") }
+    marked.add(pointer)
+    var layout = layouts[block.type]
+    layout.refs.forEach((offset dynamic) => { stack.push(load(pointer + offset)) })
+    layout.foreign.forEach((offset dynamic) => { handles.add(load(pointer + offset)) })
+  }
+  blocks.forEach((block dynamic, pointer dynamic) => {
+    if !marked.has(pointer) {
+      blocks.delete(pointer)
+      free.push({\"p\": pointer, \"size\": block.size})
+    }
+  })
+  foreign.forEach((value dynamic, handle dynamic) => {
+    if !handles.has(handle) { foreign.delete(handle) }
+  })
+  # Coalesce adjacent free blocks so differently sized objects can reuse space.
+  free.sort((a dynamic, b dynamic) => a.p - b.p)
+  for i = (free.length as int) - 1; i > 0; i-- {
+    if free[i - 1].p + free[i - 1].size == free[i].p {
+      free[i - 1].size += free[i].size
+      free.splice(i, 1)
+    }
+  }
+}
+
+def boundary(callback fn() dynamic) dynamic {
+  if depth == 0 { collect }
+  depth++
+  var result dynamic
+  try { result = callback() } finally {
+    if --depth == 0 { pending.clear() }
+  }
+  return result
+}
+
+def invoke(index int, args dynamic) dynamic {
+  return boundary(=> instance.exports[\"f\" + index.toString].apply(null, args))
+}
+
+def publishProperty(name string, get dynamic, set dynamic) {
+  var parts = name.split(\".\")
+  var target = exported
+  for i in 0..(parts.count - 1) {
+    var part = parts[i]
+    if !target[part] {
+      var child dynamic = {}
+      target[part] = child
+    }
+    target = target[part]
+  }
+  dynamic.Object.defineProperty(target, parts.last, {\"get\": get, \"set\": set, \"enumerable\": true})
+}
+
+def publish(name string, value dynamic) {
+  var parts = name.split(\".\")
+  var target = exported
+  for i in 0..(parts.count - 1) {
+    var part = parts[i]
+    if !target[part] {
+      var child dynamic = {}
+      target[part] = child
+    }
+    target = target[part]
+  }
+  target[parts.last] = value
+}
+"
+}

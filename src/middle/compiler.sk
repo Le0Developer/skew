@@ -102,6 +102,10 @@ namespace Skew {
 
     def createTargetFromExtension bool {
       if outputFile != null {
+        if outputFile.endsWith(".wasm.js") {
+          target = WebAssemblyTarget.new
+          return true
+        }
         var dot = outputFile.lastIndexOf(".")
         if dot != -1 {
           switch outputFile.slice(dot + 1) {

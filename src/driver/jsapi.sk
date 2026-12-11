@@ -91,6 +91,7 @@ namespace Skew.API {
       case "ts" { options.target = TypeScriptTarget.new }
       case "c++" { options.target = CPlusPlusTarget.new }
       case "js" { options.target = JavaScriptTarget.new }
+      case "wasm" { options.target = WebAssemblyTarget.new }
       case "lisp-tree" { options.target = LispTreeTarget.new }
       default {
         if !options.createTargetFromExtension {

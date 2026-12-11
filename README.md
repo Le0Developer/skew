@@ -50,3 +50,53 @@ real-browser custom-element tests with `node tests/native/build-browser.js`
 and open `out/native/debug.html` and `out/native/release.html` in a browser.
 Both pages report success after registering, connecting, and disconnecting an
 `HTMLElement` subclass.
+
+## WebAssembly output (experimental)
+
+Build the compiler with `python build.py default`, then compile with:
+
+```sh
+node out/skewc.js program.sk --target=wasm --output-file=program.wasm.js
+```
+
+The `.wasm.js` suffix also selects this target automatically. The JavaScript API
+accepts `target: "wasm"`. Output is one JavaScript file containing a base64-encoded
+WASM binary and its glue code. Loading it synchronously instantiates the module;
+no WASM assembler, separate binary, fetch, or asynchronous initialization is needed.
+Exports appear on `module.exports` in CommonJS and on the global object in browsers.
+Imported names are resolved against the global object.
+
+Ordinary Skew classes become structs in WASM linear memory. The initial ABI uses
+an eight-byte header and eight-byte fields, with numbers, 32-bit addresses, and
+foreign handles passed in `f64` slots. Integer arithmetic retains signed 32-bit
+semantics. Derived structs preserve their base fields, and overridden methods use
+WASM indirect calls. JS wrappers preserve object identity and expose fields and
+methods while their storage remains in linear memory. Strings, built-in JS-backed
+collections, imported objects, dynamic values, and erased generic values use
+handles into a JS table.
+Dynamic operations and imported calls cross generated WASM imports.
+
+The runtime traces struct references from globals and live JS wrappers, reclaims
+unreachable structs (including cycles), releases unused foreign handles, and reuses
+freed memory. Collection runs before outermost calls from JS into WASM, including
+argument conversion, and is suppressed during reentrant imports. This avoids
+stack scanning, but a long single call can grow the heap until it returns. WASM
+memory grows without shrinking. JS wrappers use `WeakRef`, so their reclamation
+also depends on JavaScript GC. Cycles that cross through foreign JS objects can
+retain wrappers and are not fully collected by this runtime.
+
+This target supports numeric and boolean expressions, variables, direct calls and
+recursion, conditionals, loops, ordinary classes and inheritance, exported functions
+and fields, and dynamic/imported JS interop. It is an initial backend, not complete
+language coverage: closures/function values, interfaces, type tests, switch and
+try/catch statements, multiple constructors, exported overloads, subclasses of
+imported classes, source maps, and entry-point arguments are not supported.
+Unsupported constructs produce compiler diagnostics. The runtime requires
+WebAssembly and `WeakRef` support. `TARGET` remains `JAVASCRIPT` to select the
+JavaScript host library. The runtime and generated bridges are written in Skew
+and compiled through the JavaScript backend: normal output is formatted,
+`--js-minify` removes whitespace, `--js-mangle` shortens internal names, and
+`--release` enables both alongside common compiler optimizations.
+
+Run `python build.py test_wasm` for WASM runtime regressions, or `npm test` for
+the compiler, native JS classes, and WASM tests together.

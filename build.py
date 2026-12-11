@@ -277,6 +277,12 @@ def test_js():
   run_js('out/test.min.js', [])
 
 @job
+def test_wasm():
+  mkdir('out')
+  skewc_js('skewc.js', 'out/skewc.js', build='SKEWC')
+  run_js('tests/wasm/run.js', ['out/skewc.js'])
+
+@job
 def test_cs():
   mkdir('out')
   skewc_js('skewc.js', 'out/skewc.js', build='SKEWC')

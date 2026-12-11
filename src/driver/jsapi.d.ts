@@ -65,7 +65,7 @@ declare module "skew" {
     outputFile?: string
     stopAfterResolve?: boolean
     defines?: { readonly [name: string]: string }
-    target: "c#" | "ts" | "c++" | "js" | "lisp-tree"
+    target: "c#" | "ts" | "c++" | "js" | "wasm" | "lisp-tree"
     inputs: readonly Source[]
   }
 

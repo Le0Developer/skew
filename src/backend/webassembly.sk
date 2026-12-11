@@ -1,0 +1,1050 @@
+namespace Skew {
+  # The first ABI uses f64 slots for values, including exact 32-bit addresses and
+  # foreign handles. Object fields live in linear memory, never in JS objects.
+  class WebAssemblyTarget : CompilerTarget {
+    over name string { return "WebAssembly with JavaScript glue" }
+    over extension string { return "wasm.js" }
+    over stopAfterResolve bool { return false }
+    over supportsNestedTypes bool { return true }
+    over stringEncoding Unicode.Encoding { return .UTF16 }
+    over editOptions(options CompilerOptions) { options.define("TARGET", "JAVASCRIPT") }
+    over includeSources(sources List<Source>) { sources.prepend(Source.new("<native-js>", NATIVE_LIBRARY_JS)) }
+    over createEmitter(context PassContext) Emitter { return WebAssemblyEmitter.new(context) }
+  }
+
+  namespace WasmOpcode {
+    const UNREACHABLE = 0
+    const BLOCK = 2
+    const LOOP = 3
+    const IF = 4
+    const ELSE = 5
+    const END = 11
+    const BR = 12
+    const BR_IF = 13
+    const RETURN = 15
+    const CALL = 16
+    const CALL_INDIRECT = 17
+    const DROP = 26
+    const LOCAL_GET = 32
+    const LOCAL_SET = 33
+    const LOCAL_TEE = 34
+    const GLOBAL_GET = 35
+    const GLOBAL_SET = 36
+    const F64_LOAD = 43
+    const F64_STORE = 57
+    const I32_CONST = 65
+    const I32_EQZ = 69
+    const F64_EQ = 97
+    const F64_NE = 98
+    const F64_LT = 99
+    const F64_GT = 100
+    const F64_LE = 101
+    const F64_GE = 102
+    const I32_ADD = 106
+    const I32_SUB = 107
+    const I32_MUL = 108
+    const I32_AND = 113
+    const I32_OR = 114
+    const I32_XOR = 115
+    const I32_SHL = 116
+    const I32_SHR_S = 117
+    const I32_SHR_U = 118
+    const F64_NEG = 154
+    const F64_ADD = 160
+    const F64_SUB = 161
+    const F64_MUL = 162
+    const F64_DIV = 163
+    const I32_TRUNC_F64_S = 170
+    const I32_TRUNC_F64_U = 171
+    const F64_CONVERT_I32_S = 183
+  }
+
+  class WasmBytes {
+    var bytes List<int> = []
+    def byte(value int) { bytes.append(value & 255) }
+
+    def uint(value int) {
+      while value >= 128 {
+        byte((value & 127) | 128)
+        value >>>= 7
+      }
+      byte(value)
+    }
+
+    def sint(value int) {
+      while true {
+        var b = value & 127
+        value >>= 7
+        if value == 0 && (b & 64) == 0 || value == -1 && (b & 64) != 0 {
+          byte(b)
+          break
+        }
+        byte(b | 128)
+      }
+    }
+
+    def name(value string) {
+      # All binary names in this backend are generated ASCII names.
+      uint(value.count)
+      for c in value.codeUnits { byte(c) }
+    }
+
+    def append(other WasmBytes) { bytes.append(other.bytes) }
+
+    def section(id int, payload WasmBytes) {
+      byte(id)
+      uint(payload.bytes.count)
+      append(payload)
+    }
+
+    def base64 string {
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+      var out = StringBuilder.new
+      for i = 0; i < bytes.count; i += 3 {
+        var a = bytes[i]
+        var b = i + 1 < bytes.count ? bytes[i + 1] : 0
+        var c = i + 2 < bytes.count ? bytes[i + 2] : 0
+        out.append(alphabet.slice(a >>> 2, (a >>> 2) + 1))
+        var n = ((a & 3) << 4) | (b >>> 4)
+        out.append(alphabet.slice(n, n + 1))
+        n = ((b & 15) << 2) | (c >>> 6)
+        out.append(i + 1 < bytes.count ? alphabet.slice(n, n + 1) : "=")
+        n = c & 63
+        out.append(i + 2 < bytes.count ? alphabet.slice(n, n + 1) : "=")
+      }
+      return out.toString
+    }
+  }
+
+  class WasmBody {
+    const code = WasmBytes.new
+    const relocations List<int> = []
+    var locals = 0
+    var arity = 0
+  }
+
+  class WebAssemblyEmitter : Emitter {
+    const _context PassContext
+    const _imports List<string> = []
+    const _importArities List<int> = []
+    const _functions List<FunctionSymbol> = []
+    const _functionIndices IntMap<int> = {}
+    const _globals List<VariableSymbol> = []
+    const _globalIndices IntMap<int> = {}
+    const _classes List<ObjectSymbol> = []
+    const _classIndices IntMap<int> = {}
+    const _fields IntMap<List<VariableSymbol>> = {}
+    const _offsets IntMap<int> = {}
+    const _bodies List<WasmBody> = []
+    var _body WasmBody = null
+    var _locals IntMap<int> = {}
+    var _function FunctionSymbol = null
+    var _scratch = 0
+    var _depth = 0
+    var _breakDepth = -1
+    var _continueDepth = -1
+
+    def _quote(value string) string { return quoteString(value, .DOUBLE, .OCTAL_WORKAROUND) }
+
+    def _error(node Node, text string) {
+      _context.log.append(_context.log.newError(node != null ? node.range : null, "WebAssembly: " + text))
+    }
+
+    def _foreign(type Type) bool {
+      if type == null || type == _context.cache.intType || type == _context.cache.doubleType || type == _context.cache.boolType || type.isEnumOrFlags { return false }
+      return type == .DYNAMIC || type.isParameter || type == _context.cache.stringType ||
+        type != null && type.symbol != null && type.symbol.isImported
+    }
+
+    def _heap(type Type) bool {
+      return type != null && type.isReference && !_foreign(type)
+    }
+
+    def _decode(value string, type Type) string {
+      if type == null { return "discard(" + value + ")" }
+      if type == _context.cache.boolType { return "!!" + value }
+      if _foreign(type) { return "read(" + value + ")" }
+      if _heap(type) { return "wrap(" + value + ")" }
+      return value
+    }
+
+    def _encode(value string, type Type) string {
+      if type == null { return "discardNumber(" + value + ")" }
+      if _foreign(type) { return "hold(" + value + ")" }
+      if _heap(type) { return "unwrap(" + value + ")" }
+      if type == _context.cache.boolType { return "booleanNumber(" + value + ")" }
+      if _context.cache.isInteger(type) { return "intNumber(" + value + ")" }
+      return "number(" + value + ")"
+    }
+
+    def _coerce(from Type, to Type) {
+      if from == to || _foreign(from) && _foreign(to) || _heap(from) && _heap(to) { return }
+      if _foreign(from) || _foreign(to) || _heap(from) || _heap(to) { _host(_encode(_decode("a0", from), to), 1) }
+    }
+
+    def _host(expression string, arity int) {
+      var args List<string> = []
+      for i in 0..arity { args.append("a" + i.toString + " dynamic") }
+      _op(WasmOpcode.CALL)
+      _body.code.uint(_imports.count)
+      _imports.append("(" + ", ".join(args) + ") dynamic => { return " + expression + " }")
+      _importArities.append(arity)
+    }
+
+    def _op(opcode int) { _body.code.byte(opcode) }
+
+    def _number(value int) {
+      _op(WasmOpcode.I32_CONST)
+      _body.code.sint(value)
+      _op(WasmOpcode.F64_CONVERT_I32_S)
+    }
+
+    def _get(index int) {
+      _op(WasmOpcode.LOCAL_GET)
+      _body.code.uint(index)
+    }
+
+    def _set(index int) {
+      _op(WasmOpcode.LOCAL_SET)
+      _body.code.uint(index)
+    }
+
+    def _call(index int) {
+      _op(WasmOpcode.CALL)
+      _relocate(index)
+    }
+
+    def _relocate(index int) {
+      _body.relocations.append(_body.code.bytes.count)
+      # Fixed-width unsigned LEB lets us relocate calls after discovering imports.
+      for i in 0..4 { _body.code.byte(((index >>> (i * 7)) & 127) | 128) }
+      _op(WasmOpcode.UNREACHABLE)
+    }
+
+    def _externalName(symbol Symbol) string { return symbol.rename != null ? symbol.rename : symbol.name }
+    def _fullName(symbol Symbol) string {
+      var name = _externalName(symbol)
+      for p = symbol.parent; p != null && p.kind != .OBJECT_GLOBAL; p = p.parent { name = _externalName(p) + "." + name }
+      return name
+    }
+
+    over visit(global ObjectSymbol) {
+      if _context.options.jsSourceMap { _error(null, "source maps are not supported yet") }
+      shakingPass(global, _context.cache.entryPointSymbol, .USE_TYPES)
+      var objects = _sortedObjects(global)
+      for object in objects {
+        if object.kind == .OBJECT_CLASS && !object.isValueType && !object.isImported {
+          if object.baseClass != null && object.baseClass.isImported { _error(object.extends, "subclasses of imported classes are not supported yet") }
+          if object.implements != null && !object.implements.isEmpty { _error(object.implements.first, "interfaces are not supported yet") }
+          _classIndices[object.id] = _classes.count
+          _classes.append(object)
+          var fields List<VariableSymbol> = object.baseClass != null ? _fields.get(object.baseClass.id, []).clone : []
+          for variable in object.variables {
+            if variable.kind == .VARIABLE_INSTANCE {
+              _offsets[variable.id] = 8 + fields.count * 8
+              fields.append(variable)
+            }
+          }
+          _fields[object.id] = fields
+        }
+        for variable in object.variables {
+          if variable.kind == .VARIABLE_GLOBAL && !variable.isImported {
+            _globalIndices[variable.id] = _globals.count
+            _globals.append(variable)
+          }
+        }
+        var exportedNames StringMap<int> = {}
+        var constructorCount = 0
+        for function in object.functions {
+          if !function.isImported && function.block != null {
+            if function.kind == .FUNCTION_CONSTRUCTOR { constructorCount++ }
+            if function.kind == .FUNCTION_INSTANCE && object.id in _classIndices || function.isExported {
+              if function.name in exportedNames { _error(function.block, "overloaded exported methods and functions are not supported yet") }
+              exportedNames[function.name] = 0
+            }
+
+            _functionIndices[function.id] = _functions.count
+            _functions.append(function)
+          }
+        }
+        if constructorCount > 1 && object.id in _classIndices { _error(object.extends, "multiple constructors are not supported yet") }
+      }
+      for function in _functions { _compileFunction(function) }
+      # Initialization runs after instantiation so imports can access memory.
+      _begin(0)
+      for variable in _globals {
+        if variable.value != null {
+          _expression(variable.value)
+          _coerce(variable.value.resolvedType, variable.resolvedType)
+          _op(WasmOpcode.GLOBAL_SET)
+          _body.code.uint(_globalIndices[variable.id])
+        }
+      }
+      _number(0)
+      _op(WasmOpcode.END)
+      var binary = _module
+      if _context.log.errorCount > 0 { return }
+      # Generate Skew bridges and compile them with the same JS backend as the
+      # host runtime. No handwritten JavaScript or separate minifier is needed.
+      _emit("@entry\ndef wasmMain {\n")
+      _emit("exported = dynamic.typeof(dynamic.module) == \"object\" && !!dynamic.module.exports ? dynamic.module.exports : root\n")
+      _emit("var imports List<dynamic> = [\n" + ",\n".join(_imports) + "\n]\n")
+      _emit("var host dynamic = {}\nfor i in 0..imports.count { host[\"f\" + i.toString] = imports[i] }\n")
+      _emit("var bytes = decode64(" + _quote(binary.base64) + ")\n")
+      _emit("instance = dynamic.WebAssembly.Instance.new(dynamic.WebAssembly.Module.new(bytes), {\"host\": host})\n")
+      _emit("memory = instance.exports.memory\n")
+      _emit("layouts = [\n")
+      for object in _classes {
+        if object != _classes.first { _emit(",\n") }
+        var refs List<string> = []
+        var foreign List<string> = []
+        for field in _fields[object.id] {
+          if _heap(field.resolvedType) { refs.append(_offsets[field.id].toString) }
+          if _foreign(field.resolvedType) { foreign.append(_offsets[field.id].toString) }
+        }
+        var methods IntMap<int> = {}
+        _findMethods(object, methods)
+        var entries List<string> = []
+        for key in methods.keys { entries.append(_quote(key.toString) + ": " + methods[key].toString) }
+        _emit("{\"refs\": [" + ", ".join(refs) + "], \"foreign\": [" + ", ".join(foreign) + "], \"methods\": {" + ", ".join(entries) + "}, \"proto\": null}")
+      }
+      _emit("\n]\n")
+      for object in _classes { _emitClass(object) }
+      for function in _functions {
+        if function.isExported && function.kind == .FUNCTION_GLOBAL { _emitExport(function) }
+      }
+      for variable in _globals {
+        if variable.isExported {
+          var value = "instance.exports.g" + _globalIndices[variable.id].toString + ".value"
+          _emit("publishProperty(" + _quote(_fullName(variable)) + ", () dynamic => { return " + _decode(value, variable.resolvedType) + " }, " + (variable.isConst ? "dynamic.void(0)" : "(v dynamic) => { " + value + " = " + _encode("v", variable.resolvedType) + " }") + ")\n")
+        }
+      }
+      var globals List<string> = []
+      var foreignGlobals List<string> = []
+      for variable in _globals {
+        if _heap(variable.resolvedType) { globals.append("instance.exports.g" + _globalIndices[variable.id].toString + ".value") }
+        if _foreign(variable.resolvedType) { foreignGlobals.append("instance.exports.g" + _globalIndices[variable.id].toString + ".value") }
+      }
+      _emit("globalRoots = => [" + ", ".join(globals) + "]\n")
+      _emit("globalForeignRoots = => [" + ", ".join(foreignGlobals) + "]\n")
+      _emit("invoke(" + _functions.count.toString + ", [])\n")
+      var entry = _context.cache.entryPointSymbol
+      if entry != null {
+        if !entry.arguments.isEmpty { _error(entry.block, "entry point arguments are not supported yet") }
+        var call = "invoke(" + _functionIndices[entry.id].toString + ", [])"
+        _emit((entry.resolvedType.returnType == _context.cache.intType ? "root.process.exit(" + call + ")" : call) + "\n")
+      }
+      _emit("}\n")
+      if _context.log.errorCount > 0 { return }
+      var options = CompilerOptions.new
+      options.target = JavaScriptTarget.new
+      options.outputFile = _context.options.outputDirectory != null ? _context.options.outputDirectory + "/compiled.wasm.js" : _context.options.outputFile
+      options.jsMangle = _context.options.jsMangle
+      options.jsMinify = _context.options.jsMinify
+      options.foldAllConstants = _context.options.foldAllConstants
+      options.inlineAllFunctions = _context.options.inlineAllFunctions
+      options.globalizeAllFunctions = _context.options.globalizeAllFunctions
+      options.emitComments = _context.options.emitComments
+      options.defines = _context.options.defines.clone
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<wasm-runtime>", WASM_RUNTIME), Source.new("<wasm-glue>", _code.toString)])
+      for diagnostic in log.diagnostics {
+        if diagnostic.kind == .ERROR { _context.log.append(diagnostic) }
+      }
+      _sources = result.outputs
+    }
+
+    def _begin(arity int) {
+      _body = WasmBody.new
+      _body.arity = arity
+      _bodies.append(_body)
+      _locals = {}
+      _scratch = _body.arity + _body.locals++
+        _depth = 0
+      _breakDepth = -1
+      _continueDepth = -1
+    }
+
+    def _collectLocals(node Node) {
+      if node == null { return }
+      if node.kind == .LAMBDA {
+        _error(node, "closures are not supported yet")
+        return
+      }
+      if node.kind == .VARIABLE && node.symbol != null {
+        _locals[node.symbol.id] = _body.arity + _body.locals++
+        }
+      for child = node.firstChild; child != null; child = child.nextSibling { _collectLocals(child) }
+    }
+
+    def _compileFunction(function FunctionSymbol) {
+      _function = function
+      var constructor = function.kind == .FUNCTION_CONSTRUCTOR
+      var receiver = constructor || function.kind == .FUNCTION_INSTANCE
+      _begin(function.arguments.count + (receiver ? 1 : 0))
+      var index = receiver ? 1 : 0
+      for argument in function.arguments { _locals[argument.id] = index++ }
+      _collectLocals(function.block)
+      if function.this != null { _locals[function.this.id] = 0 }
+      var first = function.block.firstChild
+      if constructor {
+        var object = function.parent.asObjectSymbol
+        var fields = _fields.get(object.id, [])
+        # A zero receiver requests allocation; super() reuses the derived struct.
+        _get(0)
+        _number(0)
+        _op(WasmOpcode.F64_EQ)
+        _op(WasmOpcode.IF)
+        _body.code.byte(64)
+        _depth++
+          _number(_classIndices.get(object.id, -1))
+        _number(8 + fields.count * 8)
+        _host("alloc(a0,a1)", 2)
+        _set(0)
+        _op(WasmOpcode.END)
+        _depth--
+        if first != null && first.kind == .EXPRESSION && first.expressionValue.kind == .CALL && first.expressionValue.callValue.kind == .SUPER {
+          _statement(first)
+          first = first.nextSibling
+        }
+        for field in fields {
+          if field.parent == object && field.value != null {
+            _get(0)
+            _op(WasmOpcode.I32_TRUNC_F64_U)
+            _expression(field.value)
+            _coerce(field.value.resolvedType, field.resolvedType)
+            _op(WasmOpcode.F64_STORE)
+            _body.code.uint(3)
+            _body.code.uint(_offsets[field.id])
+          }
+        }
+      }
+      for child = first; child != null; child = child.nextSibling { _statement(child) }
+      if constructor { _get(0) } else { _number(0) }
+      _op(WasmOpcode.END)
+      _function = null
+    }
+
+    def _statement(node Node) {
+      if node == null { return }
+      switch node.kind {
+        case .BLOCK, .VARIABLES {
+          for child = node.firstChild; child != null; child = child.nextSibling { _statement(child) }
+        }
+        case .VARIABLE {
+          var variable = node.symbol.asVariableSymbol
+          if variable.value != null {
+            _expression(variable.value)
+            _coerce(variable.value.resolvedType, variable.resolvedType)
+          } else {
+            _number(0)
+          }
+          _set(_locals[variable.id])
+        }
+        case .EXPRESSION {
+          _expression(node.expressionValue)
+          _op(WasmOpcode.DROP)
+        }
+        case .RETURN {
+          if node.returnValue != null {
+            _expression(node.returnValue)
+            _coerce(node.returnValue.resolvedType, _function.resolvedType.returnType)
+          } else if _function.kind == .FUNCTION_CONSTRUCTOR { _get(0) }
+          else { _number(0) }
+          _op(WasmOpcode.RETURN)
+        }
+        case .IF {
+          _condition(node.ifTest)
+          _op(WasmOpcode.IF)
+          _body.code.byte(64)
+          _depth++
+            _statement(node.ifTrue)
+          if node.ifFalse != null {
+            _op(WasmOpcode.ELSE)
+            _statement(node.ifFalse)
+          }
+          _op(WasmOpcode.END)
+          _depth--
+        }
+        case .WHILE, .FOR {
+          var isFor = node.kind == .FOR
+          if isFor { _statementOrExpression(node.forSetup) }
+          var oldBreak = _breakDepth
+          var oldContinue = _continueDepth
+          _op(WasmOpcode.BLOCK)
+          _body.code.byte(64)
+          _depth++
+            _breakDepth = _depth
+          _op(WasmOpcode.LOOP)
+          _body.code.byte(64)
+          _depth++
+            var loopDepth = _depth
+          var test = isFor ? node.forTest : node.whileTest
+          if !test.isEmptySequence {
+            _condition(test)
+            _op(WasmOpcode.I32_EQZ)
+            _op(WasmOpcode.BR_IF)
+            _body.code.uint(1)
+          }
+          _op(WasmOpcode.BLOCK)
+          _body.code.byte(64)
+          _depth++
+            _continueDepth = _depth
+          _statement(isFor ? node.forBlock : node.whileBlock)
+          _op(WasmOpcode.END)
+          _depth--
+          if isFor { _statementOrExpression(node.forUpdate) }
+          _op(WasmOpcode.BR)
+          _body.code.uint(_depth - loopDepth)
+          _op(WasmOpcode.END)
+          _depth--
+          _op(WasmOpcode.END)
+          _depth--
+          _breakDepth = oldBreak
+          _continueDepth = oldContinue
+        }
+        case .BREAK, .CONTINUE {
+          var target = node.kind == .BREAK ? _breakDepth : _continueDepth
+          if target < 0 { _error(node, "invalid loop branch") }
+          _op(WasmOpcode.BR)
+          _body.code.uint(_depth - target)
+        }
+        case .THROW {
+          _expression(node.throwValue)
+          _host("raise(" + _decode("a0", node.throwValue.resolvedType) + ")", 1)
+          _op(WasmOpcode.UNREACHABLE)
+        }
+        case .COMMENT_BLOCK {}
+        default { _error(node, "unsupported statement " + node.kind.toString) }
+      }
+    }
+
+    def _statementOrExpression(node Node) {
+      if node.kind == .VARIABLES { _statement(node) }
+      else if !node.isEmptySequence {
+        _expression(node)
+        _op(WasmOpcode.DROP)
+      }
+    }
+
+    def _condition(node Node) {
+      _expression(node)
+      if _foreign(node.resolvedType) { _host("booleanNumber(read(a0))", 1) }
+      _number(0)
+      _op(WasmOpcode.F64_NE)
+    }
+
+    def _reference(node Node) {
+      var symbol = node.symbol
+      if symbol != null && symbol.id in _locals {
+        _get(_locals[symbol.id])
+        return
+      }
+      if symbol != null && symbol.id in _globalIndices {
+        _op(WasmOpcode.GLOBAL_GET)
+        _body.code.uint(_globalIndices[symbol.id])
+        _coerce(symbol.resolvedType, node.resolvedType)
+        return
+      }
+      if symbol != null && symbol.id in _offsets {
+        if node.kind != .DOT {
+          _error(node, "field reference has no receiver")
+          _number(0)
+          return
+        }
+        _expression(node.dotTarget)
+        _host("nonnull(a0)", 1)
+        _op(WasmOpcode.I32_TRUNC_F64_U)
+        _op(WasmOpcode.F64_LOAD)
+        _body.code.uint(3)
+        _body.code.uint(_offsets[symbol.id])
+        _coerce(symbol.resolvedType, node.resolvedType)
+        return
+      }
+      if symbol != null && symbol.kind == .VARIABLE_ENUM_OR_FLAGS {
+        _expression(symbol.asVariableSymbol.value)
+        return
+      }
+      _hostReference(node)
+    }
+
+    def _hostReference(node Node) {
+      var symbol = node.symbol
+      if node.kind == .NAME && symbol == null && node.asString == "dynamic" {
+        _host("hold(root)", 0)
+        return
+      }
+      if node.kind == .NAME && symbol == null {
+        _host(_encode("root[" + _quote(node.asString) + "]", node.resolvedType), 0)
+        return
+      }
+      if node.kind == .DOT && (symbol == null || !symbol.kind.isGlobalReference) {
+        _expression(node.dotTarget)
+        _host(_encode(_decode("a0", node.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : node.asString) + "]", node.resolvedType), 1)
+      } else if symbol != null && symbol.isImported {
+        _host(_encode("root." + _fullName(symbol), node.resolvedType), 0)
+      } else {
+        _error(node, "unsupported reference " + node.kind.toString + " " + (symbol != null ? symbol.name + " " + symbol.kind.toString : "<none>"))
+        _number(0)
+      }
+    }
+
+    def _assign(left Node, right Node) {
+      var symbol = left.symbol
+      if symbol != null && symbol.id in _locals {
+        _expression(right)
+        _coerce(right.resolvedType, symbol.resolvedType)
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(_locals[symbol.id])
+        _coerce(symbol.resolvedType, left.resolvedType)
+        return
+      }
+      if symbol != null && symbol.id in _globalIndices {
+        _expression(right)
+        _coerce(right.resolvedType, symbol.resolvedType)
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(_scratch)
+        _op(WasmOpcode.GLOBAL_SET)
+        _body.code.uint(_globalIndices[symbol.id])
+        _get(_scratch)
+        _coerce(symbol.resolvedType, left.resolvedType)
+        return
+      }
+      if symbol != null && symbol.id in _offsets {
+        _expression(left.dotTarget)
+        _host("nonnull(a0)", 1)
+        _op(WasmOpcode.I32_TRUNC_F64_U)
+        _expression(right)
+        _coerce(right.resolvedType, symbol.resolvedType)
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(_scratch)
+        _op(WasmOpcode.F64_STORE)
+        _body.code.uint(3)
+        _body.code.uint(_offsets[symbol.id])
+        _get(_scratch)
+        _coerce(symbol.resolvedType, left.resolvedType)
+        return
+      }
+      if left.kind == .DOT {
+        _expression(left.dotTarget)
+        _expression(right)
+        _host(_encode("(" + _decode("a0", left.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : left.asString) + "]=" + _decode("a1", right.resolvedType) + ")", left.resolvedType), 2)
+      } else if left.kind == .NAME && (symbol == null || symbol.isImported) {
+        _expression(right)
+        var name = symbol != null ? "root." + _fullName(symbol) : "root[" + _quote(left.asString) + "]"
+        _host(_encode("(" + name + "=" + _decode("a0", right.resolvedType) + ")", left.resolvedType), 1)
+      } else {
+        _error(left, "unsupported assignment target")
+        _number(0)
+      }
+    }
+
+    def _expression(node Node) {
+      if node == null {
+        _number(0)
+        return
+      }
+      if node.resolvedType != null && node.resolvedType.kind == .LAMBDA {
+        _error(node, "function values are not supported yet")
+        _number(0)
+        return
+      }
+      switch node.kind {
+        case .CONSTANT {
+          switch node.content.kind {
+            case .INT { _number(node.asInt) }
+            case .BOOL { _number(node.asBool ? 1 : 0) }
+            case .DOUBLE {
+              var value = node.asDouble
+              _host(value.isNaN ? "root.NaN" : value == Math.INFINITY ? "root.Infinity" : value == -Math.INFINITY ? "-root.Infinity" : value == 0 && 1 / value < 0 ? "-root.Number(0)" : doubleToStringWithDot(value), 0)
+            }
+            case .STRING { _host("hold(" + _quote(node.asString) + ")", 0) }
+          }
+        }
+        case .NULL { _number(0) }
+        case .SUPER { _get(0) }
+        case .NAME, .DOT { _reference(node) }
+        case .CALL { _callExpression(node) }
+        case .ASSIGN { _assign(node.binaryLeft, node.binaryRight) }
+        case .INDEX {
+          _expression(node.indexLeft)
+          _expression(node.indexRight)
+          _host(_encode(_decode("a0", node.indexLeft.resolvedType) + "[" + _decode("a1", node.indexRight.resolvedType) + "]", node.resolvedType), 2)
+        }
+        case .ASSIGN_INDEX {
+          _expression(node.assignIndexLeft)
+          _expression(node.assignIndexCenter)
+          _expression(node.assignIndexRight)
+          _host(_encode("(" + _decode("a0", node.assignIndexLeft.resolvedType) + "[" + _decode("a1", node.assignIndexCenter.resolvedType) + "]=" + _decode("a2", node.assignIndexRight.resolvedType) + ")", node.resolvedType), 3)
+        }
+        case .INITIALIZER_LIST {
+          var values List<string> = []
+          var index = 0
+          for child = node.firstChild; child != null; child = child.nextSibling {
+            _expression(child)
+            values.append(_decode("a" + index++.toString, child.resolvedType))
+          }
+          _host("hold([" + ",".join(values) + "])", index)
+        }
+        case .CAST {
+          _expression(node.castValue)
+          var from = node.castValue.resolvedType
+          var to = node.resolvedType
+          if from != to { _host(_encode(_decode("a0", from), to), 1) }
+        }
+        case .HOOK {
+          _condition(node.hookTest)
+          _op(WasmOpcode.IF)
+          _body.code.byte(124)
+          _depth++
+          _expression(node.hookTrue)
+          _coerce(node.hookTrue.resolvedType, node.resolvedType)
+          _op(WasmOpcode.ELSE)
+          _expression(node.hookFalse)
+          _coerce(node.hookFalse.resolvedType, node.resolvedType)
+          _op(WasmOpcode.END)
+          _depth--
+        }
+        case .SEQUENCE {
+          if !node.hasChildren { _number(0) }
+          for child = node.firstChild; child != null; child = child.nextSibling {
+            _expression(child)
+            if child.nextSibling != null { _op(WasmOpcode.DROP) }
+          }
+        }
+        case .NEGATIVE {
+          _expression(node.unaryValue)
+          if _foreign(node.unaryValue.resolvedType) { _host(_encode("-" + _decode("a0", node.unaryValue.resolvedType), node.resolvedType), 1) }
+          else {
+            _op(WasmOpcode.F64_NEG)
+            if _context.cache.isInteger(node.resolvedType) { _host("a0|0", 1) }
+          }
+        }
+        case .POSITIVE {
+          _expression(node.unaryValue)
+          if _foreign(node.unaryValue.resolvedType) { _host(_encode("+(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1) }
+        }
+        case .NOT {
+          _condition(node.unaryValue)
+          _op(WasmOpcode.I32_EQZ)
+          _op(WasmOpcode.F64_CONVERT_I32_S)
+        }
+        case .COMPLEMENT {
+          _expression(node.unaryValue)
+          if _foreign(node.unaryValue.resolvedType) {
+            _host(_encode("~(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1)
+            return
+          }
+          _op(WasmOpcode.I32_TRUNC_F64_S)
+          _op(WasmOpcode.I32_CONST)
+          _body.code.sint(-1)
+          _op(WasmOpcode.I32_XOR)
+          _op(WasmOpcode.F64_CONVERT_I32_S)
+        }
+        default {
+          if node.kind.isBinary { _binary(node) }
+          else {
+            _error(node, "unsupported expression " + node.kind.toString)
+            _number(0)
+          }
+        }
+      }
+    }
+
+    def _binary(node Node) {
+      var left = node.binaryLeft
+      var right = node.binaryRight
+      if node.kind == .LOGICAL_AND || node.kind == .LOGICAL_OR {
+        _condition(left)
+        _op(WasmOpcode.IF)
+        _body.code.byte(124)
+        _depth++
+          if node.kind == .LOGICAL_AND {
+          _condition(right)
+          _op(WasmOpcode.F64_CONVERT_I32_S)
+        } else {
+          _number(1)
+        }
+        _op(WasmOpcode.ELSE)
+        if node.kind == .LOGICAL_OR {
+          _condition(right)
+          _op(WasmOpcode.F64_CONVERT_I32_S)
+        } else {
+          _number(0)
+        }
+        _op(WasmOpcode.END)
+        _depth--
+        return
+      }
+      if _foreign(left.resolvedType) || _foreign(right.resolvedType) || node.kind == .REMAINDER || node.kind == .POWER {
+        var operator = operatorInfo.get(node.kind, null)
+        if operator == null {
+          _error(node, "unsupported dynamic operator")
+          _number(0)
+          return
+        }
+        var text = operator.text
+        var strict = left.resolvedType == .DYNAMIC || right.resolvedType == .DYNAMIC
+
+        _expression(left)
+        _expression(right)
+        var expression = "(" + _decode("a0", left.resolvedType) + " " + text + " " + _decode("a1", right.resolvedType) + ")"
+        if node.kind == .EQUAL || node.kind == .NOT_EQUAL {
+          expression = (node.kind == .NOT_EQUAL ? "!" : "") + "equal(" + _decode("a0", left.resolvedType) + ", " + _decode("a1", right.resolvedType) + ", " + strict.toString + ")"
+        }
+        _host(_encode(expression, node.resolvedType), 2)
+        return
+      }
+      var op = WasmOpcode.UNREACHABLE
+      var intOp = WasmOpcode.UNREACHABLE
+      switch node.kind {
+        case .ADD {
+          op = WasmOpcode.F64_ADD
+          intOp = WasmOpcode.I32_ADD
+        }
+        case .SUBTRACT {
+          op = WasmOpcode.F64_SUB
+          intOp = WasmOpcode.I32_SUB
+        }
+        case .MULTIPLY {
+          op = WasmOpcode.F64_MUL
+          intOp = WasmOpcode.I32_MUL
+        }
+        case .DIVIDE { op = WasmOpcode.F64_DIV }
+        case .EQUAL { op = WasmOpcode.F64_EQ }
+        case .NOT_EQUAL { op = WasmOpcode.F64_NE }
+        case .LESS_THAN { op = WasmOpcode.F64_LT }
+        case .GREATER_THAN { op = WasmOpcode.F64_GT }
+        case .LESS_THAN_OR_EQUAL { op = WasmOpcode.F64_LE }
+        case .GREATER_THAN_OR_EQUAL { op = WasmOpcode.F64_GE }
+        case .BITWISE_AND { intOp = WasmOpcode.I32_AND }
+        case .BITWISE_OR { intOp = WasmOpcode.I32_OR }
+        case .BITWISE_XOR { intOp = WasmOpcode.I32_XOR }
+        case .SHIFT_LEFT { intOp = WasmOpcode.I32_SHL }
+        case .SHIFT_RIGHT { intOp = WasmOpcode.I32_SHR_S }
+        case .UNSIGNED_SHIFT_RIGHT { intOp = WasmOpcode.I32_SHR_U }
+        default {
+          _error(node, "unsupported operator " + node.kind.toString)
+          _number(0)
+          return
+        }
+      }
+      var integer = _context.cache.isInteger(left.resolvedType) && _context.cache.isInteger(right.resolvedType) && intOp != WasmOpcode.UNREACHABLE
+      _expression(left)
+      if integer { _op(WasmOpcode.I32_TRUNC_F64_S) }
+      _expression(right)
+      if integer { _op(WasmOpcode.I32_TRUNC_F64_S) }
+      _op(integer ? intOp : op)
+      if integer || op >= WasmOpcode.F64_EQ && op <= WasmOpcode.F64_GE { _op(WasmOpcode.F64_CONVERT_I32_S) }
+      if node.kind == .DIVIDE && _context.cache.isInteger(node.resolvedType) { _host("a0|0", 1) }
+    }
+
+    def _callExpression(node Node) {
+      var symbol = node.symbol
+      var value = node.callValue
+      if symbol == null && value.kind == .NAME && value.asString == "typeof" && node.childCount == 2 {
+        var arg = value.nextSibling
+        _expression(arg)
+        _host("hold(dynamic.typeof(" + _decode("a0", arg.resolvedType) + "))", 1)
+        return
+      }
+      if symbol != null && symbol.id in _functionIndices {
+        var functionIndex = _functionIndices[symbol.id]
+        var virtual = false
+        var temp = -1
+        if symbol.kind == .FUNCTION_CONSTRUCTOR {
+          if value.kind == .SUPER { _get(0) } else { _number(0) }
+        }
+        if symbol.kind == .FUNCTION_INSTANCE {
+          if value.kind != .DOT && value.kind != .SUPER {
+            _error(node, "method call requires a receiver")
+            _number(0)
+            return
+          }
+          if value.kind == .SUPER { _get(0) } else { _expression(value.dotTarget) }
+          virtual = value.kind == .DOT && _heap(value.dotTarget.resolvedType) && value.dotTarget.kind != .SUPER
+          if virtual {
+            _host("nonnull(a0)", 1)
+            temp = _body.arity + _body.locals++
+              _op(WasmOpcode.LOCAL_TEE)
+            _body.code.uint(temp)
+          }
+        }
+        var argumentIndex = 0
+        for arg = value.nextSibling; arg != null; arg = arg.nextSibling {
+          _expression(arg)
+          _coerce(arg.resolvedType, symbol.asFunctionSymbol.arguments[argumentIndex++].resolvedType)
+        }
+        if virtual {
+          _get(temp)
+          _host("dispatch(a0," + _virtualRoot(symbol.asFunctionSymbol).id.toString + ")", 1)
+          _op(WasmOpcode.I32_TRUNC_F64_S)
+          _op(WasmOpcode.CALL_INDIRECT)
+          _relocate(functionIndex)
+          _body.code.uint(0)
+        } else {
+          _call(functionIndex)
+        }
+        if symbol.kind != .FUNCTION_CONSTRUCTOR { _coerce(symbol.resolvedType.returnType, node.resolvedType) }
+        return
+      }
+      var args List<string> = []
+      var count = 0
+      var target = ""
+      var construct = symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR || value.kind == .DOT && value.asString == "new"
+      if symbol != null && symbol.isImported && symbol.kind != .FUNCTION_INSTANCE {
+        target = "root." + _fullName(construct ? symbol.parent : symbol)
+      } else if value.kind == .DOT {
+        _expression(value.dotTarget)
+        target = _decode("a0", value.dotTarget.resolvedType)
+        count++
+          if !construct { target += "[" + _quote(symbol != null ? _externalName(symbol) : value.asString) + "]" }
+      } else {
+        _expression(value)
+        target = "read(a0)"
+        count++
+        }
+      for arg = value.nextSibling; arg != null; arg = arg.nextSibling {
+        _expression(arg)
+        args.append(_decode("a" + count++.toString, arg.resolvedType))
+      }
+      _host(_encode((construct ? "(" + target + ").new" : target) + (symbol != null && symbol.isGetter ? "" : "(" + ", ".join(args) + ")"), node.resolvedType), count)
+    }
+
+    def _module WasmBytes {
+      var result = WasmBytes.new
+      result.bytes = [0,97,115,109,1,0,0,0]
+      var arities List<int> = []
+      arities.append(_importArities)
+      for body in _bodies { arities.append(body.arity) }
+      var types = WasmBytes.new
+      types.uint(arities.count)
+      for arity in arities {
+        types.byte(96)
+        types.uint(arity)
+        for i in 0..arity { types.byte(124) }
+        types.uint(1)
+        types.byte(124)
+      }
+      result.section(1, types)
+      var imports = WasmBytes.new
+      imports.uint(_imports.count)
+      for i in 0.._imports.count {
+        imports.name("host")
+        imports.name("f" + i.toString)
+        imports.byte(0)
+        imports.uint(i)
+      }
+      result.section(2, imports)
+      var functions = WasmBytes.new
+      functions.uint(_bodies.count)
+      for i in 0.._bodies.count { functions.uint(_imports.count + i) }
+      result.section(3, functions)
+      var table = WasmBytes.new
+      table.bytes = [1,112,0]
+      table.uint(_functions.count)
+      result.section(4, table)
+      var memory = WasmBytes.new
+      memory.bytes = [1,0,1]
+      result.section(5, memory)
+      var globals = WasmBytes.new
+      globals.uint(_globals.count)
+      for variable in _globals { globals.bytes.append([124,1,68,0,0,0,0,0,0,0,0,11]) }
+      result.section(6, globals)
+      var exports = WasmBytes.new
+      exports.uint(1 + _bodies.count + _globals.count)
+      exports.name("memory")
+      exports.byte(2)
+      exports.uint(0)
+      for i in 0.._bodies.count {
+        exports.name("f" + i.toString)
+        exports.byte(0)
+        exports.uint(_imports.count + i)
+      }
+      for i in 0.._globals.count {
+        exports.name("g" + i.toString)
+        exports.byte(3)
+        exports.uint(i)
+      }
+      result.section(7, exports)
+      var elements = WasmBytes.new
+      elements.bytes = [1,0,65,0,11]
+      elements.uint(_functions.count)
+      for i in 0.._functions.count { elements.uint(_imports.count + i) }
+      result.section(9, elements)
+      var code = WasmBytes.new
+      code.uint(_bodies.count)
+      for body in _bodies {
+        for offset in body.relocations {
+          var index = 0
+          for i in 0..4 { index |= (body.code.bytes[offset + i] & 127) << (i * 7) }
+          index += _imports.count
+          for i in 0..4 { body.code.bytes[offset + i] = ((index >>> (i * 7)) & 127) | 128 }
+          body.code.bytes[offset + 4] = index >>> 28
+        }
+        var function = WasmBytes.new
+        function.uint(body.locals == 0 ? 0 : 1)
+        if body.locals != 0 {
+          function.uint(body.locals)
+          function.byte(124)
+        }
+        function.append(body.code)
+        code.uint(function.bytes.count)
+        code.append(function)
+      }
+      result.section(10, code)
+      return result
+    }
+
+    def _jsArgs(function FunctionSymbol, first int) string {
+      var args List<string> = []
+      for i in 0..function.arguments.count { args.append(_encode("a[" + i.toString + "]", function.arguments[i].resolvedType)) }
+      return (first >= 0 ? "p" + (args.isEmpty ? "" : ",") : "") + ",".join(args)
+    }
+
+    def _emitExport(function FunctionSymbol) {
+      var value = "invoke(" + _functionIndices[function.id].toString + ", [" + _jsArgs(function, -1) + "])"
+      _emit("publish(" + _quote(_fullName(function)) + ", () dynamic => {\nvar a = dynamic.arguments\nreturn boundary(=> " + _decode(value, function.resolvedType.returnType) + ")\n})\n")
+    }
+
+    def _virtualRoot(function FunctionSymbol) FunctionSymbol {
+      while function.overridden != null { function = function.overridden }
+      return function
+    }
+
+    def _findMethods(object ObjectSymbol, methods IntMap<int>) {
+      if object.baseClass != null { _findMethods(object.baseClass, methods) }
+      for function in object.functions {
+        if function.kind == .FUNCTION_INSTANCE && function.id in _functionIndices { methods[_virtualRoot(function).id] = _functionIndices[function.id] }
+      }
+    }
+
+    def _emitClass(object ObjectSymbol) {
+      var id = _classIndices[object.id]
+      # Scope each prototype's captured constructor and arguments independently.
+      _emit("(=> {\nvar C dynamic = () dynamic => { throw dynamic.Error.new(\"No exported constructor\") }\n")
+      for function in object.functions {
+        if function.kind == .FUNCTION_CONSTRUCTOR && function.id in _functionIndices {
+          _emit("C = () dynamic => {\nvar a = dynamic.arguments\nvar p dynamic = 0\nreturn boundary(=> wrap(invoke(" + _functionIndices[function.id].toString + ", [" + _jsArgs(function, 0) + "])))\n}\n")
+          break
+        }
+      }
+      if object.baseClass != null && object.baseClass.id in _classIndices {
+        _emit("C.prototype = dynamic.Object.create(layouts[" + _classIndices[object.baseClass.id].toString + "].proto)\n")
+      }
+      _emit("dynamic.Object.defineProperty(C.prototype, \"constructor\", {\"value\": C, \"writable\": true, \"configurable\": true})\n")
+      _emit("layouts[" + id.toString + "].proto = C.prototype\n")
+      for field in _fields[object.id] {
+        _emit("dynamic.Object.defineProperty(C.prototype, " + _quote(_externalName(field)) + ", {\n\"get\": () dynamic => {\nvar p = unwrap(dynamic.this)\nreturn " + _decode("load(p + " + _offsets[field.id].toString + ")", field.resolvedType) + "\n},\n\"set\": (v dynamic) => { store(unwrap(dynamic.this) + " + _offsets[field.id].toString + ", " + _encode("v", field.resolvedType) + ") }\n})\n")
+      }
+      for function in object.functions {
+        if function.kind == .FUNCTION_INSTANCE && function.id in _functionIndices {
+          var value = "invoke(" + _functionIndices[function.id].toString + ", [" + _jsArgs(function, 0) + "])"
+          _emit("C.prototype[" + _quote(_externalName(function)) + "] = () dynamic => {\nvar p = unwrap(dynamic.this)\nvar a = dynamic.arguments\nreturn boundary(=> " + _decode(value, function.resolvedType.returnType) + ")\n}\n")
+        }
+      }
+      if object.isExported { _emit("publish(" + _quote(_fullName(object)) + ", C)\n") }
+      _emit("})()\n")
+    }
+  }
+}
