@@ -14,6 +14,35 @@ namespace Skew {
     over createEmitter(context PassContext) Emitter { return WebAssemblyEmitter.new(context) }
   }
 
+  enum PassKind {
+    WASM_RECEIVERS
+  }
+
+  class WebAssemblyReceiverPass : Pass {
+    over kind PassKind { return .WASM_RECEIVERS }
+
+    over run(context PassContext) { _object(context.global) }
+
+    def _object(object ObjectSymbol) {
+      for child in object.objects { _object(child) }
+      for function in object.functions {
+        if function.this != null { _node(function.block, function.this) }
+      }
+    }
+
+    def _node(node Node, receiver VariableSymbol) {
+      if node == null || node.kind == .LAMBDA { return }
+      if node.kind == .NAME && node.symbol == null && node.asString == "this" {
+        # Bind the dynamic receiver before globalization and inlining can move
+        # this body. Native objects are recovered from the same heap pointer as
+        # typed self, preserving their identity through intermediate classes.
+        node.become(Node.createCast(Node.createSymbolReference(receiver), Node.createType(.DYNAMIC)).withType(.DYNAMIC).withRange(node.range))
+        return
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _node(child, receiver) }
+    }
+  }
+
   namespace WasmOpcode {
     const UNREACHABLE = 0
     const BLOCK = 2

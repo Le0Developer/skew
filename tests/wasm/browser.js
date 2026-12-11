@@ -7,6 +7,9 @@
   check(element instanceof HTMLElement, 'native HTMLElement identity');
   check(element instanceof WasmElement, 'Skew base identity');
   check(element instanceof WasmChildElement, 'Skew derived identity');
+  check(window.constructedElement === element, 'constructor dynamic receiver');
+  check(element.receiver() === element && element.forwardedReceiver() === element, 'method dynamic receiver');
+  check(element.shadowRoot === null, 'closed shadow root attached');
   check(element.extra === 3 && element.connectedCount === 0, 'constructor fields');
   check(element.readTag() === tag.toUpperCase(), 'native DOM getter');
   document.body.appendChild(element);
@@ -15,6 +18,7 @@
   check(element.disconnectedCount === 1, 'disconnectedCallback');
   const direct = new WasmChildElement();
   check(direct instanceof HTMLElement && direct.extra === 3, 'direct construction');
+  check(window.constructedElement === direct && direct.receiver() === direct, 'direct constructor receiver');
   document.body.dataset.result = 'passed';
   document.body.textContent = 'WASM custom element tests passed';
 })();

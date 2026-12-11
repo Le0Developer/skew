@@ -7,8 +7,24 @@ class NativeElement {
   def new
 }
 
+class ElementOwner {
+  def new(element dynamic) {
+    element.attachShadow({"mode": "closed"})
+    dynamic.constructedElement = element
+  }
+}
+
+class MiddleElement : NativeElement {
+  def new {
+    super
+    ElementOwner.new(dynamic.this)
+  }
+  def privateReceiver dynamic { return dynamic.this }
+  def ownerReceiver dynamic { return privateReceiver }
+}
+
 @export
-class WasmElement : NativeElement {
+class WasmElement : MiddleElement {
   var connectedCount = 0
   var disconnectedCount = 0
   def new { super }
@@ -18,6 +34,8 @@ class WasmElement : NativeElement {
   }
   def disconnectedCallback { disconnectedCount++ }
   def readTag string { return tagName }
+  def receiver dynamic { return dynamic.this }
+  def forwardedReceiver dynamic { return ownerReceiver }
 }
 
 @export
