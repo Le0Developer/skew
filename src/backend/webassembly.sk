@@ -139,6 +139,7 @@ namespace Skew {
     const _context PassContext
     const _hostBindings StringMap<string> = {}
     const _assignedHostBindings StringMap<int> = {}
+    const _hostTypeBindings StringMap<int> = {}
     const _imports List<string> = []
     const _importArities List<int> = []
     const _functions List<FunctionSymbol> = []
@@ -312,7 +313,10 @@ namespace Skew {
       var receiver = "__wasmThis"
       while receiver in _hostBindings { receiver += "_" }
       _emit("@entry\ndef wasmMain {\n")
-      _emit("exported = dynamic.typeof(dynamic.module) == \"object\" && !!dynamic.module.exports ? dynamic.module.exports : (!!" + receiver + " ? " + receiver + " : root)\n")
+      # The enclosing receiver is module.exports in CommonJS and may be a
+      # private bundler object. Explicit module.exports detection makes bundlers
+      # infer a CommonJS entry even when the application is a classic script.
+      _emit("exported = !!" + receiver + " ? " + receiver + " : root\n")
       _emit("var imports List<dynamic> = [\n" + ",\n".join(_imports) + "\n]\n")
       _emit("var host dynamic = {}\n")
       if _usesExceptions {
@@ -394,9 +398,13 @@ namespace Skew {
         var parameter = "__wasmValue"
         while parameter == name { parameter += "_" }
         bindings += "@import\n@rename(" + _quote(name) + ")\nvar " + alias + "Raw dynamic\n"
-        bindings += "var " + alias + " = dynamic.Object.defineProperty({}, \"value\", {\"get\": () dynamic => { return " + alias + "Raw }"
+        bindings += "var " + alias + " = dynamic.Object.defineProperties({}, {\"value\": {\"get\": () dynamic => { return " + alias + "Raw }"
         if name in _assignedHostBindings {
           bindings += ", \"set\": (" + parameter + " dynamic) => { " + alias + "Raw = " + parameter + " }"
+        }
+        bindings += "}"
+        if name in _hostTypeBindings {
+          bindings += ", \"type\": {\"get\": () dynamic => { return dynamic.typeof(" + alias + "Raw) }}"
         }
         bindings += "})\n"
       }
@@ -896,6 +904,7 @@ namespace Skew {
           _condition(node.unaryValue)
           _op(WasmOpcode.I32_EQZ)
           _op(WasmOpcode.F64_CONVERT_I32_S)
+          _coerce(_context.cache.boolType, node.resolvedType)
         }
         case .COMPLEMENT {
           _expression(node.unaryValue)
@@ -1035,6 +1044,13 @@ namespace Skew {
       var symbol = node.symbol != null ? node.symbol : value.symbol
       if symbol == null && value.kind == .NAME && (value.asString == "typeof" || value.asString == "void") && node.childCount == 2 {
         var arg = value.nextSibling
+        # typeof an unbound name is safe; evaluating that name first is not.
+        if value.asString == "typeof" && arg.kind == .NAME && arg.symbol == null && arg.asString != "dynamic" && arg.asString != "void" && arg.asString != "undefined" && arg.asString != "this" && arg.asString != "exports" && arg.asString != "module" && arg.asString != "require" {
+          _binding(arg.asString)
+          _hostTypeBindings[arg.asString] = 0
+          _host("hold(" + _hostBindings[arg.asString] + ".type)", 0)
+          return
+        }
         _expression(arg)
         _host("hold(dynamic." + value.asString + "(" + _decode("a0", arg.resolvedType) + "))", 1)
         return
@@ -1098,6 +1114,7 @@ namespace Skew {
       var args List<string> = []
       var count = 0
       var target = ""
+      var indexed = value.kind == .INDEX
       var construct = symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR || value.kind == .DOT && value.asString == "new"
       if symbol != null && symbol.isImported && symbol.kind != .FUNCTION_INSTANCE {
         target = _importName(construct ? symbol.parent : symbol)
@@ -1106,6 +1123,17 @@ namespace Skew {
         target = _decode("a0", value.dotTarget.resolvedType)
         count++
         if !construct && !(symbol != null && symbol.parent.kind.isObject && symbol.parent.asObjectSymbol.isLambdaInterface) { target += "[" + _quote(symbol != null ? _externalName(symbol) : value.asString) + "]" }
+      } else if indexed {
+        # Load the property before arguments run and retain its receiver.
+        _expression(value.indexLeft)
+        var receiver = _body.arity + _body.locals++
+        _op(WasmOpcode.LOCAL_TEE)
+        _body.code.uint(receiver)
+        _expression(value.indexRight)
+        _host("hold(" + _decode("a0", value.indexLeft.resolvedType) + "[" + _decode("a1", value.indexRight.resolvedType) + "])", 2)
+        _get(receiver)
+        target = "root.Reflect.apply(read(a0), " + _decode("a1", value.indexLeft.resolvedType) + ", ["
+        count = 2
       } else {
         _expression(value)
         target = "read(a0)"
@@ -1115,7 +1143,8 @@ namespace Skew {
         _expression(arg)
         args.append(_decode("a" + count++.toString, arg.resolvedType))
       }
-      _host(_encode((construct ? "(" + target + ").new" : target) + "(" + ", ".join(args) + ")", node.resolvedType), count)
+      var call = indexed ? target + ", ".join(args) + "])" : (construct ? "(" + target + ").new" : target) + "(" + ", ".join(args) + ")"
+      _host(_encode(call, node.resolvedType), count)
     }
 
     def _module WasmBytes {
