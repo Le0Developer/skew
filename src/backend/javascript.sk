@@ -1386,6 +1386,39 @@ namespace Skew {
       }
     }
 
+    # WASM always supplies exactly the declared import arguments. For those
+    # callbacks, forwarding unchanged arguments to a static helper needs no
+    # extra JS function. Leave dynamic receivers and argument adapters intact.
+    def _forwardedImport(node Node) FunctionSymbol {
+      if !_options.jsSimplifyForwardingLambdas || node.parent == null { return null }
+      var parent = node.parent
+      if parent.kind != .INITIALIZER_LIST && parent.kind != .VARIABLE { return null }
+      var function = node.symbol.asFunctionSymbol
+      var block = function.block
+      if !block.hasOneChild || block.firstChild.kind != .RETURN { return null }
+      var call = block.firstChild.returnValue
+      if call == null || call.kind != .CALL || call.symbol == null { return null }
+      var target = call.symbol.forwarded
+      if target.kind != .FUNCTION_GLOBAL || target.isImported { return null }
+      var helper = target.asFunctionSymbol
+      if helper.arguments.count != function.arguments.count || call.childCount != function.arguments.count + 1 || _readsDynamicReceiver(helper.block) { return null }
+      var argument = call.callValue.nextSibling
+      for parameter in function.arguments {
+        if argument.kind != .NAME || argument.symbol != parameter { return null }
+        argument = argument.nextSibling
+      }
+      return helper
+    }
+
+    def _readsDynamicReceiver(node Node) bool {
+      if node == null { return false }
+      if node.kind == .NAME && node.symbol == null && (node.asString == "this" || node.asString == "arguments") { return true }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _readsDynamicReceiver(child) { return true }
+      }
+      return false
+    }
+
     # Calling a function in an expression that starts with something like "function(){}()"
     # must be wrapped in parentheses to avoid looking like a function statement
     def _lambdaMayNeedParentheses(node Node) bool {
@@ -1681,11 +1714,15 @@ namespace Skew {
         }
 
         case .LAMBDA {
-          var symbol = node.symbol.asFunctionSymbol
-          _emit("function(")
-          _emitArgumentList(symbol.arguments)
-          _emit(")")
-          _emitBlock(symbol.block, .AFTER_PARENTHESIS, .MUST_KEEP_BRACES)
+          var forwarded = _forwardedImport(node)
+          if forwarded != null { _emit(_fullName(forwarded)) }
+          else {
+            var symbol = node.symbol.asFunctionSymbol
+            _emit("function(")
+            _emitArgumentList(symbol.arguments)
+            _emit(")")
+            _emitBlock(symbol.block, .AFTER_PARENTHESIS, .MUST_KEEP_BRACES)
+          }
         }
 
         case .COMPLEMENT, .NEGATIVE, .NOT, .POSITIVE, .POSTFIX_DECREMENT, .POSTFIX_INCREMENT, .PREFIX_DECREMENT, .PREFIX_INCREMENT {

@@ -1,6 +1,6 @@
 namespace Skew {
-  # The first ABI uses f64 slots for values, including exact 32-bit addresses and
-  # foreign handles. Object fields live in linear memory, never in JS objects.
+  # Resolved types determine the WASM ABI: doubles use f64; integers, booleans,
+  # heap addresses, and foreign handles use i32.
   class WebAssemblyTarget : CompilerTarget {
     over name string { return "WebAssembly with JavaScript glue" }
     over extension string { return "wasm.js" }
@@ -65,10 +65,19 @@ namespace Skew {
     const LOCAL_TEE = 34
     const GLOBAL_GET = 35
     const GLOBAL_SET = 36
+    const I32_LOAD = 40
     const F64_LOAD = 43
+    const I32_STORE = 54
     const F64_STORE = 57
     const I32_CONST = 65
+    const F64_CONST = 68
     const I32_EQZ = 69
+    const I32_EQ = 70
+    const I32_NE = 71
+    const I32_LT_S = 72
+    const I32_GT_S = 74
+    const I32_LE_S = 76
+    const I32_GE_S = 78
     const F64_EQ = 97
     const F64_NE = 98
     const F64_LT = 99
@@ -78,6 +87,8 @@ namespace Skew {
     const I32_ADD = 106
     const I32_SUB = 107
     const I32_MUL = 108
+    const I32_DIV_S = 109
+    const I32_REM_S = 111
     const I32_AND = 113
     const I32_OR = 114
     const I32_XOR = 115
@@ -89,14 +100,40 @@ namespace Skew {
     const F64_SUB = 161
     const F64_MUL = 162
     const F64_DIV = 163
-    const I32_TRUNC_F64_S = 170
-    const I32_TRUNC_F64_U = 171
     const F64_CONVERT_I32_S = 183
   }
 
   class WasmBytes {
     var bytes List<int> = []
     def byte(value int) { bytes.append(value & 255) }
+
+    def word(value int) { for i in 0..4 { byte(value >>> (i * 8)) } }
+
+    def float64(value double) {
+      var negative = value < 0 || value == 0 && 1 / value < 0
+      var magnitude = Math.abs(value)
+      var exponent = 0
+      var fraction = 0.0
+      if value.isNaN { exponent = 2047
+        fraction = 1 }
+      else if !value.isFinite { exponent = 2047 }
+      else if magnitude != 0 {
+        var power = Math.clamp(Math.floor(Math.log(magnitude) / Math.log(2.0)) as int, -1022, 1023)
+        var normalized = magnitude / Math.pow(2.0, power)
+        while normalized < 1 && power > -1022 { normalized *= 2
+          power-- }
+        while normalized >= 2 && power < 1023 { normalized /= 2
+          power++ }
+        exponent = normalized < 1 ? 0 : power + 1023
+        fraction = (exponent == 0 ? normalized : normalized - 1) * 4503599627370496.0
+      }
+      var middle = Math.floor(fraction / 65536.0)
+      var upper = Math.floor(fraction / 4294967296.0)
+      var low = ((fraction - middle * 65536.0) as int) | (((middle - upper * 65536.0) as int) << 16)
+      var high = (upper as int) | (exponent << 20) | (negative ? 1 << 31 : 0)
+      word(low)
+      word(high)
+    }
 
     def uint(value int) {
       while value >= 128 {
@@ -154,8 +191,10 @@ namespace Skew {
   class WasmBody {
     const code = WasmBytes.new
     const relocations List<int> = []
-    var locals = 0
-    var arity = 0
+    const locals List<int> = []
+    var parameters List<int> = []
+    var result = 127
+    def arity int { return parameters.count }
   }
 
   class WasmFinally {
@@ -170,7 +209,11 @@ namespace Skew {
     const _assignedHostBindings StringMap<int> = {}
     const _hostTypeBindings StringMap<int> = {}
     const _imports List<string> = []
-    const _importArities List<int> = []
+    const _importIndices StringMap<int> = {}
+    const _importParameters List<List<int>> = []
+    const _importResults List<int> = []
+    var _stack List<int> = []
+    var _blockStacks List<List<int>> = []
     const _functions List<FunctionSymbol> = []
     const _functionIndices IntMap<int> = {}
     const _globals List<VariableSymbol> = []
@@ -178,12 +221,15 @@ namespace Skew {
     const _classes List<ObjectSymbol> = []
     const _classIndices IntMap<int> = {}
     const _fields IntMap<List<VariableSymbol>> = {}
+    const _bridgeClasses IntMap<int> = {}
+    const _bridgeTypes IntMap<int> = {}
+    var _heapStart = 8
     const _offsets IntMap<int> = {}
+    const _sizes IntMap<int> = {}
     const _bodies List<WasmBody> = []
     var _body WasmBody = null
     var _locals IntMap<int> = {}
     var _function FunctionSymbol = null
-    var _scratch = 0
     var _depth = 0
     var _breakDepth = -1
     var _continueDepth = -1
@@ -197,6 +243,7 @@ namespace Skew {
     }
 
     def _foreign(type Type) bool {
+      if type != null && type.isWrapped { return _foreign(_context.cache.unwrappedType(type)) }
       if type == null || type == _context.cache.intType || type == _context.cache.doubleType || type == _context.cache.boolType || type.isEnumOrFlags { return false }
       if type.symbol != null && type.symbol.kind == .OBJECT_INTERFACE && type.symbol.asObjectSymbol.isLambdaInterface { return false }
       return type == .DYNAMIC || type.isParameter || type == _context.cache.stringType ||
@@ -209,9 +256,12 @@ namespace Skew {
 
     def _decode(value string, type Type) string {
       if type == null { return "discard(" + value + ")" }
-      if type == _context.cache.boolType { return "!!" + value }
+      if _context.cache.isEquivalentToBool(type) { return "!!" + value }
       if _foreign(type) { return "read(" + value + ")" }
-      if _heap(type) { return "wrap(" + value + ")" }
+      if _heap(type) {
+        _bridgeType(type)
+        return "wrap(" + value + ")"
+      }
       return value
     }
 
@@ -220,51 +270,162 @@ namespace Skew {
       if type.kind == .LAMBDA { return "functionPointer(" + value + ")" }
       if _foreign(type) { return "hold(" + value + ")" }
       if _heap(type) { return "unwrap(" + value + ")" }
-      if type == _context.cache.boolType { return "booleanNumber(" + value + ")" }
-      if _context.cache.isInteger(type) { return "intNumber(" + value + ")" }
+      if _context.cache.isEquivalentToBool(type) { return "booleanNumber(" + value + ")" }
+      if _context.cache.isEquivalentToInt(type) { return "intNumber(" + value + ")" }
       return "number(" + value + ")"
+    }
+
+    def _wasmType(type Type) int { return type != null && _context.cache.isEquivalentToDouble(type) ? 124 : 127 }
+
+    def _parameters(function FunctionSymbol) List<int> {
+      var types List<int> = []
+      if function.kind == .FUNCTION_CONSTRUCTOR || function.kind == .FUNCTION_INSTANCE { types.append(127) }
+      for argument in function.arguments { types.append(_wasmType(argument.resolvedType)) }
+      return types
+    }
+
+    def _result(function FunctionSymbol) int {
+      return function.kind == .FUNCTION_CONSTRUCTOR ? 127 : _wasmType(function.resolvedType.returnType)
+    }
+
+    def _local(type int) int {
+      var index = _body.arity + _body.locals.count
+      _body.locals.append(type)
+      return index
+    }
+
+    def _localType(index int) int { return index < _body.arity ? _body.parameters[index] : _body.locals[index - _body.arity] }
+
+    def _popTypes(count int) List<int> {
+      var types List<int> = []
+      for i in 0..count { types.prepend(_stack.takeLast) }
+      return types
     }
 
     def _coerce(from Type, to Type) {
       if from == to || _foreign(from) && _foreign(to) || _heap(from) && _heap(to) { return }
-      if _foreign(from) || _foreign(to) || _heap(from) || _heap(to) { _host(_encode(_decode("a0", from), to), 1) }
+      if _foreign(from) || _foreign(to) || _heap(from) || _heap(to) {
+        _host(_encode(_decode("a0", from), to), 1, _wasmType(to))
+      } else if to != null && _context.cache.isEquivalentToBool(to) && _wasmType(from) == 127 {
+        _op(WasmOpcode.I32_EQZ)
+        _op(WasmOpcode.I32_EQZ)
+      } else if _wasmType(from) != _wasmType(to) {
+        if _wasmType(to) == 124 { _op(WasmOpcode.F64_CONVERT_I32_S) }
+        else { _host(to == _context.cache.boolType ? "booleanNumber(a0)" : "intNumber(a0)", 1) }
+      }
     }
 
-    def _host(expression string, arity int) {
+    def _host(expression string, arity int) { _host(expression, arity, 127) }
+
+    def _host(expression string, arity int, result int) {
+      # Evaluate operands normally, but constants need no trip through JS.
+      if expression == "booleanNumber(true)" || expression == "booleanNumber(false)" {
+        for i in 0..arity { _op(WasmOpcode.DROP) }
+        if result == 124 { _double(expression == "booleanNumber(true)" ? 1 : 0) }
+        else { _number(expression == "booleanNumber(true)" ? 1 : 0) }
+        return
+      }
+      _import(expression, _popTypes(arity), result)
+    }
+
+    def _import(expression string, parameters List<int>, result int) {
       var args List<string> = []
-      for i in 0..arity { args.append("a" + i.toString + " dynamic") }
+      var signature = result.toString
+      for i in 0..parameters.count {
+        args.append("a" + i.toString + " dynamic")
+        signature += "," + parameters[i].toString
+      }
+      var key = signature + ":" + expression
+      var index = _importIndices.get(key, -1)
+      if index < 0 {
+        index = _imports.count
+        _importIndices[key] = index
+        _imports.append("(" + ", ".join(args) + ") dynamic => { return " + expression + " }")
+        _importParameters.append(parameters)
+        _importResults.append(result)
+      }
       _op(WasmOpcode.CALL)
-      _body.code.uint(_imports.count)
-      _imports.append("(" + ", ".join(args) + ") dynamic => { return " + expression + " }")
-      _importArities.append(arity)
+      _body.code.uint(index)
+      _stack.append(result)
     }
 
-    def _hostExtern(expression string) {
-      _op(WasmOpcode.CALL)
-      _body.code.uint(_imports.count)
-      _imports.append("(a0 dynamic) dynamic => { return " + expression + " }")
-      _importArities.append(-1) # One externref argument instead of f64.
-    }
+    def _hostExtern(expression string) { _import(expression, _popTypes(1), 127) }
 
-    def _op(opcode int) { _body.code.byte(opcode) }
+    # Track operand types while emitting so host imports get exact signatures.
+    def _op(opcode int) {
+      if opcode == WasmOpcode.IF || opcode == WasmOpcode.BLOCK || opcode == WasmOpcode.LOOP || opcode == WasmOpcode.TRY {
+        if opcode == WasmOpcode.IF { _popTypes(1) }
+        _blockStacks.append(_stack.clone)
+      } else if opcode == WasmOpcode.ELSE || opcode == WasmOpcode.CATCH || opcode == WasmOpcode.CATCH_ALL {
+        _stack = _blockStacks.last.clone
+        if opcode == WasmOpcode.CATCH { _stack.append(111) }
+      } else if opcode == WasmOpcode.END {
+        if !_blockStacks.isEmpty { _blockStacks.removeLast }
+      } else if opcode == WasmOpcode.DROP || opcode == WasmOpcode.RETURN || opcode == WasmOpcode.GLOBAL_SET || opcode == WasmOpcode.BR_IF {
+        _popTypes(1)
+      } else if opcode == WasmOpcode.I32_LOAD || opcode == WasmOpcode.F64_LOAD {
+        _popTypes(1)
+        _stack.append(opcode == WasmOpcode.I32_LOAD ? 127 : 124)
+      } else if opcode == WasmOpcode.I32_STORE || opcode == WasmOpcode.F64_STORE {
+        _popTypes(2)
+      } else if opcode == WasmOpcode.I32_EQZ {
+        _popTypes(1)
+        _stack.append(127)
+      } else if opcode == WasmOpcode.F64_NEG || opcode == WasmOpcode.F64_CONVERT_I32_S {
+        _popTypes(1)
+        _stack.append(124)
+      } else if opcode >= WasmOpcode.I32_EQ && opcode <= WasmOpcode.I32_GE_S || opcode >= WasmOpcode.F64_EQ && opcode <= WasmOpcode.F64_GE || opcode >= WasmOpcode.I32_ADD && opcode <= WasmOpcode.I32_SHR_U || opcode >= WasmOpcode.F64_ADD && opcode <= WasmOpcode.F64_DIV {
+        _popTypes(2)
+        _stack.append(opcode >= WasmOpcode.F64_ADD ? 124 : 127)
+      }
+      _body.code.byte(opcode)
+    }
 
     def _number(value int) {
       _op(WasmOpcode.I32_CONST)
       _body.code.sint(value)
-      _op(WasmOpcode.F64_CONVERT_I32_S)
+      _stack.append(127)
+    }
+
+    def _double(value double) {
+      _op(WasmOpcode.F64_CONST)
+      _body.code.float64(value)
+      _stack.append(124)
+    }
+
+    def _zero(type Type) {
+      if _wasmType(type) == 124 { _double(0) } else { _number(0) }
+    }
+
+    def _loadField(symbol Symbol) {
+      var type = _wasmType(symbol.resolvedType)
+      _op(type == 124 ? WasmOpcode.F64_LOAD : WasmOpcode.I32_LOAD)
+      _body.code.uint(type == 124 ? 3 : 2)
+      _body.code.uint(_offsets[symbol.id])
+    }
+
+    def _storeField(symbol Symbol) {
+      var type = _wasmType(symbol.resolvedType)
+      _op(type == 124 ? WasmOpcode.F64_STORE : WasmOpcode.I32_STORE)
+      _body.code.uint(type == 124 ? 3 : 2)
+      _body.code.uint(_offsets[symbol.id])
     }
 
     def _get(index int) {
       _op(WasmOpcode.LOCAL_GET)
       _body.code.uint(index)
+      _stack.append(_localType(index))
     }
 
     def _set(index int) {
+      _popTypes(1)
       _op(WasmOpcode.LOCAL_SET)
       _body.code.uint(index)
     }
 
     def _call(index int) {
+      _popTypes(_parameters(_functions[index]).count)
+      _stack.append(_result(_functions[index]))
       _op(WasmOpcode.CALL)
       _relocate(index)
     }
@@ -292,12 +453,17 @@ namespace Skew {
           _classIndices[object.id] = _classes.count
           _classes.append(object)
           var fields List<VariableSymbol> = object.baseClass != null ? _fields.get(object.baseClass.id, []).clone : []
+          var size = object.baseClass != null ? _sizes.get(object.baseClass.id, 8) : 8
           for variable in object.variables {
             if variable.kind == .VARIABLE_INSTANCE {
-              _offsets[variable.id] = 8 + fields.count * 8
+              var alignment = _wasmType(variable.resolvedType) == 124 ? 8 : 4
+              size = (size + alignment - 1) / alignment * alignment
+              _offsets[variable.id] = size
+              size += alignment
               fields.append(variable)
             }
           }
+          _sizes[object.id] = (size + 7) / 8 * 8
           _fields[object.id] = fields
         }
         for variable in object.variables {
@@ -324,7 +490,7 @@ namespace Skew {
       }
       for function in _functions { _compileFunction(function) }
       # Initialization runs after instantiation so imports can access memory.
-      _begin(0)
+      _begin([], 127)
       for variable in _globals {
         if variable.value != null {
           _expression(variable.value)
@@ -346,7 +512,23 @@ namespace Skew {
       # private bundler object. Explicit module.exports detection makes bundlers
       # infer a CommonJS entry even when the application is a classic script.
       _emit("exported = !!" + receiver + " ? " + receiver + " : root\n")
-      _emit("var imports List<dynamic> = [\n" + ",\n".join(_imports) + "\n]\n")
+      # Distinct WASM signatures may still use the same JS callback.
+      var callbackCounts StringMap<int> = {}
+      for callback in _imports { callbackCounts[callback] = callbackCounts.get(callback, 0) + 1 }
+      var sharedCallbacks StringMap<string> = {}
+      var callbacks List<string> = []
+      for callback in _imports {
+        if callbackCounts[callback] > 1 {
+          var name = sharedCallbacks.get(callback, null)
+          if name == null {
+            name = "__wasmImport" + sharedCallbacks.count.toString
+            sharedCallbacks[callback] = name
+            _emit("var " + name + " = " + callback + "\n")
+          }
+          callbacks.append(name)
+        } else { callbacks.append(callback) }
+      }
+      _emit("var imports List<dynamic> = [\n" + ",\n".join(callbacks) + "\n]\n")
       _emit("var host dynamic = {}\n")
       if _usesExceptions {
         _emit("if dynamic.typeof(dynamic.WebAssembly.Tag) != \"function\" || dynamic.typeof(dynamic.WebAssembly.Exception) != \"function\" { throw dynamic.Error.new(\"Skew WASM try/catch requires WebAssembly exception handling\") }\n")
@@ -356,29 +538,9 @@ namespace Skew {
       _emit("var bytes = decode64(" + _quote(binary.base64) + ")\n")
       _emit("instance = dynamic.WebAssembly.Instance.new(dynamic.WebAssembly.Module.new(bytes), {\"host\": host})\n")
       _emit("memory = instance.exports.memory\n")
-      _emit("layouts = [\n")
-      for object in _classes {
-        if object != _classes.first { _emit(",\n") }
-        var refs List<string> = []
-        var foreign List<string> = []
-        var names List<string> = []
-        for field in _fields[object.id] {
-          names.append(_quote(_externalName(field)))
-          if _heap(field.resolvedType) { refs.append(_offsets[field.id].toString) }
-          if _foreign(field.resolvedType) { foreign.append(_offsets[field.id].toString) }
-        }
-        var methods IntMap<int> = {}
-        _findMethods(object, methods)
-        var entries List<string> = []
-        for key in methods.keys { entries.append(_quote(key.toString) + ": " + methods[key].toString) }
-        var types List<string> = []
-        _collectTypes(object, types)
-        var native = _nativeBase(object)
-        _emit("{\"fields\": [" + ", ".join(names) + "], \"refs\": [" + ", ".join(refs) + "], \"foreign\": [" + ", ".join(foreign) + "], \"methods\": {" + ", ".join(entries) + "}, \"types\": [" + ", ".join(types) + "], \"call\": null, \"nativeFunction\": false, \"nativeBase\": " + (native != null ? _importName(native) : "null") + ", \"ctor\": null, \"proto\": null}")
-      }
-      if !_classes.isEmpty { _emit(",\n") }
-      _emit("{\"refs\": [], \"foreign\": [8], \"methods\": {}, \"types\": [], \"call\": null, \"nativeFunction\": true, \"proto\": null}\n]\n")
+      _emit("top = " + _heapStart.toString + "\n")
       _emit("nativeFunctionType = " + _classes.count.toString + "\n")
+      _prepareBridges
       for object in _classes { _emitClass(object) }
       for function in _functions {
         if function.isExported && function.kind == .FUNCTION_GLOBAL { _emitExport(function) }
@@ -421,6 +583,7 @@ namespace Skew {
         if name in _context.options.defines { options.defines[name] = _context.options.defines[name] }
       }
       options.jsHostThis = receiver
+      options.jsSimplifyForwardingLambdas = true
       var bindings = "@import\nvar " + receiver + " dynamic\n"
       for name in _hostBindings.keys {
         var alias = _hostBindings[name]
@@ -448,13 +611,15 @@ namespace Skew {
       _sources = result.outputs
     }
 
-    def _begin(arity int) {
+    def _begin(parameters List<int>, result int) {
       _body = WasmBody.new
-      _body.arity = arity
+      _body.parameters = parameters
+      _body.result = result
+      _stack = []
+      _blockStacks = []
       _bodies.append(_body)
       _locals = {}
-      _scratch = _body.arity + _body.locals++
-        _depth = 0
+      _depth = 0
       _breakDepth = -1
       _continueDepth = -1
       _finalizers = []
@@ -467,7 +632,7 @@ namespace Skew {
         return
       }
       if (node.kind == .VARIABLE || node.kind == .CATCH) && node.symbol != null {
-        _locals[node.symbol.id] = _body.arity + _body.locals++
+        _locals[node.symbol.id] = _local(_wasmType(node.symbol.resolvedType))
         }
       for child = node.firstChild; child != null; child = child.nextSibling { _collectLocals(child) }
     }
@@ -476,7 +641,7 @@ namespace Skew {
       _function = function
       var constructor = function.kind == .FUNCTION_CONSTRUCTOR
       var receiver = constructor || function.kind == .FUNCTION_INSTANCE
-      _begin(function.arguments.count + (receiver ? 1 : 0))
+      _begin(_parameters(function), _result(function))
       var index = receiver ? 1 : 0
       for argument in function.arguments { _locals[argument.id] = index++ }
       _collectLocals(function.block)
@@ -488,12 +653,12 @@ namespace Skew {
         # A zero receiver requests allocation; super() reuses the derived struct.
         _get(0)
         _number(0)
-        _op(WasmOpcode.F64_EQ)
+        _op(WasmOpcode.I32_EQ)
         _op(WasmOpcode.IF)
         _body.code.byte(64)
         _depth++
         _number(_classIndices.get(object.id, -1))
-        _number(8 + fields.count * 8)
+        _number(_sizes[object.id])
         _host("alloc(a0,a1)", 2)
         _set(0)
         _op(WasmOpcode.END)
@@ -515,17 +680,14 @@ namespace Skew {
         for field in fields {
           if field.parent == object && field.value != null {
             _get(0)
-            _op(WasmOpcode.I32_TRUNC_F64_U)
-            _expression(field.value)
+                _expression(field.value)
             _coerce(field.value.resolvedType, field.resolvedType)
-            _op(WasmOpcode.F64_STORE)
-            _body.code.uint(3)
-            _body.code.uint(_offsets[field.id])
+            _storeField(field)
           }
         }
       }
       for child = first; child != null; child = child.nextSibling { _statement(child) }
-      if constructor { _get(0) } else { _number(0) }
+      if constructor { _get(0) } else { _zero(function.resolvedType.returnType) }
       _op(WasmOpcode.END)
       _function = null
     }
@@ -542,7 +704,7 @@ namespace Skew {
             _expression(variable.value)
             _coerce(variable.value.resolvedType, variable.resolvedType)
           } else {
-            _number(0)
+            _zero(variable.resolvedType)
           }
           _set(_locals[variable.id])
         }
@@ -557,7 +719,7 @@ namespace Skew {
           } else if _function.kind == .FUNCTION_CONSTRUCTOR { _get(0) }
           else { _number(0) }
           if !_finalizers.isEmpty {
-            var value = _body.arity + _body.locals++
+            var value = _local(_result(_function))
             _set(value)
             _finalizeJump(0)
             _get(value)
@@ -644,8 +806,7 @@ namespace Skew {
     def _condition(node Node) {
       _expression(node)
       if _foreign(node.resolvedType) { _host("booleanNumber(read(a0))", 1) }
-      _number(0)
-      _op(WasmOpcode.F64_NE)
+      else if _wasmType(node.resolvedType) == 124 { _host("booleanNumber(a0)", 1) }
     }
 
     def _reference(node Node) {
@@ -657,6 +818,7 @@ namespace Skew {
       if symbol != null && symbol.id in _globalIndices {
         _op(WasmOpcode.GLOBAL_GET)
         _body.code.uint(_globalIndices[symbol.id])
+        _stack.append(_wasmType(symbol.resolvedType))
         _coerce(symbol.resolvedType, node.resolvedType)
         return
       }
@@ -668,10 +830,7 @@ namespace Skew {
         }
         _expression(node.dotTarget)
         _host("nonnull(a0)", 1)
-        _op(WasmOpcode.I32_TRUNC_F64_U)
-        _op(WasmOpcode.F64_LOAD)
-        _body.code.uint(3)
-        _body.code.uint(_offsets[symbol.id])
+        _loadField(symbol)
         _coerce(symbol.resolvedType, node.resolvedType)
         return
       }
@@ -715,14 +874,14 @@ namespace Skew {
         return
       }
       if node.kind == .NAME && symbol == null {
-        _host(_encode(_dynamicName(node.asString), node.resolvedType), 0)
+        _host(_encode(_dynamicName(node.asString), node.resolvedType), 0, _wasmType(node.resolvedType))
         return
       }
       if node.kind == .DOT && (symbol == null || !symbol.kind.isGlobalReference) {
         _expression(node.dotTarget)
-        _host(_encode(_decode("a0", node.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : node.asString) + "]", node.resolvedType), 1)
+        _host(_encode(_decode("a0", node.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : node.asString) + "]", node.resolvedType), 1, _wasmType(node.resolvedType))
       } else if symbol != null && symbol.isImported {
-        _host(_encode(_importName(symbol), node.resolvedType), 0)
+        _host(_encode(_importName(symbol), node.resolvedType), 0, _wasmType(node.resolvedType))
       } else {
         _error(node, "unsupported reference " + node.kind.toString + " " + (symbol != null ? symbol.name + " " + symbol.kind.toString : "<none>"))
         _number(0)
@@ -732,7 +891,7 @@ namespace Skew {
     def _temporary(value Node) Node {
       var symbol = VariableSymbol.new(.VARIABLE_LOCAL, "temporary")
       symbol.initializeWithType(value.resolvedType)
-      var slot = _body.arity + _body.locals++
+      var slot = _local(_wasmType(value.resolvedType))
       _locals[symbol.id] = slot
       _expression(value)
       _set(slot)
@@ -793,26 +952,25 @@ namespace Skew {
       if symbol != null && symbol.id in _globalIndices {
         _expression(right)
         _coerce(right.resolvedType, symbol.resolvedType)
+        var scratch = _local(_wasmType(symbol.resolvedType))
         _op(WasmOpcode.LOCAL_TEE)
-        _body.code.uint(_scratch)
+        _body.code.uint(scratch)
         _op(WasmOpcode.GLOBAL_SET)
         _body.code.uint(_globalIndices[symbol.id])
-        _get(_scratch)
+        _get(scratch)
         _coerce(symbol.resolvedType, left.resolvedType)
         return
       }
       if symbol != null && symbol.id in _offsets {
         _expression(left.dotTarget)
         _host("nonnull(a0)", 1)
-        _op(WasmOpcode.I32_TRUNC_F64_U)
         _expression(right)
         _coerce(right.resolvedType, symbol.resolvedType)
+        var scratch = _local(_wasmType(symbol.resolvedType))
         _op(WasmOpcode.LOCAL_TEE)
-        _body.code.uint(_scratch)
-        _op(WasmOpcode.F64_STORE)
-        _body.code.uint(3)
-        _body.code.uint(_offsets[symbol.id])
-        _get(_scratch)
+        _body.code.uint(scratch)
+        _storeField(symbol)
+        _get(scratch)
         _coerce(symbol.resolvedType, left.resolvedType)
         return
       }
@@ -820,17 +978,17 @@ namespace Skew {
         _expression(left.indexLeft)
         _expression(left.indexRight)
         _expression(right)
-        _host(_encode("(" + _decode("a0", left.indexLeft.resolvedType) + "[" + _decode("a1", left.indexRight.resolvedType) + "] = " + _decode("a2", right.resolvedType) + ")", left.resolvedType), 3)
+        _host(_encode("(" + _decode("a0", left.indexLeft.resolvedType) + "[" + _decode("a1", left.indexRight.resolvedType) + "] = " + _decode("a2", right.resolvedType) + ")", left.resolvedType), 3, _wasmType(left.resolvedType))
       } else if left.kind == .DOT {
         _expression(left.dotTarget)
         _expression(right)
-        _host(_encode("(" + _decode("a0", left.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : left.asString) + "]=" + _decode("a1", right.resolvedType) + ")", left.resolvedType), 2)
+        _host(_encode("(" + _decode("a0", left.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : left.asString) + "]=" + _decode("a1", right.resolvedType) + ")", left.resolvedType), 2, _wasmType(left.resolvedType))
       } else if left.kind == .NAME && (symbol == null || symbol.isImported) {
         _expression(right)
         var hostName = symbol != null ? _fullName(symbol).split(".")[0] : left.asString
         _assignedHostBindings[hostName] = 0
         var name = symbol != null ? _importName(symbol) : _dynamicName(left.asString)
-        _host(_encode("(" + name + "=" + _decode("a0", right.resolvedType) + ")", left.resolvedType), 1)
+        _host(_encode("(" + name + "=" + _decode("a0", right.resolvedType) + ")", left.resolvedType), 1, _wasmType(left.resolvedType))
       } else {
         _error(left, "unsupported assignment target")
         _number(0)
@@ -847,10 +1005,7 @@ namespace Skew {
           switch node.content.kind {
             case .INT { _number(node.asInt) }
             case .BOOL { _number(node.asBool ? 1 : 0) }
-            case .DOUBLE {
-              var value = node.asDouble
-              _host(value.isNaN ? "root.NaN" : value == Math.INFINITY ? "root.Infinity" : value == -Math.INFINITY ? "-root.Infinity" : value == 0 && 1 / value < 0 ? "-root.Number(0)" : doubleToStringWithDot(value), 0)
-            }
+            case .DOUBLE { _double(node.asDouble) }
             case .STRING { _host("hold(" + _quote(node.asString) + ")", 0) }
           }
         }
@@ -862,13 +1017,13 @@ namespace Skew {
         case .INDEX {
           _expression(node.indexLeft)
           _expression(node.indexRight)
-          _host(_encode(_decode("a0", node.indexLeft.resolvedType) + "[" + _decode("a1", node.indexRight.resolvedType) + "]", node.resolvedType), 2)
+          _host(_encode(_decode("a0", node.indexLeft.resolvedType) + "[" + _decode("a1", node.indexRight.resolvedType) + "]", node.resolvedType), 2, _wasmType(node.resolvedType))
         }
         case .ASSIGN_INDEX {
           _expression(node.assignIndexLeft)
           _expression(node.assignIndexCenter)
           _expression(node.assignIndexRight)
-          _host(_encode("(" + _decode("a0", node.assignIndexLeft.resolvedType) + "[" + _decode("a1", node.assignIndexCenter.resolvedType) + "]=" + _decode("a2", node.assignIndexRight.resolvedType) + ")", node.resolvedType), 3)
+          _host(_encode("(" + _decode("a0", node.assignIndexLeft.resolvedType) + "[" + _decode("a1", node.assignIndexCenter.resolvedType) + "]=" + _decode("a2", node.assignIndexRight.resolvedType) + ")", node.resolvedType), 3, _wasmType(node.resolvedType))
         }
         case .INITIALIZER_LIST {
           var values List<string> = []
@@ -895,12 +1050,12 @@ namespace Skew {
           _expression(node.castValue)
           var from = node.castValue.resolvedType
           var to = node.resolvedType
-          if from != to { _host(_encode(_decode("a0", from), to), 1) }
+          _coerce(from, to)
         }
         case .HOOK {
           _condition(node.hookTest)
           _op(WasmOpcode.IF)
-          _body.code.byte(124)
+          _body.code.byte(_wasmType(node.resolvedType))
           _depth++
           _expression(node.hookTrue)
           _coerce(node.hookTrue.resolvedType, node.resolvedType)
@@ -919,33 +1074,29 @@ namespace Skew {
         }
         case .NEGATIVE {
           _expression(node.unaryValue)
-          if _foreign(node.unaryValue.resolvedType) { _host(_encode("-" + _decode("a0", node.unaryValue.resolvedType), node.resolvedType), 1) }
-          else {
-            _op(WasmOpcode.F64_NEG)
-            if _context.cache.isInteger(node.resolvedType) { _host("a0|0", 1) }
-          }
+          if _foreign(node.unaryValue.resolvedType) { _host(_encode("-" + _decode("a0", node.unaryValue.resolvedType), node.resolvedType), 1, _wasmType(node.resolvedType)) }
+          else if _wasmType(node.resolvedType) == 124 { _op(WasmOpcode.F64_NEG) }
+          else { _number(-1)
+            _op(WasmOpcode.I32_MUL) }
+
         }
         case .POSITIVE {
           _expression(node.unaryValue)
-          if _foreign(node.unaryValue.resolvedType) { _host(_encode("+(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1) }
+          if _foreign(node.unaryValue.resolvedType) { _host(_encode("+(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1, _wasmType(node.resolvedType)) }
         }
         case .NOT {
           _condition(node.unaryValue)
           _op(WasmOpcode.I32_EQZ)
-          _op(WasmOpcode.F64_CONVERT_I32_S)
           _coerce(_context.cache.boolType, node.resolvedType)
         }
         case .COMPLEMENT {
           _expression(node.unaryValue)
           if _foreign(node.unaryValue.resolvedType) {
-            _host(_encode("~(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1)
+            _host(_encode("~(" + _decode("a0", node.unaryValue.resolvedType) + ")", node.resolvedType), 1, _wasmType(node.resolvedType))
             return
           }
-          _op(WasmOpcode.I32_TRUNC_F64_S)
-          _op(WasmOpcode.I32_CONST)
-          _body.code.sint(-1)
+          _number(-1)
           _op(WasmOpcode.I32_XOR)
-          _op(WasmOpcode.F64_CONVERT_I32_S)
         }
         default {
           if node.kind.isBinaryAssign { _compoundAssignment(node) }
@@ -959,6 +1110,36 @@ namespace Skew {
       }
     }
 
+    def _integerDivide(opcode int) {
+      var right = _local(127)
+      var left = _local(127)
+      _set(right)
+      _set(left)
+      _get(right)
+      _op(WasmOpcode.IF)
+      _body.code.byte(127)
+      if opcode == WasmOpcode.I32_DIV_S {
+        _get(left)
+        _number(-2147483648)
+        _op(WasmOpcode.I32_EQ)
+        _get(right)
+        _number(-1)
+        _op(WasmOpcode.I32_EQ)
+        _op(WasmOpcode.I32_AND)
+        _op(WasmOpcode.IF)
+        _body.code.byte(127)
+        _number(-2147483648)
+        _op(WasmOpcode.ELSE)
+      }
+      _get(left)
+      _get(right)
+      _op(opcode)
+      if opcode == WasmOpcode.I32_DIV_S { _op(WasmOpcode.END) }
+      _op(WasmOpcode.ELSE)
+      _number(0)
+      _op(WasmOpcode.END)
+    }
+
     def _binary(node Node) {
       var left = node.binaryLeft
       var right = node.binaryRight
@@ -967,12 +1148,11 @@ namespace Skew {
         _expression(original)
         if _foreign(left.resolvedType) {
           _host("booleanNumber(read(a0) == null || read(a0) == dynamic.void(0))", 1)
-          _op(WasmOpcode.I32_TRUNC_F64_S)
         } else { _number(0)
-          _op(WasmOpcode.F64_EQ)
+          _op(WasmOpcode.I32_EQ)
         }
         _op(WasmOpcode.IF)
-        _body.code.byte(124)
+        _body.code.byte(_wasmType(node.resolvedType))
         _depth++
         _expression(right)
         _coerce(right.resolvedType, node.resolvedType)
@@ -986,18 +1166,16 @@ namespace Skew {
       if node.kind == .LOGICAL_AND || node.kind == .LOGICAL_OR {
         _condition(left)
         _op(WasmOpcode.IF)
-        _body.code.byte(124)
+        _body.code.byte(_wasmType(node.resolvedType))
         _depth++
         if node.kind == .LOGICAL_AND {
           _condition(right)
-          _op(WasmOpcode.F64_CONVERT_I32_S)
         } else {
           _number(1)
         }
         _op(WasmOpcode.ELSE)
         if node.kind == .LOGICAL_OR {
           _condition(right)
-          _op(WasmOpcode.F64_CONVERT_I32_S)
         } else {
           _number(0)
         }
@@ -1005,7 +1183,7 @@ namespace Skew {
         _depth--
         return
       }
-      if _foreign(left.resolvedType) || _foreign(right.resolvedType) || node.kind == .REMAINDER || node.kind == .POWER {
+      if _foreign(left.resolvedType) || _foreign(right.resolvedType) || node.kind == .REMAINDER && (_wasmType(left.resolvedType) == 124 || _wasmType(right.resolvedType) == 124) || node.kind == .POWER {
         var operator = operatorInfo.get(node.kind, null)
         if operator == null {
           _error(node, "unsupported dynamic operator")
@@ -1021,7 +1199,7 @@ namespace Skew {
         if node.kind == .EQUAL || node.kind == .NOT_EQUAL {
           expression = (node.kind == .NOT_EQUAL ? "!" : "") + "equal(" + _decode("a0", left.resolvedType) + ", " + _decode("a1", right.resolvedType) + ", " + strict.toString + ")"
         }
-        _host(_encode(expression, node.resolvedType), 2)
+        _host(_encode(expression, node.resolvedType), 2, _wasmType(node.resolvedType))
         return
       }
       var op = WasmOpcode.UNREACHABLE
@@ -1039,13 +1217,21 @@ namespace Skew {
           op = WasmOpcode.F64_MUL
           intOp = WasmOpcode.I32_MUL
         }
-        case .DIVIDE { op = WasmOpcode.F64_DIV }
-        case .EQUAL { op = WasmOpcode.F64_EQ }
-        case .NOT_EQUAL { op = WasmOpcode.F64_NE }
-        case .LESS_THAN { op = WasmOpcode.F64_LT }
-        case .GREATER_THAN { op = WasmOpcode.F64_GT }
-        case .LESS_THAN_OR_EQUAL { op = WasmOpcode.F64_LE }
-        case .GREATER_THAN_OR_EQUAL { op = WasmOpcode.F64_GE }
+        case .DIVIDE { op = WasmOpcode.F64_DIV
+          intOp = WasmOpcode.I32_DIV_S }
+        case .REMAINDER { intOp = WasmOpcode.I32_REM_S }
+        case .EQUAL { op = WasmOpcode.F64_EQ
+          intOp = WasmOpcode.I32_EQ }
+        case .NOT_EQUAL { op = WasmOpcode.F64_NE
+          intOp = WasmOpcode.I32_NE }
+        case .LESS_THAN { op = WasmOpcode.F64_LT
+          intOp = WasmOpcode.I32_LT_S }
+        case .GREATER_THAN { op = WasmOpcode.F64_GT
+          intOp = WasmOpcode.I32_GT_S }
+        case .LESS_THAN_OR_EQUAL { op = WasmOpcode.F64_LE
+          intOp = WasmOpcode.I32_LE_S }
+        case .GREATER_THAN_OR_EQUAL { op = WasmOpcode.F64_GE
+          intOp = WasmOpcode.I32_GE_S }
         case .BITWISE_AND { intOp = WasmOpcode.I32_AND }
         case .BITWISE_OR { intOp = WasmOpcode.I32_OR }
         case .BITWISE_XOR { intOp = WasmOpcode.I32_XOR }
@@ -1058,14 +1244,15 @@ namespace Skew {
           return
         }
       }
-      var integer = _context.cache.isInteger(left.resolvedType) && _context.cache.isInteger(right.resolvedType) && intOp != WasmOpcode.UNREACHABLE
+      var integer = _wasmType(left.resolvedType) == 127 && _wasmType(right.resolvedType) == 127
       _expression(left)
-      if integer { _op(WasmOpcode.I32_TRUNC_F64_S) }
+      if !integer { _coerce(left.resolvedType, _context.cache.doubleType) }
       _expression(right)
-      if integer { _op(WasmOpcode.I32_TRUNC_F64_S) }
-      _op(integer ? intOp : op)
-      if integer || op >= WasmOpcode.F64_EQ && op <= WasmOpcode.F64_GE { _op(WasmOpcode.F64_CONVERT_I32_S) }
-      if node.kind == .DIVIDE && _context.cache.isInteger(node.resolvedType) { _host("a0|0", 1) }
+      if !integer { _coerce(right.resolvedType, _context.cache.doubleType) }
+      if integer && (node.kind == .DIVIDE || node.kind == .REMAINDER) {
+        # Match Skew's zero-divisor and signed-overflow behavior without traps.
+        _integerDivide(intOp)
+      } else { _op(integer ? intOp : op) }
     }
 
     def _callExpression(node Node) {
@@ -1096,7 +1283,7 @@ namespace Skew {
           _host("adoptNative(a0, " + _importName(symbol.parent) + ", [" + ", ".join(args) + "])", count)
         } else {
           var target = "root.Reflect.get(" + _importName(symbol.parent) + ".prototype, " + _quote(_externalName(symbol)) + ", wrap(a0))"
-          _host(_encode(target + ".call(wrap(a0)" + (args.isEmpty ? "" : ", " + ", ".join(args)) + ")", node.resolvedType), count)
+          _host(_encode(target + ".call(wrap(a0)" + (args.isEmpty ? "" : ", " + ", ".join(args)) + ")", node.resolvedType), count, _wasmType(node.resolvedType))
         }
         return
       }
@@ -1117,7 +1304,7 @@ namespace Skew {
           virtual = value.kind == .DOT && _heap(value.dotTarget.resolvedType) && value.dotTarget.kind != .SUPER
           if virtual {
             _host("nonnull(a0)", 1)
-            temp = _body.arity + _body.locals++
+            temp = _local(127)
             _op(WasmOpcode.LOCAL_TEE)
             _body.code.uint(temp)
           }
@@ -1130,7 +1317,8 @@ namespace Skew {
         if virtual {
           _get(temp)
           _host("dispatch(a0," + _virtualRoot(symbol.asFunctionSymbol).id.toString + ")", 1)
-          _op(WasmOpcode.I32_TRUNC_F64_S)
+          _popTypes(1 + _parameters(symbol.asFunctionSymbol).count)
+          _stack.append(_result(symbol.asFunctionSymbol))
           _op(WasmOpcode.CALL_INDIRECT)
           _relocate(functionIndex)
           _body.code.uint(0)
@@ -1155,7 +1343,7 @@ namespace Skew {
       } else if indexed {
         # Load the property before arguments run and retain its receiver.
         _expression(value.indexLeft)
-        var receiver = _body.arity + _body.locals++
+        var receiver = _local(127)
         _op(WasmOpcode.LOCAL_TEE)
         _body.code.uint(receiver)
         _expression(value.indexRight)
@@ -1173,24 +1361,24 @@ namespace Skew {
         args.append(_decode("a" + count++.toString, arg.resolvedType))
       }
       var call = indexed ? target + ", ".join(args) + "])" : (construct ? "(" + target + ").new" : target) + "(" + ", ".join(args) + ")"
-      _host(_encode(call, node.resolvedType), count)
+      _host(_encode(call, node.resolvedType), count, _wasmType(node.resolvedType))
     }
 
     def _module WasmBytes {
       var result = WasmBytes.new
       result.bytes = [0,97,115,109,1,0,0,0]
-      var arities List<int> = []
-      arities.append(_importArities)
-      for body in _bodies { arities.append(body.arity) }
+      var parameters = _importParameters.clone
+      var results = _importResults.clone
+      for body in _bodies { parameters.append(body.parameters)
+        results.append(body.result) }
       var types = WasmBytes.new
-      types.uint(arities.count + (_usesExceptions ? 1 : 0))
-      for arity in arities {
+      types.uint(parameters.count + (_usesExceptions ? 1 : 0))
+      for i in 0..parameters.count {
         types.byte(96)
-        types.uint(arity < 0 ? 1 : arity)
-        if arity < 0 { types.byte(111) }
-        else { for i in 0..arity { types.byte(124) } }
+        types.uint(parameters[i].count)
+        for type in parameters[i] { types.byte(type) }
         types.uint(1)
-        types.byte(124)
+        types.byte(results[i])
       }
       if _usesExceptions { types.bytes.append([96,1,111,0]) }
       result.section(1, types)
@@ -1207,7 +1395,7 @@ namespace Skew {
         imports.name("exception")
         imports.byte(4)
         imports.byte(0)
-        imports.uint(arities.count)
+        imports.uint(parameters.count)
       }
       result.section(2, imports)
       var functions = WasmBytes.new
@@ -1218,12 +1406,21 @@ namespace Skew {
       table.bytes = [1,112,0]
       table.uint(_functions.count)
       result.section(4, table)
+      var metadata = _metadata
+      _heapStart = (8 + metadata.bytes.count + 7) / 8 * 8
       var memory = WasmBytes.new
-      memory.bytes = [1,0,1]
+      memory.bytes = [1,0]
+      memory.uint((_heapStart + 65535) / 65536)
       result.section(5, memory)
       var globals = WasmBytes.new
       globals.uint(_globals.count)
-      for variable in _globals { globals.bytes.append([124,1,68,0,0,0,0,0,0,0,0,11]) }
+      for variable in _globals {
+        var type = _wasmType(variable.resolvedType)
+        globals.bytes.append([type, 1])
+        if type == 124 { globals.bytes.append([68,0,0,0,0,0,0,0,0]) }
+        else { globals.bytes.append([65,0]) }
+        globals.byte(11)
+      }
       result.section(6, globals)
       var exports = WasmBytes.new
       exports.uint(1 + _bodies.count + _globals.count)
@@ -1257,17 +1454,94 @@ namespace Skew {
           body.code.bytes[offset + 4] = index >>> 28
         }
         var function = WasmBytes.new
-        function.uint(body.locals == 0 ? 0 : 1)
-        if body.locals != 0 {
-          function.uint(body.locals)
-          function.byte(124)
-        }
+        function.uint(body.locals.count)
+        for type in body.locals { function.uint(1)
+          function.byte(type) }
         function.append(body.code)
         code.uint(function.bytes.count)
         code.append(function)
       }
       result.section(10, code)
+      var data = WasmBytes.new
+      data.bytes = [1,0,65,8,11] # One active segment at address 8.
+      data.uint(metadata.bytes.count)
+      data.append(metadata)
+      result.section(11, data)
       return result
+    }
+
+    # The descriptor table contains only numbers: reference offsets, dispatch
+    # slots, and type IDs. Scalar fields have no descriptor entries at all.
+    def _metadata WasmBytes {
+      var result = WasmBytes.new
+      for i in 0..(_classes.count + 1) { result.word(0) }
+      for i in 0..(_classes.count + 1) {
+        var address = 8 + result.bytes.count
+        for b in 0..4 { result.bytes[i * 4 + b] = (address >>> (b * 8)) & 255 }
+        var refs List<int> = []
+        var foreign List<int> = []
+        var methods IntMap<int> = {}
+        var types List<int> = []
+        if i < _classes.count {
+          var object = _classes[i]
+          for field in _fields[object.id] {
+            if _heap(field.resolvedType) { refs.append(_offsets[field.id]) }
+            if _foreign(field.resolvedType) { foreign.append(_offsets[field.id]) }
+          }
+          _findMethods(object, methods)
+          _collectTypes(object, types)
+        } else { foreign.append(8) } # A native callback's foreign function handle.
+        result.word(refs.count)
+        result.word(foreign.count)
+        result.word(methods.count)
+        result.word(types.count)
+        for offset in refs { result.word(offset) }
+        for offset in foreign { result.word(offset) }
+        for key in methods.keys {
+          result.word(key)
+          result.word(methods[key])
+        }
+        for type in types { result.word(type) }
+      }
+      return result
+    }
+
+    def _bridgeObject(object ObjectSymbol) {
+      while object != null && !object.isImported {
+        _bridgeClasses[object.id] = 0
+        object = object.baseClass
+      }
+    }
+
+    def _bridgeType(type Type) {
+      if type != null { type = _context.cache.unwrappedType(type) }
+      if !_heap(type) || type.symbol == null || type.symbol.id in _bridgeTypes { return }
+      _bridgeTypes[type.symbol.id] = 0
+      for object in _classes {
+        var types List<int> = []
+        _collectTypes(object, types)
+        if type.symbol.id in types { _bridgeObject(object) }
+      }
+    }
+
+    def _prepareBridges {
+      for object in _classes { if object.isExported { _bridgeObject(object) } }
+      for function in _functions {
+        if function.isExported && function.kind == .FUNCTION_GLOBAL { _bridgeType(function.resolvedType.returnType) }
+      }
+      for variable in _globals { if variable.isExported { _bridgeType(variable.resolvedType) } }
+      var count = -1
+      while count != _bridgeClasses.count {
+        count = _bridgeClasses.count
+        for object in _classes {
+          if object.id in _bridgeClasses && !object.isLambdaEnvironment {
+            for field in _fields[object.id] { _bridgeType(field.resolvedType) }
+            for function in object.functions {
+              if function.kind == .FUNCTION_INSTANCE { _bridgeType(function.resolvedType.returnType) }
+            }
+          }
+        }
+      }
     }
 
     def _jsArgs(function FunctionSymbol, first int) string {
@@ -1296,7 +1570,7 @@ namespace Skew {
     def _emitFinally(finalizer WasmFinally) {
       _get(finalizer.flag)
       _number(0)
-      _op(WasmOpcode.F64_EQ)
+      _op(WasmOpcode.I32_EQ)
       _op(WasmOpcode.IF)
       _body.code.byte(64)
       _depth++
@@ -1321,7 +1595,7 @@ namespace Skew {
       _usesExceptions = true
       var finalizer WasmFinally = null
       if node.finallyBlock != null {
-        var flag = _body.arity + _body.locals++
+        var flag = _local(127)
         _number(0)
         _set(flag)
         _op(WasmOpcode.TRY)
@@ -1338,13 +1612,13 @@ namespace Skew {
       _op(WasmOpcode.CATCH)
       _body.code.uint(0)
       _hostExtern("hold(a0)")
-      var error = _body.arity + _body.locals++
+      var error = _local(127)
       _set(error)
       if finalizer != null {
         # A finally executed by return/break must not throw into its own catch.
         _get(finalizer.flag)
         _number(0)
-        _op(WasmOpcode.F64_NE)
+        _op(WasmOpcode.I32_NE)
         _op(WasmOpcode.IF)
         _body.code.byte(64)
         _depth++
@@ -1361,7 +1635,6 @@ namespace Skew {
         var type Type = clause.symbol != null ? clause.symbol.resolvedType : .DYNAMIC
         _get(error)
         _host("booleanNumber(" + (type == .DYNAMIC ? "true" : _testExpression(.DYNAMIC, type, "a0")) + ")", 1)
-        _op(WasmOpcode.I32_TRUNC_F64_S)
         _op(WasmOpcode.IF)
         _body.code.byte(64)
         _depth++
@@ -1400,8 +1673,8 @@ namespace Skew {
       return base
     }
 
-    def _collectTypes(object ObjectSymbol, types List<string>) {
-      var id = object.id.toString
+    def _collectTypes(object ObjectSymbol, types List<int>) {
+      var id = object.id
       if id in types { return }
       types.append(id)
       if object.baseClass != null { _collectTypes(object.baseClass, types) }
@@ -1412,15 +1685,15 @@ namespace Skew {
 
     def _testExpression(from Type, to Type, value string) string {
       to = _context.cache.unwrappedType(to)
+      if _heap(to) && to.symbol != null && to.symbol.kind.isObject && !to.symbol.isImported {
+        return (_heap(from) ? "isHeapType(" + value : "isObjectType(" + _decode(value, from)) + ", " + to.symbol.id.toString + ")"
+      }
       var decoded = _decode(value, from)
       if _context.cache.isInteger(to) { return "isInt(" + decoded + ")" }
       if to == _context.cache.doubleType { return "dynamic.typeof(" + decoded + ") == \"number\"" }
       if to == _context.cache.boolType { return "dynamic.typeof(" + decoded + ") == \"boolean\"" }
       if to == _context.cache.stringType { return "dynamic.typeof(" + decoded + ") == \"string\"" }
       if to.kind == .LAMBDA { return "isInstance(" + decoded + ", dynamic.Function)" }
-      if to.symbol != null && to.symbol.kind.isObject && !to.symbol.isImported {
-        return (_heap(from) ? "isHeapType(" + value : "isObjectType(" + decoded) + ", " + to.symbol.id.toString + ")"
-      }
       if to.symbol != null { return "isInstance(" + decoded + ", " + _importName(to.symbol) + ")" }
       return "false"
     }
@@ -1438,7 +1711,7 @@ namespace Skew {
     }
 
     def _switch(node Node) {
-      var slot = _body.arity + _body.locals++
+      var slot = _local(_wasmType(node.switchValue.resolvedType))
       _expression(node.switchValue)
       _set(slot)
       _op(WasmOpcode.BLOCK)
@@ -1457,16 +1730,14 @@ namespace Skew {
             _op(WasmOpcode.IF)
             _body.code.byte(127)
             _depth++
-            _op(WasmOpcode.I32_CONST)
-            _body.code.sint(1)
+            _number(1)
             _op(WasmOpcode.ELSE)
           }
           _get(slot)
           _expression(label)
           if _foreign(node.switchValue.resolvedType) || _foreign(label.resolvedType) {
             _host("booleanNumber(equal(" + _decode("a0", node.switchValue.resolvedType) + ", " + _decode("a1", label.resolvedType) + ", true))", 2)
-            _op(WasmOpcode.I32_TRUNC_F64_S)
-          } else { _op(WasmOpcode.F64_EQ) }
+          } else { _op(_wasmType(node.switchValue.resolvedType) == 124 ? WasmOpcode.F64_EQ : WasmOpcode.I32_EQ) }
           if !first {
             _op(WasmOpcode.END)
             _depth--
@@ -1490,14 +1761,19 @@ namespace Skew {
     def _emitClass(object ObjectSymbol) {
       var id = _classIndices[object.id]
       if object.isLambdaEnvironment {
+        _emit("bridges.set(" + id.toString + ", {})\n")
         for function in object.functions {
           if function.kind == .FUNCTION_INSTANCE && function.name == "run" {
             var value = "invoke(" + _functionIndices[function.id].toString + ", [" + _jsArgs(function, 0) + "])"
-            _emit("layouts[" + id.toString + "].call = (p dynamic, a dynamic) dynamic => { return " + _decode(value, function.resolvedType.returnType) + " }\n")
+            _emit("bridges.get(" + id.toString + ").call = (p dynamic, a dynamic) dynamic => { return " + _decode(value, function.resolvedType.returnType) + " }\n")
           }
         }
         return
       }
+      var exposed = object.id in _bridgeClasses
+      var native = _nativeBase(object)
+      if !exposed && native == null { return }
+      _emit("bridges.set(" + id.toString + ", {\"nativeBase\": " + (native != null ? _importName(native) : "null") + "})\n")
       # Scope each prototype's captured constructor and arguments independently.
       _emit("(=> {\nvar C dynamic = () dynamic => { throw dynamic.Error.new(\"No exported constructor\") }\n")
       for function in object.functions {
@@ -1507,22 +1783,23 @@ namespace Skew {
         }
       }
       if object.baseClass != null && object.baseClass.id in _classIndices {
-        _emit("C.prototype = dynamic.Object.create(layouts[" + _classIndices[object.baseClass.id].toString + "].proto)\n")
+        _emit("C.prototype = dynamic.Object.create(bridges.get(" + _classIndices[object.baseClass.id].toString + ").proto)\n")
       }
       if object.baseClass != null && object.baseClass.isImported {
         _emit("C.prototype = dynamic.Object.create(" + _importName(object.baseClass) + ".prototype)\n")
         _emit("dynamic.Object.setPrototypeOf(C, " + _importName(object.baseClass) + ")\n")
       } else if object.baseClass != null {
-        _emit("dynamic.Object.setPrototypeOf(C, layouts[" + _classIndices[object.baseClass.id].toString + "].ctor)\n")
+        _emit("dynamic.Object.setPrototypeOf(C, bridges.get(" + _classIndices[object.baseClass.id].toString + ").ctor)\n")
       }
-      _emit("layouts[" + id.toString + "].ctor = C\n")
+      _emit("bridges.get(" + id.toString + ").ctor = C\n")
       _emit("dynamic.Object.defineProperty(C.prototype, \"constructor\", {\"value\": C, \"writable\": true, \"configurable\": true})\n")
-      _emit("layouts[" + id.toString + "].proto = C.prototype\n")
+      _emit("bridges.get(" + id.toString + ").proto = C.prototype\n")
       for field in _fields[object.id] {
-        _emit("dynamic.Object.defineProperty(C.prototype, " + _quote(_externalName(field)) + ", {\n\"get\": () dynamic => {\nvar p = unwrap(dynamic.this)\nreturn " + _decode("load(p + " + _offsets[field.id].toString + ")", field.resolvedType) + "\n},\n\"set\": (v dynamic) => { store(unwrap(dynamic.this) + " + _offsets[field.id].toString + ", " + _encode("v", field.resolvedType) + ") }\n})\n")
+        if !exposed { continue }
+        _emit("dynamic.Object.defineProperty(C.prototype, " + _quote(_externalName(field)) + ", {\n\"get\": () dynamic => {\nvar p = unwrap(dynamic.this)\nreturn " + _decode((_wasmType(field.resolvedType) == 124 ? "load" : "loadInt") + "(p + " + _offsets[field.id].toString + ")", field.resolvedType) + "\n},\n\"set\": (v dynamic) => { " + (_wasmType(field.resolvedType) == 124 ? "store" : "storeInt") + "(unwrap(dynamic.this) + " + _offsets[field.id].toString + ", " + _encode("v", field.resolvedType) + ") }\n})\n")
       }
       for function in object.functions {
-        if function.kind == .FUNCTION_INSTANCE && function.id in _functionIndices {
+        if function.kind == .FUNCTION_INSTANCE && function.id in _functionIndices && (exposed || function.isExported || function.overridden != null && function.overridden.isImported) {
           var value = "invoke(" + _functionIndices[function.id].toString + ", [" + _jsArgs(function, 0) + "])"
           _emit("C.prototype[" + _quote(_externalName(function)) + "] = () dynamic => {\nvar p = unwrap(dynamic.this)\nvar a = dynamic.arguments\nreturn boundary(=> " + _decode(value, function.resolvedType.returnType) + ")\n}\n")
         }

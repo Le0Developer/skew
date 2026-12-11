@@ -67,13 +67,16 @@ Exports appear on `module.exports` in CommonJS and on the enclosing `this` recei
 (or the global object) otherwise. Imported and dynamic names resolve lexical host
 bindings, including private bindings in bundler wrappers.
 
-Ordinary Skew classes become structs in WASM linear memory. The initial ABI uses
-an eight-byte header and eight-byte fields, with numbers, 32-bit addresses, and
-foreign handles passed in `f64` slots. Integer arithmetic retains signed 32-bit
-semantics. Derived structs preserve their base fields, and overridden methods use
-WASM indirect calls. JS wrappers preserve object identity and expose fields and
-methods while their storage remains in linear memory. Strings, built-in JS-backed
-collections, imported objects, dynamic values, and erased generic values use
+Ordinary Skew classes become structs in WASM linear memory. The ABI uses an
+eight-byte header, aligned four-byte integer/reference fields, and eight-byte
+double fields. Integers, booleans, heap pointers, and foreign handles use `i32`
+parameters, returns, locals, and globals; doubles use `f64`. Integer arithmetic
+retains signed 32-bit semantics. Derived structs preserve their base fields, and overridden methods use
+WASM indirect calls. Numeric tracing offsets, dispatch slots, and type IDs live
+in a WASM data segment. Internal structs have no named JavaScript layout or
+prototype. JS wrappers preserve object identity and expose fields and methods
+for types crossing the JS boundary, while their storage remains in linear memory.
+Strings, built-in JS-backed collections, imported objects, dynamic values, and erased generic values use
 handles into a JS table.
 Dynamic operations and imported calls cross generated WASM imports.
 

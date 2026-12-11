@@ -9,7 +9,7 @@ var hostRequire = dynamic.typeof(dynamic.require) != \"undefined\" ? dynamic.req
 var exported dynamic
 var instance dynamic
 var memory dynamic
-var layouts dynamic = []
+var bridges = dynamic.Map.new()
 var top dynamic = 8
 var depth = 0
 var exceptionTag dynamic
@@ -48,6 +48,7 @@ def decode64(text string) dynamic {
 
 def hold(value dynamic) dynamic {
   if value == null { return 0 }
+  if nextHandle > 4294967295.0 { throw dynamic.RangeError.new(\"Foreign handle table exhausted\") }
   var handle = nextHandle++
   foreign.set(handle, value)
   pending.add(handle)
@@ -55,6 +56,7 @@ def hold(value dynamic) dynamic {
 }
 
 def read(handle dynamic) dynamic {
+  handle = handle >>> 0
   if handle == 0 { return null }
   if !foreign.has(handle) { throw dynamic.Error.new(\"Invalid foreign handle\") }
   return foreign.get(handle)
@@ -76,16 +78,49 @@ def equal(left dynamic, right dynamic, strict bool) bool {
 }
 
 def nonnull(pointer dynamic) dynamic {
+  pointer = pointer >>> 0
   if !pointer { throw dynamic.TypeError.new(\"Null Skew object\") }
   return pointer
 }
 
+# Numeric descriptors live in the module's data segment. The first four words
+# are counts for heap offsets, foreign offsets, dispatch pairs, and type IDs.
+def word(address dynamic) dynamic {
+  return dynamic.DataView.new(memory.buffer).getUint32(address, true)
+}
+
+def descriptor(type dynamic) dynamic { return word(8 + type * 4) }
+
+def traceHeap(pointer dynamic, stack dynamic) {
+  var address = descriptor(blocks.get(pointer).type)
+  for i in 0..(word(address) as int) { stack.push(word(pointer + word(address + 16 + i * 4))) }
+}
+
+def traceForeign(pointer dynamic, handles dynamic) {
+  var address = descriptor(blocks.get(pointer).type)
+  var start = address + 16 + word(address) * 4
+  for i in 0..(word(address + 4) as int) { handles.add(word(pointer + word(start + i * 4))) }
+}
+
 def dispatch(pointer dynamic, slot dynamic) dynamic {
-  return layouts[blocks.get(nonnull(pointer)).type].methods[slot]
+  var address = descriptor(blocks.get(nonnull(pointer)).type)
+  var start = address + 16 + (word(address) + word(address + 4)) * 4
+  for i in 0..(word(address + 8) as int) {
+    if word(start + i * 8) == slot { return word(start + i * 8 + 4) }
+  }
+  throw dynamic.TypeError.new(\"Missing virtual method\")
 }
 
 def load(address dynamic) dynamic {
   return dynamic.DataView.new(memory.buffer).getFloat64(address, true)
+}
+
+def loadInt(address dynamic) dynamic {
+  return dynamic.DataView.new(memory.buffer).getInt32(address, true)
+}
+
+def storeInt(address dynamic, value dynamic) {
+  dynamic.DataView.new(memory.buffer).setInt32(address, value, true)
 }
 
 def store(address dynamic, value dynamic) {
@@ -131,24 +166,25 @@ def unwrap(value dynamic) dynamic {
 }
 
 def wrap(pointer dynamic) dynamic {
+  pointer = pointer >>> 0
   if !pointer { return null }
   var old = wrappers.get(pointer)
   var value = old ? old.deref() : null
   if value { return value }
   var block = blocks.get(pointer)
   if !block { throw dynamic.Error.new(\"Invalid Skew WASM pointer\") }
-  var layout = layouts[block.type]
-  if layout.nativeFunction { return read(load(pointer + 8)) }
-  if layout.call != null {
+  if block.type == nativeFunctionType { return read(word(pointer + 8)) }
+  var layout = bridges.get(block.type)
+  if layout && layout.call != null && layout.call != dynamic.void(0) {
     value = () dynamic => {
       var args = dynamic.arguments
       return boundary(=> layout.call(pointer, args))
     }
   } else {
-    if layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
+    if layout && layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
       throw dynamic.TypeError.new(\"Native base constructor has not completed\")
     }
-    value = dynamic.Object.create(layout.proto)
+    value = dynamic.Object.create(layout ? layout.proto : null)
   }
   pointers.set(value, pointer)
   wrappers.set(pointer, dynamic.WeakRef.new(value))
@@ -160,19 +196,18 @@ def collect {
   var marked = dynamic.Set.new()
   var handles = dynamic.Set.new(pending)
   var stack = globalRoots().slice()
-  globalForeignRoots().forEach((handle dynamic) => { handles.add(handle) })
+  globalForeignRoots().forEach((handle dynamic) => { handles.add(handle >>> 0) })
   wrappers.forEach((reference dynamic, pointer dynamic) => {
     if reference.deref() { stack.push(pointer) } else { wrappers.delete(pointer) }
   })
   while stack.length {
-    var pointer = stack.pop()
+    var pointer = stack.pop() >>> 0
     if !pointer || marked.has(pointer) { continue }
     var block = blocks.get(pointer)
     if !block { throw dynamic.Error.new(\"Invalid heap reference\") }
     marked.add(pointer)
-    var layout = layouts[block.type]
-    layout.refs.forEach((offset dynamic) => { stack.push(load(pointer + offset)) })
-    layout.foreign.forEach((offset dynamic) => { handles.add(load(pointer + offset)) })
+    traceHeap(pointer, stack)
+    traceForeign(pointer, handles)
   }
   blocks.forEach((block dynamic, pointer dynamic) => {
     if !marked.has(pointer) {
@@ -250,7 +285,7 @@ def functionPointer(value dynamic) dynamic {
   var previous = nativeFunctionPointers.get(value)
   if previous && blocks.get(previous.p) == previous.block { return previous.p }
   pointer = alloc(nativeFunctionType, 16)
-  store(pointer + 8, hold(value))
+  storeInt(pointer + 8, hold(value))
   nativeFunctionPointers.set(value, {\"p\": pointer, \"block\": blocks.get(pointer)})
   return pointer
 }
@@ -264,9 +299,14 @@ def isInstance(value dynamic, constructor dynamic) dynamic {
 }
 
 def isHeapType(pointer dynamic, type dynamic) bool {
+  pointer = pointer >>> 0
   if !pointer { return false }
   var block = blocks.get(pointer)
-  return block != dynamic.void(0) && layouts[block.type].types.indexOf(type) >= 0
+  if block == dynamic.void(0) { return false }
+  var address = descriptor(block.type)
+  var start = address + 16 + (word(address) + word(address + 4) + word(address + 8) * 2) * 4
+  for i in 0..(word(address + 12) as int) { if word(start + i * 4) == type { return true } }
+  return false
 }
 
 def isObjectType(value dynamic, type dynamic) bool {
@@ -293,15 +333,19 @@ def makeObject(values dynamic) dynamic {
 
 
 def adoptNative(pointer dynamic, constructor dynamic, args dynamic) dynamic {
+  pointer = pointer >>> 0
   var block = blocks.get(pointer)
-  var layout = layouts[block.type]
+  var layout = bridges.get(block.type)
   var value = dynamic.Reflect.construct(constructor, args, layout.ctor)
-  layout.fields.forEach((name dynamic) => {
-    var previous = dynamic.Object.getOwnPropertyDescriptor(value, name)
+  # Only JS-visible accessors need adopting. No field-name layout is retained.
+  dynamic.Object.getOwnPropertyNames(layout.proto).forEach((name dynamic) => {
     var descriptor = dynamic.Object.getOwnPropertyDescriptor(layout.proto, name)
-    descriptor.enumerable = previous ? previous.enumerable : true
-    descriptor.configurable = true
-    dynamic.Object.defineProperty(value, name, descriptor)
+    if descriptor.get != dynamic.void(0) || descriptor.set != dynamic.void(0) {
+      var previous = dynamic.Object.getOwnPropertyDescriptor(value, name)
+      descriptor.enumerable = previous ? previous.enumerable : true
+      descriptor.configurable = true
+      dynamic.Object.defineProperty(value, name, descriptor)
+    }
   })
   pointers.set(value, pointer)
   wrappers.set(pointer, dynamic.WeakRef.new(value))
@@ -313,18 +357,18 @@ def nativeDescendants(roots dynamic) dynamic {
   var visited = dynamic.Set.new()
   var stack = roots.slice()
   while stack.length {
-    var pointer = stack.pop()
+    var pointer = stack.pop() >>> 0
     if !pointer || visited.has(pointer) { continue }
     visited.add(pointer)
     var block = blocks.get(pointer)
     if !block { continue }
-    var layout = layouts[block.type]
-    if layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
+    var layout = bridges.get(block.type)
+    if layout && layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
       var reference = wrappers.get(pointer)
       var value = reference ? reference.deref() : null
       if value { result.push(value) }
     }
-    layout.refs.forEach((offset dynamic) => { stack.push(load(pointer + offset)) })
+    traceHeap(pointer, stack)
   }
   return result
 }

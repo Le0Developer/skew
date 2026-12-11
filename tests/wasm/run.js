@@ -129,13 +129,13 @@ try {
     point.x = 123456789;
     const view = new DataView(instance.exports.memory.buffer);
     let xOffset = -1;
-    for (let offset = 8; offset + 24 <= view.byteLength; offset += 8) {
-      if (view.getFloat64(offset, true) === 123456789 &&
-          view.getFloat64(offset + 8, true) === 2 &&
-          view.getFloat64(offset + 16, true) === 10) xOffset = offset;
+    for (let offset = 8; offset + 12 <= view.byteLength; offset += 4) {
+      if (view.getInt32(offset, true) === 123456789 &&
+          view.getInt32(offset + 4, true) === 2 &&
+          view.getInt32(offset + 8, true) === 10) xOffset = offset;
     }
     assert(xOffset >= 0, 'class fields must be present in linear memory');
-    view.setFloat64(xOffset, 9, true);
+    view.setInt32(xOffset, 9, true);
     assert.strictEqual(point.x, 9);
     assert.strictEqual(context.sumPoint(point), 21);
     // JS wrappers hold no field data: mutations are immediately visible in WASM.
