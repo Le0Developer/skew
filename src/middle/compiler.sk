@@ -78,6 +78,7 @@ namespace Skew {
         ParsingPass.new,
         MergingPass.new,
         ResolvingPass.new,
+        WebAssemblyStringPass.new.onlyRunWhen(=> _continueAfterResolve && target is WebAssemblyTarget),
         WebAssemblyReceiverPass.new.onlyRunWhen(=> _continueAfterResolve && target is WebAssemblyTarget),
         ObfuscatingPass.new.onlyRunWhen(=> _continueAfterResolve && (obfuscate || encodeEnumValues || splitObjects || encodeBooleans || obfuscateReturnValues || shuffleEnumOrder || shuffleArgumentOrder || scrambleObjectLayout || encodeIntegers || obfuscateVirtualMethods)),
         LambdaConversionPass.new.onlyRunWhen(=> _continueAfterResolve && target.needsLambdaLifting),

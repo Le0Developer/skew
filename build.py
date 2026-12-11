@@ -289,6 +289,7 @@ def test_wasm():
   run_js('tests/wasm/private-layouts.js', ['out/skew-api.js'])
   run_js('tests/wasm/typed-abi.js', ['out/skew-api.js'])
   run_js('tests/wasm/imports.js', ['out/skew-api.js'])
+  run_js('tests/wasm/strings.js', ['out/skew-api.js'])
   run_js('tests/wasm/build-browser.js', ['out/skewc.js'])
 
 @job

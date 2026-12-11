@@ -1,0 +1,218 @@
+namespace Skew {
+  const WASM_STRING_LIBRARY = "
+@import
+namespace WasmStringMemory {
+  def allocate(count int) string
+  def length(value string) int
+  def codeUnit(value string, index int) int
+  def write(value string, index int, unit int)
+  def pointer(value string) int
+}
+
+namespace WasmStringOps {
+  def text(value string) string { return WasmStringMemory.pointer(value) == 0 ? \"null\" : value }
+  @neverinline
+  def concat(left string, right string) string {
+    left = text(left)
+    right = text(right)
+    var a = WasmStringMemory.length(left)
+    var b = WasmStringMemory.length(right)
+    if a == 0 { return right }
+    if b == 0 { return left }
+    var result = WasmStringMemory.allocate(a + b)
+    for i in 0..a { WasmStringMemory.write(result, i, WasmStringMemory.codeUnit(left, i)) }
+    for i in 0..b { WasmStringMemory.write(result, a + i, WasmStringMemory.codeUnit(right, i)) }
+    return result
+  }
+  @neverinline
+  def equal(left string, right string) bool {
+    if WasmStringMemory.pointer(left) == WasmStringMemory.pointer(right) { return true }
+    if WasmStringMemory.pointer(left) == 0 || WasmStringMemory.pointer(right) == 0 { return false }
+    var count = WasmStringMemory.length(left)
+    if count != WasmStringMemory.length(right) { return false }
+    for i in 0..count {
+      if WasmStringMemory.codeUnit(left, i) != WasmStringMemory.codeUnit(right, i) { return false }
+    }
+    return true
+  }
+  @neverinline
+  def compare(left string, right string) int {
+    if WasmStringMemory.pointer(left) == 0 || WasmStringMemory.pointer(right) == 0 { return ((right as dynamic < left as dynamic) as int) - ((right as dynamic > left as dynamic) as int) }
+    var a = WasmStringMemory.length(left)
+    var b = WasmStringMemory.length(right)
+    for i in 0..Math.min(a, b) {
+      var x = WasmStringMemory.codeUnit(left, i)
+      var y = WasmStringMemory.codeUnit(right, i)
+      if x < y { return -1 }
+      if x > y { return 1 }
+    }
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  def less(left string, right string) bool {
+    return compare(left, right) < 0
+  }
+  def greater(left string, right string) bool {
+    return compare(left, right) > 0
+  }
+  def lessEqual(left string, right string) bool {
+    return compare(left, right) <= 0
+  }
+  def greaterEqual(left string, right string) bool {
+    return compare(left, right) >= 0
+  }
+  @neverinline
+  def slice(value string, start int, end int) string {
+    var count = WasmStringMemory.length(value)
+    start = Math.clamp(start < 0 ? count + start : start, 0, count)
+    end = Math.clamp(end < 0 ? count + end : end, start, count)
+    var result = WasmStringMemory.allocate(end - start)
+    for i in start..end { WasmStringMemory.write(result, i - start, WasmStringMemory.codeUnit(value, i)) }
+    return result
+  }
+  @neverinline
+  def find(value string, text string, start int) int {
+    text = WasmStringOps.text(text)
+    var count = WasmStringMemory.length(value)
+    var length = WasmStringMemory.length(text)
+    for i = start; i <= count - length; i++ {
+      var matches = true
+      for j in 0..length {
+        if WasmStringMemory.codeUnit(value, i + j) != WasmStringMemory.codeUnit(text, j) { matches = false
+          break }
+      }
+      if matches { return i }
+    }
+    return -1
+  }
+}
+
+class string {
+  def <=>(x string) int {
+    if WasmStringMemory.pointer(self) == 0 || WasmStringMemory.pointer(x) == 0 { return ((x as dynamic < self as dynamic) as int) - ((x as dynamic > self as dynamic) as int) }
+    return WasmStringOps.compare(self, x)
+  }
+  def count int { return WasmStringMemory.length(self) }
+  def [](index int) int {
+    assert(0 <= index && index < count)
+    return index < 0 || index >= count ? 0 : WasmStringMemory.codeUnit(self, index)
+  }
+  def get(index int) string {
+    assert(0 <= index && index < count)
+    return WasmStringOps.slice(self, index, index + 1)
+  }
+  def slice(start int) string {
+    assert(0 <= start && start <= count)
+    return WasmStringOps.slice(self, start, count)
+  }
+  def slice(start int, end int) string {
+    assert(0 <= start && start <= end && end <= count)
+    return WasmStringOps.slice(self, start, end)
+  }
+  def indexOf(text string) int { return WasmStringOps.find(self, text, 0) }
+  def lastIndexOf(text string) int {
+    text = WasmStringOps.text(text)
+    var length = text.count
+    for i = count - length; i >= 0; i-- {
+      var matches = true
+      for j in 0..length {
+        if WasmStringMemory.codeUnit(self, i + j) != WasmStringMemory.codeUnit(text, j) { matches = false
+          break }
+      }
+      if matches { return i }
+    }
+    return -1
+  }
+  def startsWith(text string) bool { return indexOf(text) == 0 }
+  def endsWith(text string) bool {
+    text = WasmStringOps.text(text)
+    return text.count <= count && WasmStringOps.find(self, text, count - text.count) != -1
+  }
+  def in(text string) bool { return indexOf(text) != -1 }
+  def split(text string) List<string> {
+    text = WasmStringOps.text(text)
+    var result List<string> = []
+    if text.count == 0 {
+      for i in 0..count { result.append(WasmStringOps.slice(self, i, i + 1)) }
+      return result
+    }
+    var start = 0
+    while true {
+      var end = WasmStringOps.find(self, text, start)
+      if end < 0 { result.append(WasmStringOps.slice(self, start, count))
+        return result }
+      result.append(WasmStringOps.slice(self, start, end))
+      start = end + text.count
+    }
+    return result
+  }
+  def join(parts List<string>) string {
+    var separator = WasmStringOps.text(self)
+    var size = 0
+    for i in 0..parts.count {
+      if i > 0 { size += separator.count }
+      var part = parts[i]
+      if WasmStringMemory.pointer(part) != 0 { size += part.count }
+    }
+    var result = WasmStringMemory.allocate(size)
+    var offset = 0
+    for i in 0..parts.count {
+      if i > 0 {
+        for j in 0..separator.count { WasmStringMemory.write(result, offset++, WasmStringMemory.codeUnit(separator, j)) }
+      }
+      var part = parts[i]
+      if WasmStringMemory.pointer(part) != 0 {
+        for j in 0..part.count { WasmStringMemory.write(result, offset++, WasmStringMemory.codeUnit(part, j)) }
+      }
+    }
+    return result
+  }
+  def repeat(times int) string {
+    times = Math.max(times, 0)
+    var value = WasmStringOps.text(self)
+    var length = value.count
+    var result = WasmStringMemory.allocate(length * times)
+    for i in 0..times {
+      for j in 0..length { WasmStringMemory.write(result, i * length + j, WasmStringMemory.codeUnit(value, j)) }
+    }
+    return result
+  }
+  def replaceAll(before string, after string) string { return after.join(split(before)) }
+  def codeUnits List<int> {
+    var result List<int> = []
+    for i in 0..count { result.append(WasmStringMemory.codeUnit(self, i)) }
+    return result
+  }
+  def toLowerCase string {
+    for i in 0..count { if WasmStringMemory.codeUnit(self, i) > 127 { return (self as dynamic).toLowerCase() as string } }
+    var result = WasmStringMemory.allocate(count)
+    for i in 0..count {
+      var unit = WasmStringMemory.codeUnit(self, i)
+      WasmStringMemory.write(result, i, unit >= 65 && unit <= 90 ? unit + 32 : unit)
+    }
+    return result
+  }
+  def toUpperCase string {
+    for i in 0..count { if WasmStringMemory.codeUnit(self, i) > 127 { return (self as dynamic).toUpperCase() as string } }
+    var result = WasmStringMemory.allocate(count)
+    for i in 0..count {
+      var unit = WasmStringMemory.codeUnit(self, i)
+      WasmStringMemory.write(result, i, unit >= 97 && unit <= 122 ? unit - 32 : unit)
+    }
+    return result
+  }
+}
+namespace string {
+  def fromCodeUnit(unit int) string {
+    var result = WasmStringMemory.allocate(1)
+    WasmStringMemory.write(result, 0, unit)
+    return result
+  }
+  def fromCodeUnits(units List<int>) string {
+    var result = WasmStringMemory.allocate(units.count)
+    for i in 0..units.count { WasmStringMemory.write(result, i, units[i]) }
+    return result
+  }
+}
+
+"
+}

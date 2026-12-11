@@ -76,8 +76,11 @@ WASM indirect calls. Numeric tracing offsets, dispatch slots, and type IDs live
 in a WASM data segment. Internal structs have no named JavaScript layout or
 prototype. JS wrappers preserve object identity and expose fields and methods
 for types crossing the JS boundary, while their storage remains in linear memory.
-Strings, built-in JS-backed collections, imported objects, dynamic values, and erased generic values use
-handles into a JS table.
+Strings use traced UTF-16 buffers in linear memory, with literals embedded in
+the WASM data segment. Concatenation, comparison, indexing, slicing, searching,
+splitting, joining, and ASCII case conversion run in WASM. Strings convert at JS
+boundaries; Unicode case conversion uses JS as a fallback. JS-backed collections,
+imported objects, dynamic values, and erased generic values use JS-table handles.
 Dynamic operations and imported calls cross generated WASM imports.
 
 The runtime traces struct references from globals and live JS wrappers, reclaims

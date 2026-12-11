@@ -10,8 +10,115 @@ namespace Skew {
     over copyLoopCaptures bool { return false }
     over stringEncoding Unicode.Encoding { return .UTF16 }
     over editOptions(options CompilerOptions) { options.define("TARGET", "JAVASCRIPT") }
-    over includeSources(sources List<Source>) { sources.prepend(Source.new("<native-js>", NATIVE_LIBRARY_JS)) }
+    over includeSources(sources List<Source>) {
+      var start = NATIVE_LIBRARY_JS.indexOf("class string {")
+      var end = NATIVE_LIBRARY_JS.indexOf("class StringBuilder {")
+      sources.prepend(Source.new("<native-js>", NATIVE_LIBRARY_JS.slice(0, start) + WASM_STRING_LIBRARY + NATIVE_LIBRARY_JS.slice(end)))
+    }
     over createEmitter(context PassContext) Emitter { return WebAssemblyEmitter.new(context) }
+  }
+
+  enum PassKind { WASM_STRINGS }
+
+  class WebAssemblyStringPass : Pass {
+    var _cache TypeCache = null
+    var _block Node = null
+    var _global ObjectSymbol = null
+    const _helpers StringMap<FunctionSymbol> = {}
+    over kind PassKind { return .WASM_STRINGS }
+    over run(context PassContext) {
+      _cache = context.cache
+      _global = context.global
+      for object in context.global.objects {
+        if object.name == "WasmStringOps" {
+          for function in object.functions { _helpers[function.name] = function }
+        }
+      }
+      _object(context.global)
+    }
+    def _object(object ObjectSymbol) {
+      for child in object.objects { _object(child) }
+      for variable in object.variables { _node(variable.value) }
+      for function in object.functions {
+        _block = function.block
+        _node(function.block)
+        _block = null
+      }
+    }
+    def _save(value Node, prefix Node) Node {
+      var temporary = VariableSymbol.new(_block != null ? .VARIABLE_LOCAL : .VARIABLE_GLOBAL, "wasmStringTarget")
+      temporary.initializeWithType(value.resolvedType)
+      if _block != null { _block.prependChild(Node.createVariables.appendChild(Node.createVariable(temporary))) }
+      else { temporary.parent = _global
+        _global.variables.append(temporary) }
+      prefix.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(temporary), value).withType(value.resolvedType))
+      return Node.createSymbolReference(temporary)
+    }
+    def _string(type Type) bool { return type != null && _cache.isEquivalentToString(type) }
+    def _call(name string, left Node, right Node) Node {
+      var helper = _helpers[name]
+      return Node.createCall(Node.createSymbolReference(helper)).appendChild(left).appendChild(right).withSymbol(helper).withType(helper.resolvedType.returnType)
+    }
+    def _node(node Node) {
+      if node == null { return }
+      var block = _block
+      if node.kind == .LAMBDA { _block = node.symbol.asFunctionSymbol.block }
+      for child = node.firstChild; child != null; child = child.nextSibling { _node(child) }
+      _block = block
+      if node.kind == .ASSIGN_ADD && _string(node.resolvedType) {
+        var prefix = Node.createSequence.withType(node.resolvedType)
+        var target = node.binaryLeft.clone
+        if target.kind == .DOT {
+          target.dotTarget.replaceWith(_save(target.dotTarget.clone, prefix))
+        } else if target.kind == .INDEX {
+          target.indexLeft.replaceWith(_save(target.indexLeft.clone, prefix))
+          target.indexRight.replaceWith(_save(target.indexRight.clone, prefix))
+        }
+        prefix.appendChild(Node.createBinary(.ASSIGN, target.clone, _call("concat", target, node.binaryRight.clone)).withType(node.resolvedType))
+        node.become(prefix)
+        return
+      }
+      if node.kind == .SWITCH && _string(node.switchValue.resolvedType) {
+        # Preserve one-time value evaluation and lazy case-label evaluation.
+        var temporary = VariableSymbol.new(.VARIABLE_LOCAL, "wasmStringSwitch")
+        temporary.initializeWithType(_cache.stringType)
+        temporary.value = node.switchValue.clone
+        var clauses List<Node> = []
+        var fallback = Node.createBlock
+        for clause = node.switchValue.nextSibling; clause != null; clause = clause.nextSibling {
+          if clause.hasOneChild { fallback = clause.caseBlock.clone }
+          else { clauses.append(clause) }
+        }
+        for i = clauses.count - 1; i >= 0; i-- {
+          var clause = clauses[i]
+          var test Node = null
+          for label = clause.firstChild; label != clause.caseBlock; label = label.nextSibling {
+            var equal = _call("equal", Node.createSymbolReference(temporary), label.clone)
+            test = test == null ? equal : Node.createBinary(.LOGICAL_OR, test, equal).withType(_cache.boolType)
+          }
+          fallback = Node.createBlock.appendChild(Node.createIf(test, clause.caseBlock.clone, fallback))
+        }
+        node.become(Node.createBlock.appendChild(Node.createVariables.appendChild(Node.createVariable(temporary))).appendChild(fallback))
+        return
+      }
+      if !node.kind.isBinary || !node.hasChildren { return }
+      var left = node.binaryLeft
+      var right = node.binaryRight
+      if !(_string(left.resolvedType) && (_string(right.resolvedType) || right.kind == .NULL) || _string(right.resolvedType) && left.kind == .NULL) { return }
+      var name string = null
+      switch node.kind {
+        case .ADD { name = "concat" }
+        case .EQUAL, .NOT_EQUAL { name = "equal" }
+        case .LESS_THAN { name = "less" }
+        case .GREATER_THAN { name = "greater" }
+        case .LESS_THAN_OR_EQUAL { name = "lessEqual" }
+        case .GREATER_THAN_OR_EQUAL { name = "greaterEqual" }
+        default { return }
+      }
+      var call = _call(name, left.clone, right.clone)
+      if node.kind == .NOT_EQUAL { call = Node.createUnary(.NOT, call).withType(_cache.boolType) }
+      node.become(call.withRange(node.range))
+    }
   }
 
   enum PassKind {
@@ -66,8 +173,10 @@ namespace Skew {
     const GLOBAL_GET = 35
     const GLOBAL_SET = 36
     const I32_LOAD = 40
+    const I32_LOAD16_U = 47
     const F64_LOAD = 43
     const I32_STORE = 54
+    const I32_STORE16 = 59
     const F64_STORE = 57
     const I32_CONST = 65
     const F64_CONST = 68
@@ -191,6 +300,7 @@ namespace Skew {
   class WasmBody {
     const code = WasmBytes.new
     const relocations List<int> = []
+    const strings IntMap<int> = {}
     const locals List<int> = []
     var parameters List<int> = []
     var result = 127
@@ -224,6 +334,10 @@ namespace Skew {
     const _bridgeClasses IntMap<int> = {}
     const _bridgeTypes IntMap<int> = {}
     var _heapStart = 8
+    const _stringLiterals StringMap<int> = {}
+    const _stringData = WasmBytes.new
+    var _stringStart = 0
+    var _stringEnd = 0
     const _offsets IntMap<int> = {}
     const _sizes IntMap<int> = {}
     const _bodies List<WasmBody> = []
@@ -244,9 +358,10 @@ namespace Skew {
 
     def _foreign(type Type) bool {
       if type != null && type.isWrapped { return _foreign(_context.cache.unwrappedType(type)) }
+      if type == _context.cache.stringType { return false }
       if type == null || type == _context.cache.intType || type == _context.cache.doubleType || type == _context.cache.boolType || type.isEnumOrFlags { return false }
       if type.symbol != null && type.symbol.kind == .OBJECT_INTERFACE && type.symbol.asObjectSymbol.isLambdaInterface { return false }
-      return type == .DYNAMIC || type.isParameter || type == _context.cache.stringType ||
+      return type == .DYNAMIC || type.isParameter ||
         type != null && type.symbol != null && type.symbol.isImported
     }
 
@@ -256,6 +371,7 @@ namespace Skew {
 
     def _decode(value string, type Type) string {
       if type == null { return "discard(" + value + ")" }
+      if _context.cache.isEquivalentToString(type) { return "toJSString(" + value + ")" }
       if _context.cache.isEquivalentToBool(type) { return "!!" + value }
       if _foreign(type) { return "read(" + value + ")" }
       if _heap(type) {
@@ -267,6 +383,7 @@ namespace Skew {
 
     def _encode(value string, type Type) string {
       if type == null { return "discardNumber(" + value + ")" }
+      if _context.cache.isEquivalentToString(type) { return "fromJSString(" + value + ")" }
       if type.kind == .LAMBDA { return "functionPointer(" + value + ")" }
       if _foreign(type) { return "hold(" + value + ")" }
       if _heap(type) { return "unwrap(" + value + ")" }
@@ -363,10 +480,10 @@ namespace Skew {
         if !_blockStacks.isEmpty { _blockStacks.removeLast }
       } else if opcode == WasmOpcode.DROP || opcode == WasmOpcode.RETURN || opcode == WasmOpcode.GLOBAL_SET || opcode == WasmOpcode.BR_IF {
         _popTypes(1)
-      } else if opcode == WasmOpcode.I32_LOAD || opcode == WasmOpcode.F64_LOAD {
+      } else if opcode == WasmOpcode.I32_LOAD || opcode == WasmOpcode.I32_LOAD16_U || opcode == WasmOpcode.F64_LOAD {
         _popTypes(1)
-        _stack.append(opcode == WasmOpcode.I32_LOAD ? 127 : 124)
-      } else if opcode == WasmOpcode.I32_STORE || opcode == WasmOpcode.F64_STORE {
+        _stack.append(opcode == WasmOpcode.F64_LOAD ? 124 : 127)
+      } else if opcode == WasmOpcode.I32_STORE || opcode == WasmOpcode.I32_STORE16 || opcode == WasmOpcode.F64_STORE {
         _popTypes(2)
       } else if opcode == WasmOpcode.I32_EQZ {
         _popTypes(1)
@@ -540,6 +657,8 @@ namespace Skew {
       _emit("memory = instance.exports.memory\n")
       _emit("top = " + _heapStart.toString + "\n")
       _emit("nativeFunctionType = " + _classes.count.toString + "\n")
+      _emit("stringType = " + (_classes.count + 1).toString + "\n")
+      _emit("registerStrings(" + _stringStart.toString + ", " + _stringEnd.toString + ")\n")
       _prepareBridges
       for object in _classes { _emitClass(object) }
       for function in _functions {
@@ -1006,7 +1125,7 @@ namespace Skew {
             case .INT { _number(node.asInt) }
             case .BOOL { _number(node.asBool ? 1 : 0) }
             case .DOUBLE { _double(node.asDouble) }
-            case .STRING { _host("hold(" + _quote(node.asString) + ")", 0) }
+            case .STRING { _literalString(node.asString) }
           }
         }
         case .NULL { _number(0) }
@@ -1255,9 +1374,63 @@ namespace Skew {
       } else { _op(integer ? intOp : op) }
     }
 
+    def _literalString(value string) {
+      var offset = _stringLiterals.get(value, -1)
+      if offset < 0 {
+        offset = _stringData.bytes.count
+        _stringLiterals[value] = offset
+        _stringData.word(_classes.count + 1)
+        _stringData.word(value.count)
+        for unit in value.codeUnits {
+          _stringData.byte(unit)
+          _stringData.byte(unit >>> 8)
+        }
+        while (_stringData.bytes.count & 7) != 0 { _stringData.byte(0) }
+      }
+      _op(WasmOpcode.I32_CONST)
+      _body.strings[_body.code.bytes.count] = offset
+      _body.code.bytes.append([128,128,128,128,0])
+      _stack.append(127)
+    }
+
+    def _stringMemory(node Node, symbol Symbol) {
+      var name = symbol.name
+      var first = node.callValue.nextSibling
+      _expression(first)
+      if name == "pointer" { return }
+      if name == "allocate" { _host("allocString(a0)", 1)
+        return }
+      if name == "length" {
+        _host("nonnull(a0)", 1)
+        _op(WasmOpcode.I32_LOAD)
+        _body.code.uint(2)
+        _body.code.uint(4)
+        return
+      }
+      _expression(first.nextSibling)
+      _number(2)
+      _op(WasmOpcode.I32_MUL)
+      _op(WasmOpcode.I32_ADD)
+      if name == "write" {
+        _expression(first.nextSibling.nextSibling)
+        _op(WasmOpcode.I32_STORE16)
+        _body.code.uint(1)
+        _body.code.uint(8)
+        _number(0)
+      } else {
+        _op(WasmOpcode.I32_LOAD16_U)
+        _body.code.uint(1)
+        _body.code.uint(8)
+      }
+    }
+
     def _callExpression(node Node) {
       var value = node.callValue
       var symbol = node.symbol != null ? node.symbol : value.symbol
+      if symbol != null && symbol.isImported && symbol.parent != null && symbol.parent.name == "WasmStringMemory" {
+        _stringMemory(node, symbol)
+        return
+      }
       if symbol == null && value.kind == .NAME && (value.asString == "typeof" || value.asString == "void") && node.childCount == 2 {
         var arg = value.nextSibling
         # typeof an unbound name is safe; evaluating that name first is not.
@@ -1407,7 +1580,11 @@ namespace Skew {
       table.uint(_functions.count)
       result.section(4, table)
       var metadata = _metadata
-      _heapStart = (8 + metadata.bytes.count + 7) / 8 * 8
+      while ((8 + metadata.bytes.count) & 7) != 0 { metadata.byte(0) }
+      _stringStart = 8 + metadata.bytes.count
+      metadata.append(_stringData)
+      _stringEnd = 8 + metadata.bytes.count
+      _heapStart = _stringEnd
       var memory = WasmBytes.new
       memory.bytes = [1,0]
       memory.uint((_heapStart + 65535) / 65536)
@@ -1446,6 +1623,11 @@ namespace Skew {
       var code = WasmBytes.new
       code.uint(_bodies.count)
       for body in _bodies {
+        for offset in body.strings.keys {
+          var address = _stringStart + body.strings[offset]
+          for i in 0..4 { body.code.bytes[offset + i] = ((address >> (i * 7)) & 127) | 128 }
+          body.code.bytes[offset + 4] = (address >> 28) & 127
+        }
         for offset in body.relocations {
           var index = 0
           for i in 0..4 { index |= (body.code.bytes[offset + i] & 127) << (i * 7) }
@@ -1474,8 +1656,8 @@ namespace Skew {
     # slots, and type IDs. Scalar fields have no descriptor entries at all.
     def _metadata WasmBytes {
       var result = WasmBytes.new
-      for i in 0..(_classes.count + 1) { result.word(0) }
-      for i in 0..(_classes.count + 1) {
+      for i in 0..(_classes.count + 2) { result.word(0) }
+      for i in 0..(_classes.count + 2) {
         var address = 8 + result.bytes.count
         for b in 0..4 { result.bytes[i * 4 + b] = (address >>> (b * 8)) & 255 }
         var refs List<int> = []
@@ -1490,7 +1672,8 @@ namespace Skew {
           }
           _findMethods(object, methods)
           _collectTypes(object, types)
-        } else { foreign.append(8) } # A native callback's foreign function handle.
+        } else if i == _classes.count { foreign.append(8) } # A native callback's foreign function handle.
+        else { types.append(_context.cache.stringType.symbol.id) }
         result.word(refs.count)
         result.word(foreign.count)
         result.word(methods.count)
@@ -1688,6 +1871,7 @@ namespace Skew {
       if _heap(to) && to.symbol != null && to.symbol.kind.isObject && !to.symbol.isImported {
         return (_heap(from) ? "isHeapType(" + value : "isObjectType(" + _decode(value, from)) + ", " + to.symbol.id.toString + ")"
       }
+      if to == _context.cache.stringType && _heap(from) { return "isHeapType(" + value + ", " + to.symbol.id.toString + ")" }
       var decoded = _decode(value, from)
       if _context.cache.isInteger(to) { return "isInt(" + decoded + ")" }
       if to == _context.cache.doubleType { return "dynamic.typeof(" + decoded + ") == \"number\"" }

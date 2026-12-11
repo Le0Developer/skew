@@ -22,6 +22,7 @@ var wrappers = dynamic.Map.new()
 var pointers = dynamic.WeakMap.new()
 var nativeFunctionPointers = dynamic.WeakMap.new()
 var nativeFunctionType = -1
+var stringType = -1
 # Ephemeron edges retain native descendants while their JS owner is alive,
 # without making a native object its own permanent strong GC root.
 var nativeOwners = dynamic.WeakMap.new()
@@ -156,6 +157,45 @@ def alloc(type dynamic, size dynamic) dynamic {
   return pointer
 }
 
+# Strings use the ordinary traced heap: type/length header, then UTF-16 units.
+# JS strings only exist while crossing a host boundary.
+def allocString(count dynamic) dynamic {
+  if count < 0 || count > 1073741816 { throw dynamic.RangeError.new(\"String too large\") }
+  var pointer = alloc(stringType, dynamic.Math.ceil((8 + count * 2) / 8.0) * 8)
+  storeInt(pointer + 4, count)
+  return pointer
+}
+
+def registerStrings(start dynamic, end dynamic) {
+  var pointer = start
+  while pointer < end {
+    var size = dynamic.Math.ceil((8 + word(pointer + 4) * 2) / 8.0) * 8
+    blocks.set(pointer, {\"type\": stringType, \"size\": size, \"literal\": true})
+    pointer += size
+  }
+}
+
+def fromJSString(value dynamic) dynamic {
+  if value == null || value == dynamic.void(0) { return 0 }
+  if dynamic.typeof(value) != \"string\" { value = dynamic.String(value) }
+  var pointer = allocString(value.length)
+  var units = dynamic.Uint16Array.new(memory.buffer, pointer + 8, value.length)
+  for i in 0..(value.length as int) { units[i] = value.charCodeAt(i) }
+  return pointer
+}
+
+def toJSString(pointer dynamic) dynamic {
+  pointer = pointer >>> 0
+  if !pointer { return null }
+  var count = word(pointer + 4)
+  var result = \"\"
+  for i dynamic = 0; i < count; i += 8192 {
+    var units = dynamic.Uint16Array.new(memory.buffer, pointer + 8 + i * 2, dynamic.Math.min(8192, count - i))
+    result += dynamic.String.fromCharCode.apply(null, units)
+  }
+  return result
+}
+
 def unwrap(value dynamic) dynamic {
   if value == null || value == dynamic.void(0) { return 0 }
   var pointer = pointers.get(value)
@@ -174,6 +214,7 @@ def wrap(pointer dynamic) dynamic {
   var block = blocks.get(pointer)
   if !block { throw dynamic.Error.new(\"Invalid Skew WASM pointer\") }
   if block.type == nativeFunctionType { return read(word(pointer + 8)) }
+  if block.type == stringType { return toJSString(pointer) }
   var layout = bridges.get(block.type)
   if layout && layout.call != null && layout.call != dynamic.void(0) {
     value = () dynamic => {
@@ -210,7 +251,7 @@ def collect {
     traceForeign(pointer, handles)
   }
   blocks.forEach((block dynamic, pointer dynamic) => {
-    if !marked.has(pointer) {
+    if !block.literal && !marked.has(pointer) {
       blocks.delete(pointer)
       free.push({\"p\": pointer, \"size\": block.size})
     }
