@@ -63,7 +63,7 @@ for (const flags of [{}, {jsMinify: true}, {jsMangle: true}, {release: true}, {r
   }
   assert.strictEqual(calls, 0, 'successful memory operations, dispatch and type checks stay in WASM');
   assert.strictEqual(scope.beforeArguments(base), 10);
-  const isNullError = error => error.name === 'TypeError' && error.message === 'Null Skew object';
+  const isNullError = error => error.name === 'TypeError' && error.message === 'Null object';
   for (const action of [() => scope.read(null), () => scope.write(null, 3), () => scope.direct(null), () => scope.dispatch(null, 3), () => scope.beforeArguments(null)]) assert.throws(action, isNullError);
   assert.strictEqual(argumentsEvaluated, 1);
   assert(isNullError(scope.catchNull(null)));

@@ -140,8 +140,8 @@ try {
     assert.strictEqual(context.sumPoint(point), 21);
     // JS wrappers hold no field data: mutations are immediately visible in WASM.
     assert.deepStrictEqual(Object.keys(point), []);
-    assert.throws(() => context.sumPoint(null), /Null Skew object/);
-    assert.throws(() => context.sumPoint({}), /Expected a Skew WASM object/);
+    assert.throws(() => context.sumPoint(null), /Null object/);
+    assert.throws(() => context.sumPoint({}), /Expected a WASM object/);
 
     const link = new context.Link(null, marker);
     link.next = link;

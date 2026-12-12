@@ -144,7 +144,7 @@ def setProperty(object dynamic, key dynamic, value dynamic, kinds dynamic) dynam
 }
 
 def nullPointer dynamic {
-  throw dynamic.TypeError.new(\"Null Skew object\")
+  throw dynamic.TypeError.new(\"Null object\")
 }
 
 def memoryView dynamic {
@@ -210,7 +210,7 @@ def reserve(size dynamic) dynamic {
   if !pointer {
     pointer = top
     var end = pointer + size
-    if end > 4294967295.0 { throw dynamic.RangeError.new(\"Skew WASM heap exhausted\") }
+    if end > 4294967295.0 { throw dynamic.RangeError.new(\"WASM heap exhausted\") }
     if end > memory.buffer.byteLength {
       memory.grow(dynamic.Math.ceil((end - memory.buffer.byteLength) / 65536))
     }
@@ -299,7 +299,7 @@ def unwrap(value dynamic) dynamic {
   if value == null || value == dynamic.void(0) { return 0 }
   var pointer = pointers.get(value)
   if !pointer || !blocks.has(pointer) {
-    throw dynamic.TypeError.new(\"Expected a Skew WASM object\")
+    throw dynamic.TypeError.new(\"Expected a WASM object\")
   }
   return pointer
 }
@@ -312,7 +312,7 @@ def wrap(pointer dynamic) dynamic {
   var value = old ? old.deref() : null
   if value { return value }
   var block = blocks.get(pointer)
-  if !block { throw dynamic.Error.new(\"Invalid Skew WASM pointer\") }
+  if !block { throw dynamic.Error.new(\"Invalid WASM pointer\") }
   if block.type == nativeFunctionType { return read(word(pointer + 8)) }
   if block.type == stringType { return toJSString(pointer) }
   var layout = bridges.get(block.type)

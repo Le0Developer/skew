@@ -1010,7 +1010,7 @@ namespace Skew {
       _emit("var imports List<dynamic> = [\n" + ",\n".join(callbacks) + "\n]\n")
       _emit("var host dynamic = {}\n")
       if _usesExceptions {
-        _emit("if dynamic.typeof(dynamic.WebAssembly.Tag) != \"function\" || dynamic.typeof(dynamic.WebAssembly.Exception) != \"function\" { throw dynamic.Error.new(\"Skew WASM try/catch requires WebAssembly exception handling\") }\n")
+        _emit("if dynamic.typeof(dynamic.WebAssembly.Tag) != \"function\" || dynamic.typeof(dynamic.WebAssembly.Exception) != \"function\" { throw dynamic.Error.new(\"WASM try/catch requires WebAssembly exception handling\") }\n")
         _emit("exceptionTag = dynamic.WebAssembly.Tag.new({\"parameters\": [\"externref\"]})\nhost.exception = exceptionTag\n")
       }
       _emit("for i in 0..imports.count { host[\"f\" + i.toString] = " + (_usesExceptions ? "protect(imports[i])" : "imports[i]") + " }\n")
