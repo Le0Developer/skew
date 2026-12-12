@@ -730,8 +730,17 @@ namespace Skew {
     # duplicated in separate subclass hierarchies.
     def _aliasUnrelatedProperties(unionFind UnionFind, order List<int>) {
       var relatedTypesUnionFind = UnionFind.new.allocate(_allSymbols.count)
+      var firstFieldForOwner IntMap<int> = {}
       for i in 0.._allSymbols.count {
         var symbol = _allSymbols[i]
+        # Literal-backed records can retain fields after their runtime class
+        # declaration is shaken away. Their properties still need unique names.
+        if symbol.kind == .VARIABLE_INSTANCE {
+          var owner = symbol.parent.id
+          var first = firstFieldForOwner.get(owner, -1)
+          if first == -1 { firstFieldForOwner[owner] = i }
+          else { relatedTypesUnionFind.union(first, i) }
+        }
         if symbol.kind == .OBJECT_CLASS {
           var baseClass = symbol.asObjectSymbol.baseClass
           if baseClass != null {
@@ -1556,6 +1565,22 @@ namespace Skew {
       }
     }
 
+    def _objectLiteralAtStatementStart(node Node) bool {
+      var child = node
+      for parent = node.parent; parent != null; parent = parent.parent {
+        if parent.kind == .EXPRESSION { return true }
+        if parent.kind == .SEQUENCE || parent.kind == .HOOK || parent.kind == .DOT ||
+            parent.kind == .INDEX || parent.kind == .ASSIGN_INDEX || parent.kind == .CALL ||
+            parent.kind == .CAST || parent.kind == .PARAMETERIZE || parent.kind.isBinary {
+          if child != parent.firstChild { return false }
+        } else {
+          return false
+        }
+        child = parent
+      }
+      return false
+    }
+
     # A constructor's empty argument list cannot be omitted when a postfix
     # operation uses its result: new C().field, new C()[key], or new C()().
     def _newResultHasPostfixParent(node Node) bool {
@@ -1720,6 +1745,7 @@ namespace Skew {
 
         case .INITIALIZER_LIST, .INITIALIZER_MAP {
           var useBraces = kind == .INITIALIZER_MAP
+          var wrap = useBraces && _objectLiteralAtStatementStart(node)
           var isIndented = false
 
           if !_minify {
@@ -1731,6 +1757,7 @@ namespace Skew {
             }
           }
 
+          if wrap { _emit("(") }
           _emit(useBraces ? "{" : "[")
           if isIndented {
             _increaseIndent
@@ -1754,10 +1781,19 @@ namespace Skew {
             _emit("\n" + _indent)
           }
           _emit(useBraces ? "}" : "]")
+          if wrap { _emit(")") }
         }
 
         case .PAIR {
-          _emitExpression(node.firstValue, .LOWEST)
+          if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE {
+            var name = _mangleName(node.symbol)
+            # This spelling must create an own property instead of changing
+            # the prototype through JavaScript's special object-literal key.
+            if name == "__proto__" { _emit("[\"__proto__\"]") }
+            else { _emit(name) }
+          } else {
+            _emitExpression(node.firstValue, .LOWEST)
+          }
           _emit(":" + _space)
           _emitExpression(node.secondValue, .COMMA)
         }

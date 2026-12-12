@@ -64,6 +64,12 @@ namespace Skew.Obfuscating.IntegerEncoding {
         parent = node.symbol
         scope = parent.scope
       }
+      if node.kind == .PAIR && node.symbol != null && node.symbol.id in _keys {
+        var value = node.secondValue
+        _visit(value, scope, parent)
+        value.replaceWith(_xor(value.clone, _keys[node.symbol.id]))
+        return
+      }
       if _context.options.target is CPlusPlusTarget && node.kind == .CALL && node.callValue.kind == .SUPER && parent.kind == .FUNCTION_CONSTRUCTOR {
         for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
           if _mutates(argument) { _initializer(argument, parent.asFunctionSymbol) }

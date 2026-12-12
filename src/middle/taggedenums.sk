@@ -1,5 +1,22 @@
 namespace Skew.Resolving {
   class Resolver {
+    # Field symbols on pairs keep literal keys connected to storage transforms
+    # and renaming. Only the JavaScript target uses this record representation.
+    def _lowerEnumFactoryLiteral(function FunctionSymbol) {
+      var block = function.block
+      var literal = Node.createInitializer(.INITIALIZER_MAP).withType(function.resolvedType.returnType).withRange(function.range)
+      for statement = block.firstChild.nextSibling; statement.kind != .RETURN; statement = statement.nextSibling {
+        assert(statement.kind == .EXPRESSION && statement.expressionValue.kind == .ASSIGN)
+        var assignment = statement.expressionValue
+        var field = assignment.binaryLeft.symbol.asVariableSymbol
+        var key = Node.createString(field.name).withType(_cache.stringType).withRange(field.range)
+        literal.appendChild(Node.createPair(key, assignment.binaryRight.remove)
+          .withSymbol(field).withType(.DYNAMIC).withRange(statement.range))
+      }
+      block.removeChildren
+      block.appendChild(Node.createReturn(literal).withType(.DYNAMIC).withRange(function.range))
+    }
+
     def _enumError(range Range, message string) {
       _log.append(_log.newError(range, message))
     }

@@ -1,0 +1,59 @@
+@export
+enum LiteralValue<T> {
+  Empty
+  Value(T)
+  Pair(left int, right int)
+  Prototype(__proto__ T)
+}
+
+@export
+def literalValue LiteralValue<int> { return .Value(42) }
+
+@export
+def literalEmpty LiteralValue<int> { return .Empty }
+
+@export
+def literalPrototype(value dynamic) LiteralValue<dynamic> { return .Prototype(value) }
+
+var count = 0
+def next int { return ++count }
+
+@export
+def literalOrder LiteralValue<int> {
+  count = 0
+  return .Pair(next, next)
+}
+
+@export
+def literalIdentity bool {
+  var first = Option<int>.Some(9)
+  return first == first && first != Option<int>.Some(9) && Option<int>.None != Option<int>.None
+}
+
+enum EncodedLiteral {
+  Data(bool, int)
+}
+
+@export
+def literalEncoding(flag bool, value int) int {
+  var data = EncodedLiteral.Data(flag, value)
+  match data {
+    case .Data(flagValue, number) { return (flagValue ? 100 : 0) + number }
+  }
+}
+
+@export
+def literalEncodedOrder int {
+  count = 0
+  var data = EncodedLiteral.Data(next == 1, next)
+  match data {
+    case .Data(flagValue, number) { return (flagValue ? 100 : 0) + number }
+  }
+}
+
+@export
+def literalStatement int {
+  count = 0
+  Option<int>.Some(next)
+  return count
+}

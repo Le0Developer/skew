@@ -1164,6 +1164,10 @@ namespace Skew.Resolving {
 
         _resolveNode(block, scope, null)
 
+        if _log.errorCount == 0 && symbol.isEnumVariantFactory && _options.target is JavaScriptTarget {
+          _lowerEnumFactoryLiteral(symbol)
+        }
+
         # Missing a return statement is an error
         if symbol.kind != .FUNCTION_CONSTRUCTOR {
           var returnType = symbol.resolvedType.returnType

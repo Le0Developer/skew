@@ -140,6 +140,7 @@ def run int {
 `;
 const stdlibSource = fs.readFileSync(path.join(__dirname, 'stdlib-enums.sk'), 'utf8');
 const methodsSource = fs.readFileSync(path.join(__dirname, 'stdlib-enum-methods.sk'), 'utf8');
+const literalsSource = fs.readFileSync(path.join(__dirname, 'enum-literals.sk'), 'utf8');
 function checkMethods(scope) {
   assert.deepStrictEqual(Array.from(scope.optionMethods()), [1, 0, 0, 1, 5, 5, 99, 10, 99, 7, 99, 5, 1, 1, 5, 99, 1]);
   assert.deepStrictEqual(Array.from(scope.resultMethods()), [1, 0, 0, 1, 7, 3, 7, 99, 8, 3, 7, 3, 14, 3, 6, 7, 1, 1, 3]);
@@ -188,6 +189,24 @@ try {
     const methods = {};
     vm.runInNewContext(compile(methodsSource, flags), methods);
     checkMethods(methods);
+    const literalCode = compile(literalsSource, flags);
+    const literals = vm.createContext({});
+    vm.runInContext(literalCode, literals);
+    assert.deepStrictEqual(plain(literals.literalValue()), {tag: 'Value', value: 42});
+    assert.deepStrictEqual(plain(literals.literalEmpty()), {tag: 'Empty'});
+    assert.deepStrictEqual(plain(literals.literalOrder()), {tag: 'Pair', left: 1, right: 2});
+    assert.strictEqual(literals.literalIdentity(), true);
+    assert.strictEqual(literals.literalEncoding(true, 7), 107);
+    assert.strictEqual(literals.literalEncoding(false, -3), -3);
+    assert.strictEqual(literals.literalEncodedOrder(), 102);
+    assert.strictEqual(literals.literalStatement(), 1);
+    const payload = {payload: 1};
+    const prototype = literals.literalPrototype(payload);
+    assert.strictEqual(Object.getPrototypeOf(prototype), vm.runInContext('Object.prototype', literals));
+    assert(Object.prototype.hasOwnProperty.call(prototype, '__proto__'));
+    assert.strictEqual(prototype.__proto__, payload);
+    assert(!literalCode.includes('({})'), literalCode);
+    assert(/return\s*\{/.test(literalCode), literalCode);
     const privateCode = compile(privateSource, flags);
     const privateScope = {};
     vm.runInNewContext(privateCode, privateScope);
