@@ -210,6 +210,7 @@ namespace Skew {
     const CALL = 16
     const CALL_INDIRECT = 17
     const DROP = 26
+    const SELECT = 27
     const LOCAL_GET = 32
     const LOCAL_SET = 33
     const LOCAL_TEE = 34
@@ -227,8 +228,11 @@ namespace Skew {
     const I32_EQ = 70
     const I32_NE = 71
     const I32_LT_S = 72
+    const I32_LT_U = 73
     const I32_GT_S = 74
+    const I32_GT_U = 75
     const I32_LE_S = 76
+    const I32_LE_U = 77
     const I32_GE_S = 78
     const F64_EQ = 97
     const F64_NE = 98
@@ -247,11 +251,18 @@ namespace Skew {
     const I32_SHL = 116
     const I32_SHR_S = 117
     const I32_SHR_U = 118
+    const F64_ABS = 153
     const F64_NEG = 154
+    const F64_CEIL = 155
+    const F64_FLOOR = 156
+    const F64_SQRT = 159
     const F64_ADD = 160
     const F64_SUB = 161
     const F64_MUL = 162
     const F64_DIV = 163
+    const F64_MIN = 164
+    const F64_MAX = 165
+    const I32_TRUNC_F64_U = 171
     const F64_CONVERT_I32_S = 183
   }
 
@@ -464,14 +475,33 @@ namespace Skew {
 
     def _coerce(from Type, to Type) {
       if from == to || _foreign(from) && _foreign(to) || _heap(from) && _heap(to) { return }
+      if _foreign(from) && to != null && _context.cache.isEquivalentToBool(to) {
+        _nativeCall(6, 1)
+        return
+      }
+      if _foreign(to) && from == null {
+        _op(WasmOpcode.DROP)
+        _number(1) # Permanent undefined handle.
+        return
+      }
+      if _foreign(to) && _context.cache.isEquivalentToBool(from) {
+        _op(WasmOpcode.I32_EQZ)
+        _op(WasmOpcode.I32_EQZ)
+        _number(3) # Permanent false/true handles.
+        _op(WasmOpcode.I32_ADD)
+        return
+      }
       if _foreign(from) || _foreign(to) || _heap(from) || _heap(to) {
         _host(_encode(_decode("a0", from), to), 1, _wasmType(to))
-      } else if to != null && _context.cache.isEquivalentToBool(to) && _wasmType(from) == 127 {
-        _op(WasmOpcode.I32_EQZ)
-        _op(WasmOpcode.I32_EQZ)
+      } else if to != null && _context.cache.isEquivalentToBool(to) {
+        if _wasmType(from) == 124 { _doubleTruth }
+        else {
+          _op(WasmOpcode.I32_EQZ)
+          _op(WasmOpcode.I32_EQZ)
+        }
       } else if _wasmType(from) != _wasmType(to) {
         if _wasmType(to) == 124 { _op(WasmOpcode.F64_CONVERT_I32_S) }
-        else { _host(to == _context.cache.boolType ? "booleanNumber(a0)" : "intNumber(a0)", 1) }
+        else { _nativeCall(5, 1) }
       }
     }
 
@@ -483,6 +513,10 @@ namespace Skew {
         for i in 0..arity { _op(WasmOpcode.DROP) }
         if result == 124 { _double(expression == "booleanNumber(true)" ? 1 : 0) }
         else { _number(expression == "booleanNumber(true)" ? 1 : 0) }
+        return
+      }
+      if arity == 0 && result == 127 && (expression == "hold(root)" || expression == "hold(dynamic.void(0))") {
+        _number(expression == "hold(root)" ? 2 : 1)
         return
       }
       _import(expression, _popTypes(arity), result)
@@ -531,10 +565,16 @@ namespace Skew {
       } else if opcode == WasmOpcode.I32_EQZ {
         _popTypes(1)
         _stack.append(127)
-      } else if opcode == WasmOpcode.F64_NEG || opcode == WasmOpcode.F64_CONVERT_I32_S {
+      } else if opcode == WasmOpcode.SELECT {
+        var types = _popTypes(3)
+        _stack.append(types[0])
+      } else if opcode == WasmOpcode.I32_TRUNC_F64_U {
+        _popTypes(1)
+        _stack.append(127)
+      } else if opcode >= WasmOpcode.F64_ABS && opcode <= WasmOpcode.F64_SQRT || opcode == WasmOpcode.F64_CONVERT_I32_S {
         _popTypes(1)
         _stack.append(124)
-      } else if opcode >= WasmOpcode.I32_EQ && opcode <= WasmOpcode.I32_GE_S || opcode >= WasmOpcode.F64_EQ && opcode <= WasmOpcode.F64_GE || opcode >= WasmOpcode.I32_ADD && opcode <= WasmOpcode.I32_SHR_U || opcode >= WasmOpcode.F64_ADD && opcode <= WasmOpcode.F64_DIV {
+      } else if opcode >= WasmOpcode.I32_EQ && opcode <= WasmOpcode.I32_GE_S || opcode >= WasmOpcode.F64_EQ && opcode <= WasmOpcode.F64_GE || opcode >= WasmOpcode.I32_ADD && opcode <= WasmOpcode.I32_SHR_U || opcode >= WasmOpcode.F64_ADD && opcode <= WasmOpcode.F64_MAX {
         _popTypes(2)
         _stack.append(opcode >= WasmOpcode.F64_ADD ? 124 : 127)
       }
@@ -599,9 +639,15 @@ namespace Skew {
     }
 
     # Helper kinds: 0 checks null, 1 resolves a method, 2 tests a heap type.
+    # Kinds 3 and 4 allocate structs/strings; 5 implements ToInt32; 6 tests handles.
     # Helpers are ordinary internal WASM functions, appended after initialization.
-    # The host is entered only on an exceptional path.
+    # Checks and dispatch enter the host only on an exceptional path.
     def _nativeCall(kind int, arity int) {
+      # String allocation delegates to the same chunk allocator as structs.
+      if kind == 4 && !(3 in _nativeHelperIndices) {
+        _nativeHelperIndices[3] = _functions.count + 1 + _nativeHelpers.count
+        _nativeHelpers.append(3)
+      }
       if !(kind in _nativeHelperIndices) {
         _nativeHelperIndices[kind] = _functions.count + 1 + _nativeHelpers.count
         _nativeHelpers.append(kind)
@@ -637,6 +683,86 @@ namespace Skew {
           _op(WasmOpcode.DROP)
           _op(WasmOpcode.END)
           _get(0)
+        } else if kind == 6 {
+          _begin([127], 127)
+          _get(0)
+          _number(4)
+          _op(WasmOpcode.I32_LE_U)
+          _op(WasmOpcode.IF)
+          _body.code.byte(64)
+          _get(0)
+          _number(2)
+          _op(WasmOpcode.I32_EQ)
+          _get(0)
+          _number(4)
+          _op(WasmOpcode.I32_EQ)
+          _op(WasmOpcode.I32_OR)
+          _op(WasmOpcode.RETURN)
+          _op(WasmOpcode.END)
+          _get(0)
+          _host("booleanNumber(read(a0))", 1)
+        } else if kind == 5 {
+          _begin([124], 127)
+          var magnitude = _local(124)
+          var result = _local(127)
+          _get(0)
+          _op(WasmOpcode.F64_ABS)
+          _set(magnitude)
+          # At 2^84 and above every finite f64 is a multiple of 2^32.
+          # NaN and infinities also produce zero under JS ToInt32 semantics.
+          _get(magnitude)
+          _double(19342813113834066795298816.0)
+          _op(WasmOpcode.F64_LT)
+          _op(WasmOpcode.I32_EQZ)
+          _op(WasmOpcode.IF)
+          _body.code.byte(64)
+          _number(0)
+          _op(WasmOpcode.RETURN)
+          _op(WasmOpcode.END)
+          _get(magnitude)
+          _get(magnitude)
+          _double(4294967296.0)
+          _op(WasmOpcode.F64_DIV)
+          _op(WasmOpcode.F64_FLOOR)
+          _double(4294967296.0)
+          _op(WasmOpcode.F64_MUL)
+          _op(WasmOpcode.F64_SUB)
+          _op(WasmOpcode.I32_TRUNC_F64_U)
+          _set(result)
+          _number(0)
+          _get(result)
+          _op(WasmOpcode.I32_SUB)
+          _get(result)
+          _get(0)
+          _double(0)
+          _op(WasmOpcode.F64_LT)
+          _op(WasmOpcode.SELECT)
+        } else if kind == 3 { _compileAllocator }
+        else if kind == 4 {
+          _begin([127], 127)
+          var pointer = _local(127)
+          _get(0)
+          _number(1073741816)
+          _op(WasmOpcode.I32_GT_U)
+          _op(WasmOpcode.IF)
+          _body.code.byte(64)
+          _host("stringTooLarge", 0)
+          _op(WasmOpcode.DROP)
+          _op(WasmOpcode.END)
+          _number(_classes.count + 1)
+          _get(0)
+          _number(2)
+          _op(WasmOpcode.I32_MUL)
+          _number(15)
+          _op(WasmOpcode.I32_ADD)
+          _number(-8)
+          _op(WasmOpcode.I32_AND)
+          _nativeCall(3, 2)
+          _set(pointer)
+          _get(pointer)
+          _get(0)
+          _storeWord(4)
+          _get(pointer)
         } else {
           _begin([127,127], 127)
           var descriptor = _local(127)
@@ -717,6 +843,74 @@ namespace Skew {
         }
         _op(WasmOpcode.END)
       }
+    }
+
+    def _heapGlobal(index int, store bool) {
+      _op(store ? WasmOpcode.GLOBAL_SET : WasmOpcode.GLOBAL_GET)
+      _body.code.uint(_globals.count + index)
+      if !store { _stack.append(127) }
+    }
+
+    def _storeWord(offset int) {
+      _op(WasmOpcode.I32_STORE)
+      _body.code.uint(2)
+      _body.code.uint(offset)
+    }
+
+    def _compileAllocator {
+      _begin([127,127], 127) # Type and aligned object size.
+      var size = _local(127)
+      var base = _local(127)
+      var chunk = _local(127)
+      _get(1)
+      _number(8) # Allocation-log link and size, separate from object fields.
+      _op(WasmOpcode.I32_ADD)
+      _set(size)
+      _heapGlobal(1, false)
+      _heapGlobal(0, false)
+      _op(WasmOpcode.I32_SUB)
+      _get(size)
+      _op(WasmOpcode.I32_LT_U)
+      _op(WasmOpcode.IF)
+      _body.code.byte(64)
+      _get(size)
+      _set(chunk)
+      _get(chunk)
+      _number(4096)
+      _op(WasmOpcode.I32_LT_U)
+      _op(WasmOpcode.IF)
+      _body.code.byte(64)
+      _number(4096)
+      _set(chunk)
+      _op(WasmOpcode.END)
+      _get(chunk)
+      _host("refill(a0)", 1)
+      _heapGlobal(0, true)
+      _heapGlobal(0, false)
+      _get(chunk)
+      _op(WasmOpcode.I32_ADD)
+      _heapGlobal(1, true)
+      _op(WasmOpcode.END)
+      _heapGlobal(0, false)
+      _set(base)
+      _get(base)
+      _heapGlobal(2, false)
+      _storeWord(0)
+      _get(base)
+      _get(size)
+      _storeWord(4)
+      _get(base)
+      _get(0)
+      _storeWord(8)
+      _get(base)
+      _heapGlobal(2, true)
+      _get(base)
+      _get(size)
+      _op(WasmOpcode.I32_ADD)
+      _heapGlobal(0, true)
+      _get(base)
+      _number(8)
+      _op(WasmOpcode.I32_ADD)
     }
 
     def _externalName(symbol Symbol) string { return symbol.rename != null ? symbol.rename : symbol.name }
@@ -823,6 +1017,9 @@ namespace Skew {
       _emit("var bytes = decode64(" + _quote(binary.base64) + ")\n")
       _emit("instance = dynamic.WebAssembly.Instance.new(dynamic.WebAssembly.Module.new(bytes), {\"host\": host})\n")
       _emit("memory = instance.exports.memory\n")
+      if 3 in _nativeHelperIndices {
+        _emit("heap = {\"cursor\": instance.exports.heapCursor, \"end\": instance.exports.heapEnd, \"head\": instance.exports.heapHead}\n")
+      }
       _emit("top = " + _heapStart.toString + "\n")
       _emit("nativeFunctionType = " + _classes.count.toString + "\n")
       _emit("stringType = " + (_classes.count + 1).toString + "\n")
@@ -950,7 +1147,7 @@ namespace Skew {
         _depth++
         _number(_classIndices.get(object.id, -1))
         _number(_sizes[object.id])
-        _host("alloc(a0,a1)", 2)
+        _nativeCall(3, 2)
         _set(0)
         _op(WasmOpcode.END)
         _depth--
@@ -1094,10 +1291,22 @@ namespace Skew {
       }
     }
 
+    def _doubleTruth {
+      var value = _local(124)
+      _set(value)
+      _get(value)
+      _double(0)
+      _op(WasmOpcode.F64_NE)
+      _get(value)
+      _get(value)
+      _op(WasmOpcode.F64_EQ) # NaN is false, as are both signed zeros.
+      _op(WasmOpcode.I32_AND)
+    }
+
     def _condition(node Node) {
       _expression(node)
-      if _foreign(node.resolvedType) { _host("booleanNumber(read(a0))", 1) }
-      else if _wasmType(node.resolvedType) == 124 { _host("booleanNumber(a0)", 1) }
+      if _foreign(node.resolvedType) { _nativeCall(6, 1) }
+      else if _wasmType(node.resolvedType) == 124 { _doubleTruth }
     }
 
     def _reference(node Node) {
@@ -1584,7 +1793,7 @@ namespace Skew {
       var first = node.callValue.nextSibling
       _expression(first)
       if name == "pointer" { return }
-      if name == "allocate" { _host("allocString(a0)", 1)
+      if name == "allocate" { _nativeCall(4, 1)
         return }
       if name == "length" {
         _nativeCall(0, 1)
@@ -1610,9 +1819,62 @@ namespace Skew {
       }
     }
 
+    def _mathExpression(node Node, symbol Symbol) bool {
+      var name = symbol.name
+      var binary = name == "min" || name == "max"
+      if !binary && name != "abs" && name != "floor" && name != "ceil" && name != "sqrt" { return false }
+      var type = symbol.resolvedType.returnType
+      if !_context.cache.isEquivalentToInt(type) && !_context.cache.isEquivalentToDouble(type) { return false }
+      var values List<int> = []
+      var function = symbol.asFunctionSymbol
+      for arg = node.callValue.nextSibling; arg != null; arg = arg.nextSibling {
+        var target = function.arguments[values.count].resolvedType
+        _expression(arg)
+        _coerce(arg.resolvedType, target)
+        var local = _local(_wasmType(target))
+        _set(local)
+        values.append(local)
+      }
+      var floating = _wasmType(type) == 124
+      if binary {
+        var result = values[0]
+        for i in 1..values.count {
+          _get(result)
+          _get(values[i])
+          if floating { _op(name == "min" ? WasmOpcode.F64_MIN : WasmOpcode.F64_MAX) }
+          else {
+            _get(result)
+            _get(values[i])
+            _op(name == "min" ? WasmOpcode.I32_LT_S : WasmOpcode.I32_GT_S)
+            _op(WasmOpcode.SELECT)
+          }
+          result = _local(_wasmType(type))
+          _set(result)
+        }
+        _get(result)
+      } else {
+        _get(values[0])
+        if !floating {
+          _number(0)
+          _get(values[0])
+          _op(WasmOpcode.I32_SUB)
+          _get(values[0])
+          _number(0)
+          _op(WasmOpcode.I32_GE_S)
+          _op(WasmOpcode.SELECT)
+        } else {
+          _op(name == "abs" ? WasmOpcode.F64_ABS : name == "floor" ? WasmOpcode.F64_FLOOR :
+            name == "ceil" ? WasmOpcode.F64_CEIL : WasmOpcode.F64_SQRT)
+        }
+      }
+      _coerce(type, node.resolvedType)
+      return true
+    }
+
     def _callExpression(node Node) {
       var value = node.callValue
       var symbol = node.symbol != null ? node.symbol : value.symbol
+      if symbol != null && symbol.isImported && symbol.parent == _context.cache.mathType.symbol && _mathExpression(node, symbol) { return }
       if symbol != null && symbol.isImported && symbol.parent != null && symbol.parent.name == "WasmStringMemory" {
         _stringMemory(node, symbol)
         return
@@ -1627,6 +1889,11 @@ namespace Skew {
           return
         }
         _expression(arg)
+        if value.asString == "void" {
+          _op(WasmOpcode.DROP)
+          _number(1) # Permanent undefined handle; operand effects already ran.
+          return
+        }
         _host("hold(dynamic." + value.asString + "(" + _decode("a0", arg.resolvedType) + "))", 1)
         return
       }
@@ -1687,7 +1954,11 @@ namespace Skew {
         } else {
           _call(functionIndex)
         }
-        if symbol.kind != .FUNCTION_CONSTRUCTOR { _coerce(symbol.resolvedType.returnType, node.resolvedType) }
+        # A statement discards the ABI's void placeholder. Boxing undefined
+        # would add a host call and a foreign handle for every successful assert.
+        if symbol.kind != .FUNCTION_CONSTRUCTOR && !(symbol.resolvedType.returnType == null && node.parent != null && node.parent.kind == .EXPRESSION) {
+          _coerce(symbol.resolvedType.returnType, node.resolvedType)
+        }
         return
       }
       var args List<string> = []
@@ -1815,13 +2086,16 @@ namespace Skew {
       memory.uint((_heapStart + 65535) / 65536)
       result.section(5, memory)
       var globals = WasmBytes.new
-      globals.uint(_globals.count)
+      globals.uint(_globals.count + (3 in _nativeHelperIndices ? 3 : 0))
       for variable in _globals {
         var type = _wasmType(variable.resolvedType)
         globals.bytes.append([type, 1])
         if type == 124 { globals.bytes.append([68,0,0,0,0,0,0,0,0]) }
         else { globals.bytes.append([65,0]) }
         globals.byte(11)
+      }
+      if 3 in _nativeHelperIndices {
+        for i in 0..3 { globals.bytes.append([127,1,65,0,11]) }
       }
       result.section(6, globals)
       # Only JS entry points need exports. Internal calls and dispatch use indices.
@@ -1857,7 +2131,7 @@ namespace Skew {
         if variable.isExported || _heap(variable.resolvedType) || _foreign(variable.resolvedType) { globalExports[i] = 0 }
       }
       var exports = WasmBytes.new
-      exports.uint(1 + visible.count + globalExports.count)
+      exports.uint(1 + visible.count + globalExports.count + (3 in _nativeHelperIndices ? 3 : 0))
       exports.name("memory")
       exports.byte(2)
       exports.uint(0)
@@ -1872,6 +2146,14 @@ namespace Skew {
         exports.name("g" + i.toString)
         exports.byte(3)
         exports.uint(i)
+      }
+      if 3 in _nativeHelperIndices {
+        var names = ["heapCursor", "heapEnd", "heapHead"]
+        for i in 0..3 {
+          exports.name(names[i])
+          exports.byte(3)
+          exports.uint(_globals.count + i)
+        }
       }
       result.section(7, exports)
       var elements = WasmBytes.new

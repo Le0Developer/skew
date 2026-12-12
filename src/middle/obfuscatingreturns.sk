@@ -15,6 +15,7 @@ namespace Skew.Obfuscating.ReturnConventions {
     const _counters List<VariableSymbol> = []
     const _counterLimit = 2 + ((Math.random * 4) as int)
     const _functionCounters IntMap<VariableSymbol> = {}
+    const _wasmTuples IntMap<ObjectSymbol> = {}
 
     def new(context PassContext, inventory NameInventory, boundaries BoundaryInventory) {
       _context = context
@@ -130,7 +131,9 @@ namespace Skew.Obfuscating.ReturnConventions {
         var id = node.symbol.forwarded.id
         var type = node.resolvedType
         var call = node.cloneAndStealChildren.withType(_tupleType(type))
-        node.become(Node.createIndex(call, _context.cache.createInt(_slots[id])).withType(type).withRange(node.range))
+        if _context.options.target is WebAssemblyTarget {
+          node.become(Node.createMemberReference(call, _tupleObject(type).variables[_slots[id]]).withRange(node.range))
+        } else { node.become(Node.createIndex(call, _context.cache.createInt(_slots[id])).withType(type).withRange(node.range)) }
       } else if node.kind == .RETURN && node.returnValue != null && enclosing != null && enclosing.id in _slots {
         var value = node.returnValue.remove
         var type = enclosing.resolvedType.returnType
@@ -157,9 +160,17 @@ namespace Skew.Obfuscating.ReturnConventions {
           candidates.append(variable)
         }
         var salt = 1 + ((Math.random * 252) as int)
-        var tuple = Node.createList.withType(_tupleType(type))
+        var wasm = _context.options.target is WebAssemblyTarget
+        var tuple = wasm ? Node.createSymbolCall(_tupleObject(type).functions[0]) : Node.createList.withType(_tupleType(type))
         for i in 0.._counts[enclosing.id] {
           tuple.appendChild(i == _slots[enclosing.id] ? Node.createSymbolReference(saved) : _junk(type, candidates, enclosing, salt + i))
+        }
+        if wasm {
+          for i in _counts[enclosing.id]..4 {
+            tuple.appendChild(_context.cache.isEquivalentToDouble(type) ? _context.cache.createDouble(0) :
+              _context.cache.isEquivalentToBool(type) ? _context.cache.createBool(false) :
+              type.isReference ? Node.createNull.withType(type) : Node.createInt(0).withType(type))
+          }
         }
         node.appendChild(tuple)
       }
@@ -210,7 +221,57 @@ namespace Skew.Obfuscating.ReturnConventions {
     }
 
     def _tupleType(type Type) Type {
+      if _context.options.target is WebAssemblyTarget { return _tupleObject(type).resolvedType }
       return _context.cache.createListType(_heterogeneous ? .DYNAMIC : type)
+    }
+
+    # Private return tuples use typed WASM structs instead of foreign JS arrays.
+    # Keep the decoy slots and calling convention without boxing scalar elements.
+    def _tupleObject(type Type) ObjectSymbol {
+      if type.id in _wasmTuples { return _wasmTuples[type.id] }
+      var object = ObjectSymbol.new(.OBJECT_CLASS, _inventory.fresh(true))
+      object.parent = _context.global
+      object.scope = ObjectScope.new(_context.global.scope, object)
+      object.state = .INITIALIZED
+      object.flags |= .IS_AUTOMATICALLY_GENERATED
+      object.resolvedType = Type.new(.SYMBOL, object)
+      _wasmTuples[type.id] = object
+      _context.global.objects.append(object)
+      _context.global.members[object.name] = object
+      var constructor = FunctionSymbol.new(.FUNCTION_CONSTRUCTOR, "new")
+      constructor.parent = object
+      constructor.scope = FunctionScope.new(object.scope, constructor)
+      constructor.state = .INITIALIZED
+      constructor.flags |= .IS_AUTOMATICALLY_GENERATED
+      constructor.resolvedType = Type.new(.SYMBOL, constructor)
+      constructor.resolvedType.argumentTypes = []
+      constructor.resolvedType.returnType = object.resolvedType
+      constructor.returnType = Node.createType(object.resolvedType)
+      constructor.block = Node.createBlock
+      constructor.this = VariableSymbol.new(.VARIABLE_ARGUMENT, "self")
+      constructor.this.initializeWithType(object.resolvedType)
+      constructor.this.flags |= .IS_CONST
+      for i in 0..4 {
+        var name = "v" + i.toString
+        var field = VariableSymbol.new(.VARIABLE_INSTANCE, name)
+        field.parent = object
+        field.scope = object.scope
+        field.initializeWithType(type)
+        object.variables.append(field)
+        object.members[name] = field
+        var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, name)
+        argument.scope = constructor.scope
+        argument.initializeWithType(type)
+        constructor.scope.reserveName(name, argument)
+        constructor.arguments.append(argument)
+        constructor.resolvedType.argumentTypes.append(type)
+        var target = Node.createMemberReference(Node.createSymbolReference(constructor.this), field)
+        constructor.block.appendChild(Node.createExpression(Node.createBinary(.ASSIGN, target, Node.createSymbolReference(argument)).withType(type)))
+      }
+      constructor.argumentOnlyType = _context.cache.createLambdaType(constructor.resolvedType.argumentTypes, null)
+      object.functions.append(constructor)
+      object.members["new"] = constructor
+      return object
     }
 
     def _update(enclosing FunctionSymbol, visible List<VariableSymbol>) Node {

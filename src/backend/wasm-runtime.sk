@@ -9,6 +9,7 @@ var hostRequire = dynamic.typeof(dynamic.require) != \"undefined\" ? dynamic.req
 var exported dynamic
 var instance dynamic
 var memory dynamic
+var heap dynamic
 var cachedView dynamic
 var bridges = dynamic.Map.new()
 var top dynamic = 8
@@ -17,7 +18,7 @@ var exceptionTag dynamic
 var blocks = dynamic.Map.new()
 var free dynamic = []
 var foreign = dynamic.Map.new()
-var nextHandle dynamic = 1
+var nextHandle dynamic = 5
 var pending = dynamic.Set.new()
 var wrappers = dynamic.Map.new()
 var pointers = dynamic.WeakMap.new()
@@ -49,8 +50,14 @@ def decode64(text string) dynamic {
   return dynamic.Uint8Array.new(out)
 }
 
+# Stable handles for null, undefined, the root object, false and true need no
+# foreign-table entries and can be created or tested directly inside WASM.
 def hold(value dynamic) dynamic {
   if value == null { return 0 }
+  if value == dynamic.void(0) { return 1 }
+  if value == root { return 2 }
+  if value == false { return 3 }
+  if value == true { return 4 }
   if nextHandle > 4294967295.0 { throw dynamic.RangeError.new(\"Foreign handle table exhausted\") }
   var handle = nextHandle++
   foreign.set(handle, value)
@@ -61,6 +68,10 @@ def hold(value dynamic) dynamic {
 def read(handle dynamic) dynamic {
   handle = handle >>> 0
   if handle == 0 { return null }
+  if handle == 1 { return dynamic.void(0) }
+  if handle == 2 { return root }
+  if handle == 3 { return false }
+  if handle == 4 { return true }
   if !foreign.has(handle) { throw dynamic.Error.new(\"Invalid foreign handle\") }
   return foreign.get(handle)
 }
@@ -150,7 +161,7 @@ def store(address dynamic, value dynamic) {
   memoryView.setFloat64(address, value, true)
 }
 
-def alloc(type dynamic, size dynamic) dynamic {
+def reserve(size dynamic) dynamic {
   var pointer dynamic = 0
   for i in 0..(free.length as int) {
     if free[i].size >= size {
@@ -174,10 +185,44 @@ def alloc(type dynamic, size dynamic) dynamic {
     top = end
   }
   dynamic.Uint8Array.new(memory.buffer, pointer, size).fill(0)
+  return pointer
+}
+
+# WASM allocates structs and strings within reserved chunks. Its linked log
+# lives before each allocation, outside the object's existing eight-byte header.
+def flushAllocations {
+  if heap == null { return }
+  var record = heap.head.value >>> 0
+  heap.head.value = 0
+  while record {
+    var pointer = record + 8
+    blocks.set(pointer, {\"type\": word(pointer), \"size\": word(record + 4), \"base\": record})
+    record = word(record)
+  }
+}
+
+def releaseHeapTail {
+  if heap == null { return }
+  var cursor = heap.cursor.value >>> 0
+  var end = heap.end.value >>> 0
+  if cursor < end { free.push({\"p\": cursor, \"size\": end - cursor}) }
+  heap.cursor.value = 0
+  heap.end.value = 0
+}
+
+def refill(size dynamic) dynamic {
+  releaseHeapTail
+  return reserve(size >>> 0)
+}
+
+def alloc(type dynamic, size dynamic) dynamic {
+  var pointer = reserve(size)
   memoryView.setUint32(pointer, type, true)
   blocks.set(pointer, {\"type\": type, \"size\": size})
   return pointer
 }
+
+def stringTooLarge dynamic { throw dynamic.RangeError.new(\"String too large\") }
 
 # Strings use the ordinary traced heap: type/length header, then UTF-16 units.
 # JS strings only exist while crossing a host boundary.
@@ -228,6 +273,7 @@ def unwrap(value dynamic) dynamic {
 }
 
 def wrap(pointer dynamic) dynamic {
+  flushAllocations
   pointer = pointer >>> 0
   if !pointer { return null }
   var old = wrappers.get(pointer)
@@ -255,6 +301,8 @@ def wrap(pointer dynamic) dynamic {
 }
 
 def collect {
+  flushAllocations
+  releaseHeapTail
   # Collection only runs with no suspended WASM frames, including reentrant imports.
   var marked = dynamic.Set.new()
   var handles = dynamic.Set.new(pending)
@@ -275,7 +323,7 @@ def collect {
   blocks.forEach((block dynamic, pointer dynamic) => {
     if !block.literal && !marked.has(pointer) {
       blocks.delete(pointer)
-      free.push({\"p\": pointer, \"size\": block.size})
+      free.push({\"p\": block.base ? block.base : pointer, \"size\": block.size})
     }
   })
   foreign.forEach((value dynamic, handle dynamic) => {
@@ -396,6 +444,7 @@ def makeObject(values dynamic) dynamic {
 
 
 def adoptNative(pointer dynamic, constructor dynamic, args dynamic) dynamic {
+  flushAllocations
   pointer = pointer >>> 0
   var block = blocks.get(pointer)
   var layout = bridges.get(block.type)
@@ -437,6 +486,7 @@ def nativeDescendants(roots dynamic) dynamic {
 }
 
 def retainNativeObjects {
+  flushAllocations
   nativeOwners.set(root, nativeDescendants(globalRoots()))
   wrappers.forEach((reference dynamic, pointer dynamic) => {
     var owner = reference.deref()

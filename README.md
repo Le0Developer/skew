@@ -91,10 +91,18 @@ boundaries; Unicode case conversion uses JS as a fallback. JS-backed collections
 imported objects, dynamic values, and erased generic values use JS-table handles.
 Dynamic operations and imported calls cross generated WASM imports. Named and
 string-keyed property reads share getter imports; literal keys are decoded once.
+Null, undefined, booleans, and the root object use permanent foreign handles.
+Boxing booleans and testing these constant handles stay inside WASM.
+Numeric casts and `Math.abs`, `min`, `max`, `floor`, `ceil`, and `sqrt` run inside
+WASM. Private obfuscated return tuples use typed structs instead of JS arrays.
 
 The runtime traces struct references from globals and live JS wrappers, reclaims
 unreachable structs (including cycles), releases unused foreign handles, and reuses
-freed memory. Collection runs before outermost calls from JS into WASM, including
+freed memory. Structs and temporary strings allocate within WASM-managed 4 KiB
+chunks; JS is called to refill a chunk instead of for each object. An eight-byte
+allocation record precedes each native allocation, outside its object header.
+Records are registered with GC before wrapping objects or tracing roots, and
+unused chunk tails are reclaimed. Collection runs before outermost calls from JS into WASM, including
 argument conversion, and is suppressed during reentrant imports. This avoids
 stack scanning, but a long single call can grow the heap until it returns. WASM
 memory grows without shrinking. JS wrappers use `WeakRef`, so their reclamation
