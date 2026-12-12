@@ -111,6 +111,38 @@ def getProperty(object dynamic, key dynamic) dynamic {
   return hold(read(object)[propertyKey(key)])
 }
 
+# Property imports share one JS callback across native i32/f64 signatures.
+# Kinds describe the receiver, input and assignment result without boxing them
+# through additional host calls. Property names are native UTF-16 strings.
+def propertyValue(value dynamic, kind dynamic) dynamic {
+  switch kind {
+    case 0 { return read(value) }
+    case 1 { return toJSString(value) }
+    case 2 { return wrap(value) }
+    case 3 { return !!value }
+    case 6 { return dynamic.void(0) }
+  }
+  return value
+}
+
+def setProperty(object dynamic, key dynamic, value dynamic, kinds dynamic) dynamic {
+  var target = propertyValue(object, (kinds >>> 3) & 7)
+  var name = propertyKey(key)
+  var decoded = propertyValue(value, kinds & 7)
+  target[name] = decoded
+  var result = kinds >>> 6
+  if result == (kinds & 7) && result <= 2 { return value }
+  switch result {
+    case 0 { return hold(decoded) }
+    case 1 { return fromJSString(decoded) }
+    case 2 { return unwrap(decoded) }
+    case 3 { return booleanNumber(decoded) }
+    case 4 { return intNumber(decoded) }
+    case 5 { return number(decoded) }
+  }
+  return 0
+}
+
 def nullPointer dynamic {
   throw dynamic.TypeError.new(\"Null Skew object\")
 }

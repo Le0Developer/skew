@@ -90,7 +90,8 @@ splitting, joining, and ASCII case conversion run in WASM. Strings convert at JS
 boundaries; Unicode case conversion uses JS as a fallback. JS-backed collections,
 imported objects, dynamic values, and erased generic values use JS-table handles.
 Dynamic operations and imported calls cross generated WASM imports. Named and
-string-keyed property reads share getter imports; literal keys are decoded once.
+string-keyed property reads share getter imports, and writes share a setter
+callback across typed signatures; literal keys are decoded once.
 Null, undefined, booleans, and the root object use permanent foreign handles.
 Boxing booleans and testing these constant handles stay inside WASM.
 Numeric casts and `Math.abs`, `min`, `max`, `floor`, `ceil`, and `sqrt` run inside

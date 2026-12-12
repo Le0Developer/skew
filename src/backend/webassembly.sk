@@ -1374,6 +1374,20 @@ namespace Skew {
       }
     }
 
+    def _propertyKind(type Type) int {
+      if type == null { return 6 }
+      if _context.cache.isEquivalentToString(type) { return 1 }
+      if _foreign(type) { return 0 }
+      if _heap(type) { return 2 }
+      if _context.cache.isEquivalentToBool(type) { return 3 }
+      return _wasmType(type) == 124 ? 5 : 4
+    }
+
+    def _setProperty(receiver Type, value Type, result Type) {
+      _number((_propertyKind(receiver) << 3) | _propertyKind(value) | (_propertyKind(result) << 6))
+      _host("setProperty(a0,a1,a2,a3)", 4, _wasmType(result))
+    }
+
     def _hostReference(node Node) {
       var symbol = node.symbol
       if node.kind == .NAME && symbol == null && node.asString == "dynamic" {
@@ -1486,11 +1500,16 @@ namespace Skew {
         _expression(left.indexLeft)
         _expression(left.indexRight)
         _expression(right)
-        _host(_encode("(" + _decode("a0", left.indexLeft.resolvedType) + "[" + _decode("a1", left.indexRight.resolvedType) + "] = " + _decode("a2", right.resolvedType) + ")", left.resolvedType), 3, _wasmType(left.resolvedType))
+        if _context.cache.isEquivalentToString(left.indexRight.resolvedType) {
+          _setProperty(left.indexLeft.resolvedType, right.resolvedType, left.resolvedType)
+        } else {
+          _host(_encode("(" + _decode("a0", left.indexLeft.resolvedType) + "[" + _decode("a1", left.indexRight.resolvedType) + "] = " + _decode("a2", right.resolvedType) + ")", left.resolvedType), 3, _wasmType(left.resolvedType))
+        }
       } else if left.kind == .DOT {
         _expression(left.dotTarget)
+        _literalString(symbol != null ? _externalName(symbol) : left.asString)
         _expression(right)
-        _host(_encode("(" + _decode("a0", left.dotTarget.resolvedType) + "[" + _quote(symbol != null ? _externalName(symbol) : left.asString) + "]=" + _decode("a1", right.resolvedType) + ")", left.resolvedType), 2, _wasmType(left.resolvedType))
+        _setProperty(left.dotTarget.resolvedType, right.resolvedType, left.resolvedType)
       } else if left.kind == .NAME && (symbol == null || symbol.isImported) {
         _expression(right)
         var hostName = symbol != null ? _fullName(symbol) : left.asString
@@ -1537,7 +1556,11 @@ namespace Skew {
           _expression(node.assignIndexLeft)
           _expression(node.assignIndexCenter)
           _expression(node.assignIndexRight)
-          _host(_encode("(" + _decode("a0", node.assignIndexLeft.resolvedType) + "[" + _decode("a1", node.assignIndexCenter.resolvedType) + "]=" + _decode("a2", node.assignIndexRight.resolvedType) + ")", node.resolvedType), 3, _wasmType(node.resolvedType))
+          if _context.cache.isEquivalentToString(node.assignIndexCenter.resolvedType) {
+            _setProperty(node.assignIndexLeft.resolvedType, node.assignIndexRight.resolvedType, node.resolvedType)
+          } else {
+            _host(_encode("(" + _decode("a0", node.assignIndexLeft.resolvedType) + "[" + _decode("a1", node.assignIndexCenter.resolvedType) + "]=" + _decode("a2", node.assignIndexRight.resolvedType) + ")", node.resolvedType), 3, _wasmType(node.resolvedType))
+          }
         }
         case .INITIALIZER_LIST {
           var values List<string> = []

@@ -293,6 +293,7 @@ def test_wasm():
   run_js('tests/wasm/native-access.js', ['out/skew-api.js'])
   run_js('tests/wasm/imports.js', ['out/skew-api.js'])
   run_js('tests/wasm/property-gets.js', ['out/skew-api.js'])
+  run_js('tests/wasm/property-sets.js', ['out/skew-api.js'])
   run_js('tests/wasm/strings.js', ['out/skew-api.js'])
   run_js('tests/wasm/crossings.js', ['out/skew-api.js'])
   run_js('tests/wasm/numeric-crossings.js', ['out/skew-api.js'])
