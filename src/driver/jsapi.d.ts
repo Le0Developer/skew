@@ -59,6 +59,8 @@ declare module "skew" {
     encodeIntegers?: boolean
     obfuscateVirtualMethods?: boolean
     jsMangle?: boolean
+    /** Experimental private scalar record arrays; may reduce runtime performance. */
+    jsArrayRecords?: boolean
     jsMinify?: boolean
     jsSourceMap?: boolean
     outputDirectory?: string

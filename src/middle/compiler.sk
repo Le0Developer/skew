@@ -60,6 +60,7 @@ namespace Skew {
     var jsSimplifyForwardingLambdas = false # Internal WASM imports have fixed argument counts
     var jsHostThis string = null # Internal glue receiver captured from the enclosing JS scope
     var jsMangle = false
+    var jsArrayRecords = false # Experimental representation for private scalar records
     var jsMinify = false
     var jsSourceMap = false
     var outputDirectory string = null

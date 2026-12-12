@@ -67,6 +67,8 @@ namespace Skew {
     var _namespacePrefix = ""
     var _previousNode Node = null
     var _previousSymbol Symbol = null
+    const _arrayRecords IntMap<ObjectSymbol> = {}
+    const _arrayFieldIndices IntMap<int> = {}
 
     # There's this stupid corner case in JavaScript syntax where a for-in loop
     # allows the variable to be initialized. That looks like this:
@@ -162,6 +164,7 @@ namespace Skew {
         _maybeInlineFunctions(global)
       }
       shakingPass(global, _cache.entryPointSymbol, .IGNORE_TYPES)
+      if _options.jsArrayRecords { _findArrayRecords(global) }
       _prepareGlobal(global)
       _convertLambdasToFunctions(global)
       var objects = _sortedObjects(global)
@@ -453,6 +456,121 @@ namespace Skew {
           }
         }
       }
+    }
+
+    # Start conservatively: only scalar records with a positional constructor,
+    # and only uses that keep the instance inside typed variables and field access.
+    # In particular, even an unexported class can escape through a public function.
+    def _findArrayRecords(global ObjectSymbol) {
+      _collectArrayRecords(global)
+      _checkArrayRecordObject(global)
+      for object in _arrayRecords.values {
+        var index = 0
+        for statement = object.functions[0].block.firstChild; statement != null; statement = statement.nextSibling {
+          _arrayFieldIndices[statement.expressionValue.binaryLeft.symbol.id] = index++
+        }
+      }
+    }
+
+    def _collectArrayRecords(object ObjectSymbol) {
+      for child in object.objects { _collectArrayRecords(child) }
+      if object.kind != .OBJECT_CLASS || object.isImportedOrExported || object.isObfuscationRecord ||
+          object.baseClass != null || object.extends != null || object.implements != null ||
+          object.mixins != null || object.parameters != null || object.enumVariants != null ||
+          !object.objects.isEmpty || object.functions.count != 1 {
+        return
+      }
+      var constructor = object.functions[0]
+      if constructor.kind != .FUNCTION_CONSTRUCTOR || constructor.isImportedOrExported || constructor.block == null ||
+          constructor.arguments.count != object.variables.count {
+        return
+      }
+      var fields IntMap<int> = {}
+      for field in object.variables {
+        if field.kind != .VARIABLE_INSTANCE || field.isImportedOrExported ||
+            !(_cache.isNumeric(field.resolvedType) || field.resolvedType == _cache.boolType || field.resolvedType == _cache.stringType) {
+          return
+        }
+        fields[field.id] = 0
+      }
+      var index = 0
+      for statement = constructor.block.firstChild; statement != null; statement = statement.nextSibling {
+        if statement.kind != .EXPRESSION || statement.expressionValue.kind != .ASSIGN || index >= constructor.arguments.count { return }
+        var assign = statement.expressionValue
+        var left = assign.binaryLeft
+        if left.kind != .DOT || left.symbol == null || !(left.symbol.id in fields) ||
+            !_isReferenceTo(left.dotTarget, constructor.this) ||
+            assign.binaryRight.kind != .NAME || assign.binaryRight.symbol != constructor.arguments[index] ||
+            left.resolvedType != constructor.arguments[index].resolvedType {
+          return
+        }
+        fields.remove(left.symbol.id)
+        index++
+      }
+      if fields.isEmpty && index == constructor.arguments.count { _arrayRecords[object.id] = object }
+    }
+
+    def _rejectArrayRecordType(type Type) {
+      if type == null { return }
+      if type.symbol != null { _arrayRecords.remove(type.symbol.id) }
+      if type.substitutions != null {
+        for substitution in type.substitutions { _rejectArrayRecordType(substitution) }
+      }
+      if type.kind == .LAMBDA {
+        for argument in type.argumentTypes { _rejectArrayRecordType(argument) }
+        _rejectArrayRecordType(type.returnType)
+      }
+    }
+
+    def _checkArrayRecordObject(object ObjectSymbol) {
+      if object.baseClass != null { _arrayRecords.remove(object.baseClass.id) }
+      for child in object.objects { _checkArrayRecordObject(child) }
+      for function in object.functions {
+        for argument in function.arguments { _rejectArrayRecordType(argument.resolvedType) }
+        if function.kind != .FUNCTION_CONSTRUCTOR { _rejectArrayRecordType(function.resolvedType.returnType) }
+        _checkArrayRecordNode(function.block)
+      }
+      for variable in object.variables {
+        if variable.isImportedOrExported || variable.kind == .VARIABLE_INSTANCE { _rejectArrayRecordType(variable.resolvedType) }
+        _checkArrayRecordNode(variable.value)
+        if variable.value != null && variable.value.resolvedType != variable.resolvedType { _rejectArrayRecordType(variable.value.resolvedType) }
+      }
+    }
+
+    def _checkArrayRecordNode(node Node) {
+      if node == null { return }
+      var parent = node.parent
+      var type = node.resolvedType
+      var symbol = node.symbol
+      if node.kind == .TYPE_CHECK { _rejectArrayRecordType(node.typeCheckType.resolvedType) }
+      if node.kind == .CAST && node.castValue.resolvedType != .NULL && node.castValue.resolvedType != type {
+        _rejectArrayRecordType(type)
+      }
+      if symbol != null && symbol.id in _arrayRecords {
+        # A class reference is only allowed as the target of a constructor call.
+        var constructorTarget = parent != null && parent.kind == .DOT && parent.symbol != null &&
+          parent.symbol.kind == .FUNCTION_CONSTRUCTOR && parent.parent != null && parent.parent.kind == .CALL
+        var nullCast = node.kind == .TYPE && parent != null && parent.kind == .CAST && parent.castValue.resolvedType == .NULL
+        if !constructorTarget && !nullCast {
+          _arrayRecords.remove(symbol.id)
+        }
+      }
+      if symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR && symbol.parent.id in _arrayRecords &&
+          node.kind != .CALL && (parent == null || parent.kind != .CALL || parent.callValue != node) {
+        _arrayRecords.remove(symbol.parent.id)
+      }
+      if type != null && type.symbol != null && type.symbol.id in _arrayRecords && node.kind.isExpression && node.kind != .TYPE &&
+          (symbol == null || !symbol.kind.isObject) {
+        var safe = parent == null || parent.kind == .EXPRESSION ||
+          parent.kind == .DOT && parent.dotTarget == node && parent.symbol != null && parent.symbol.kind == .VARIABLE_INSTANCE && parent.symbol.parent == type.symbol ||
+          parent.kind == .VARIABLE && parent.symbol.resolvedType == type && !parent.symbol.isImportedOrExported ||
+          parent.kind == .ASSIGN && parent.binaryLeft.resolvedType == type && parent.binaryRight.resolvedType == type ||
+          (parent.kind == .EQUAL || parent.kind == .NOT_EQUAL) &&
+            (parent.binaryLeft.resolvedType == type || parent.binaryLeft.resolvedType == .NULL) &&
+            (parent.binaryRight.resolvedType == type || parent.binaryRight.resolvedType == .NULL)
+        if !safe { _arrayRecords.remove(type.symbol.id) }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _checkArrayRecordNode(child) }
     }
 
     def _prepareGlobal(global ObjectSymbol) {
@@ -766,7 +884,7 @@ namespace Skew {
     }
 
     def _emitObject(symbol ObjectSymbol) {
-      if symbol.isImported || symbol.isObfuscationRecord {
+      if symbol.isImported || symbol.isObfuscationRecord || symbol.id in _arrayRecords {
         return
       }
 
@@ -1492,7 +1610,9 @@ namespace Skew {
 
         case .DOT {
           _emitExpression(node.dotTarget, .MEMBER)
-          if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE && node.symbol.asVariableSymbol.obfuscationIndex >= 0 {
+          if node.symbol != null && node.symbol.id in _arrayFieldIndices {
+            _emit("[\(_arrayFieldIndices[node.symbol.id])]")
+          } else if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE && node.symbol.asVariableSymbol.obfuscationIndex >= 0 {
             _emit("[\(node.symbol.asVariableSymbol.obfuscationIndex)]")
           } else {
             _emit("." + (node.symbol != null ? _mangleName(node.symbol) : node.asString))
@@ -1518,6 +1638,15 @@ namespace Skew {
         }
 
         case .CALL {
+          if node.symbol != null && node.symbol.kind == .FUNCTION_CONSTRUCTOR && node.symbol.parent.id in _arrayRecords {
+            _emit("[")
+            for child = node.callValue.nextSibling; child != null; child = child.nextSibling {
+              if child != node.callValue.nextSibling { _emit("," + _space) }
+              _emitExpression(child, .COMMA)
+            }
+            _emit("]")
+            return
+          }
           if node.symbol != null && node.symbol.kind == .FUNCTION_CONSTRUCTOR && node.symbol.parent.asObjectSymbol.enumVariants != null {
             _emit("({})")
             return

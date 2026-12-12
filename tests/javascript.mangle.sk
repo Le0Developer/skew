@@ -2881,16 +2881,12 @@ def main double {
 }
 ", "
 (function(d) {
-  function c(a) {
-    this.a = a;
-  }
-
   d.main = function() {
-    var a = new c(1), b = a;
-    return a.a = b.a + 1, a.a = b.a + 1, a.a;
+    var a = [1], b = a;
+    return a[0] = b[0] + 1, a[0] = b[0] + 1, a[0];
   };
 })(this);
-").jsMangle
+").jsMangle.withOptions(options => { options.jsArrayRecords = true })
 
 test("
 @entry

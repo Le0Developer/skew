@@ -68,6 +68,7 @@ namespace Skew.API {
     options.encodeIntegers = dynamic.typeof(args.encodeIntegers) == "undefined" ? obfuscate : !!args.encodeIntegers
     options.obfuscateVirtualMethods = dynamic.typeof(args.obfuscateVirtualMethods) == "undefined" ? obfuscate : !!args.obfuscateVirtualMethods
     options.jsMangle = !!args.jsMangle || release
+    options.jsArrayRecords = !!args.jsArrayRecords
     options.jsMinify = !!args.jsMinify || release
     options.jsSourceMap = !!args.jsSourceMap
     options.emitComments = !!args.emitComments
