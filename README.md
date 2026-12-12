@@ -2,6 +2,9 @@
 
 Visit https://evanw.github.io/skew-lang.org/ for more information and a live demo of the compiler.
 
+[Tagged enums](docs/tagged-enums.md) support generic payloads, `if let` destructuring,
+exhaustive `match` statements, and stable exported JavaScript values.
+
 Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
 - `--encode-enum-values`: permute internal enum values within 0–255 (a larger power-of-two range for enums with more than 256 cases), translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.

@@ -173,6 +173,8 @@ namespace Skew {
   }
 
   flags NodeFlags {
+    IS_ENUM_MATCH
+    IS_ENUM_IF_LET
     # This flag is only for blocks. A simple control flow analysis is run
     # during code resolution and blocks where control flow reaches the end of
     # the block have this flag set.

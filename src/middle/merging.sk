@@ -58,6 +58,13 @@ namespace Skew.Merging {
         return false
       }
 
+      # Tagged enum declarations are sealed; only namespace additions merge.
+      if child.kind != .OBJECT_NAMESPACE && other.kind != .OBJECT_NAMESPACE && (
+          child.enumVariants != null || other.kind == .OBJECT_CLASS && other.asObjectSymbol.enumVariants != null) {
+        log.semanticErrorDuplicateSymbol(child.range, child.name, other.range)
+        return true
+      }
+
       # Can only merge with another of the same kind or with a namespace
       if other.kind == .OBJECT_NAMESPACE {
         var swap = other.range
@@ -73,6 +80,14 @@ namespace Skew.Merging {
 
       # Classes can only have one base type
       var object = other.asObjectSymbol
+      if child.enumVariants != null {
+        if object.enumVariants != null {
+          log.semanticErrorDuplicateSymbol(child.range, child.name, object.range)
+          return true
+        }
+        object.enumVariants = child.enumVariants
+        object.enumTag = child.enumTag
+      }
       if child.extends != null {
         if object.extends != null {
           log.semanticErrorDuplicateBaseType(child.extends.range, child.name, object.extends.range)

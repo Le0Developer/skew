@@ -275,6 +275,7 @@ def test_js():
   # Release
   skewc_js('out/skewc.js', 'out/test.min.js', build='TEST', release=True)
   run_js('out/test.min.js', [])
+  run_js('tests/native/tagged-enums.js', ['out/skewc.js'])
 
 @job
 def test_wasm():

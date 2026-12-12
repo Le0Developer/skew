@@ -49,7 +49,7 @@ namespace Skew.Obfuscating.Layout {
     }
 
     def _split(owner ObjectSymbol) {
-      if owner.kind != .OBJECT_CLASS || owner.isImportedOrExported || _boundaries.isExposed(owner) { return }
+      if owner.kind != .OBJECT_CLASS || owner.enumVariants != null || owner.isImportedOrExported || _boundaries.isExposed(owner) { return }
       # An imported base can contain properties invisible to the compiler.
       for base = owner.baseClass; base != null; base = base.baseClass {
         if base.isImported || base.id in _earlyConstruction { return }

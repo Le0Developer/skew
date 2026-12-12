@@ -1,0 +1,143 @@
+namespace Skew {
+  # Kept through resolution for pattern checking. Runtime code uses ordinary
+  # classes, fields, and factory functions after lowering.
+  class EnumVariant {
+    var factory FunctionSymbol
+    var payload List<VariableSymbol>
+    var fields List<VariableSymbol>
+    var tag Node
+    var allocation Node
+  }
+}
+
+namespace Skew.Parsing {
+  def parseEnumPayload(context ParserContext) List<VariableSymbol> {
+    var result List<VariableSymbol> = []
+    var firstIsUnnamed = false
+    context.skipWhitespace
+    while !context.eat(.RIGHT_PARENTHESIS) {
+      var range = context.current.range
+      var name string = null
+      if context.peek(.IDENTIFIER) && (context.peek(.IDENTIFIER, 1) || context.peek(.DYNAMIC, 1)) {
+        name = context.next.range.toString
+      }
+      var type = parseType(context)
+      if type == null { return null }
+      if result.isEmpty { firstIsUnnamed = name == null }
+      var argument = VariableSymbol.new(.VARIABLE_ARGUMENT, name != null ? name : "value\(result.count)")
+      argument.range = range
+      argument.type = type
+      result.append(argument)
+      if !context.eat(.COMMA) {
+        if !context.expect(.RIGHT_PARENTHESIS) { return null }
+        break
+      }
+      context.skipWhitespace
+    }
+    # A single unnamed payload gets a useful public field name.
+    if result.count == 1 && firstIsUnnamed { result[0].name = "value" }
+    return result
+  }
+
+  def lowerTaggedEnum(context ParserContext, object ObjectSymbol) {
+    if object.extends != null || object.implements != null || object.mixins != null || !object.objects.isEmpty || !object.functions.isEmpty {
+      context.log.append(context.log.newError(object.range, "Tagged enums only support variant declarations"))
+    }
+    object.kind = .OBJECT_CLASS
+    object.enumVariants = []
+    var cases = object.variables
+    object.variables = []
+    var tagField = VariableSymbol.new(.VARIABLE_INSTANCE, "tag")
+    tagField.name = "enumTag\(tagField.id)"
+    object.enumTag = tagField
+    tagField.type = Node.createType(.DYNAMIC)
+    tagField.range = object.range
+    tagField.parent = object
+    tagField.flags |= .IS_AUTOMATICALLY_GENERATED
+    object.variables.append(tagField)
+
+    var constructor = FunctionSymbol.new(.FUNCTION_CONSTRUCTOR, "new")
+    constructor.range = object.range
+    constructor.parent = object
+    constructor.block = Node.createBlock.withRange(object.range)
+    constructor.flags |= .IS_GETTER | .IS_INLINING_PREVENTED | .IS_PROTECTED
+    object.functions.append(constructor)
+
+    for variable in cases {
+      if variable.kind != .VARIABLE_ENUM_OR_FLAGS {
+        context.log.append(context.log.newError(variable.range, "Tagged enums cannot declare instance fields"))
+        continue
+      }
+      var payload = variable.enumPayload
+      if payload == null { payload = [] }
+      var function = FunctionSymbol.new(.FUNCTION_GLOBAL, variable.name)
+      function.range = variable.range
+      function.parent = object
+      function.annotations = variable.annotations
+      function.comments = variable.comments
+      function.arguments = payload
+      # Resolution fills in the parameterized type after merging declarations.
+      function.returnType = Node.createName(object.name).withRange(object.range)
+      function.block = Node.createBlock.withRange(variable.range)
+      if payload.isEmpty { function.flags |= .IS_GETTER }
+      object.functions.append(function)
+
+      var result = VariableSymbol.new(.VARIABLE_LOCAL, "enumResult\(function.id)")
+      result.range = variable.range
+      result.value = Node.createDot(function.returnType.clone, "new").withRange(variable.range)
+      function.block.appendChild(Node.createVariables.appendChild(Node.createVariable(result)))
+      var tag = Node.createInt(object.enumVariants.count).withRange(variable.range)
+      function.block.appendChild(Node.createExpression(Node.createBinary(.ASSIGN,
+        Node.createDot(Node.createName(result.name), tagField.name), tag).withRange(variable.range)))
+      var names StringMap<bool> = {"tag": true}
+      var fields List<VariableSymbol> = []
+      for argument in payload {
+        if argument.name in names {
+          context.log.append(context.log.newError(argument.range, "Duplicate or reserved enum payload name \"\(argument.name)\""))
+        }
+        names[argument.name] = true
+        var field = VariableSymbol.new(.VARIABLE_INSTANCE, "")
+        field.name = "enumPayload\(field.id)"
+        field.range = argument.range
+        field.parent = object
+        field.flags |= .IS_AUTOMATICALLY_GENERATED
+        field.type = argument.type.clone
+        object.variables.append(field)
+        fields.append(field)
+        function.block.appendChild(Node.createExpression(Node.createBinary(.ASSIGN,
+          Node.createDot(Node.createName(result.name), field.name),
+          Node.createName(argument.name)).withRange(argument.range)))
+      }
+      function.block.appendChild(Node.createReturn(Node.createName(result.name)).withRange(variable.range))
+      object.enumVariants.append(EnumVariant.new(function, payload, fields, tag, result.value))
+    }
+  }
+
+  def parseMatch(context ParserContext) Node {
+    var token = context.next
+    var value = expressionParser.parse(context, .LOWEST)
+    var node = Node.createSwitch(value).withFlags(.IS_ENUM_MATCH)
+    context.skipWhitespace
+    if !context.expect(.LEFT_BRACE) { return null }
+    context.skipWhitespace
+    while !context.peek(.RIGHT_BRACE) && !context.peek(.END_OF_FILE) {
+      var comments = context.stealComments
+      var child = Node.createCase.withRange(context.current.range).withComments(comments)
+      if context.eat(.CASE) {
+        child.appendChild(expressionParser.parse(context, .LOWEST))
+      } else if !context.eat(.DEFAULT) {
+        context.expect(.CASE)
+        return null
+      }
+      var block = parseBlock(context)
+      if block == null { return null }
+      child.appendChild(block)
+      child.range = context.spanSince(child.range)
+      child.comments = Comment.concat(comments, parseTrailingComment(context))
+      node.appendChild(child)
+      context.skipWhitespace
+    }
+    if !context.expect(.RIGHT_BRACE) { return null }
+    return node.withRange(context.spanSince(token.range))
+  }
+}

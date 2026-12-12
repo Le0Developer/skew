@@ -825,7 +825,12 @@ namespace Skew {
         }
 
         case .NAME {
-          _emit(symbol != null ? _fullName(symbol) : node.asString)
+          if symbol != null && symbol.kind == .FUNCTION_GLOBAL && symbol.parent.asObjectSymbol.enumVariants != null {
+            _emitType(node.resolvedType.returnType)
+            _emit("." + _mangleName(symbol))
+          } else {
+            _emit(symbol != null ? _fullName(symbol) : node.asString)
+          }
         }
 
         case .DOT {

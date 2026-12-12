@@ -284,7 +284,7 @@ namespace Skew.Resolving {
           symbol.resolvedType.environment = baseType.environment # Don't lose the type parameters from the base type
         }
 
-        else if kind != .OBJECT_CLASS || (baseType != .DYNAMIC && (!baseType.isClass || baseType.symbol.isValueType)) {
+        else if kind != .OBJECT_CLASS || (baseType != .DYNAMIC && (!baseType.isClass || baseType.symbol.isValueType || baseType.symbol.asObjectSymbol.enumVariants != null)) {
           _log.semanticErrorInvalidExtends(extends.range, baseType)
         }
 
@@ -388,6 +388,27 @@ namespace Skew.Resolving {
       }
 
       _resolveAnnotations(symbol)
+
+      # Finish tagged enum factories with the merged, parameterized type.
+      if symbol.enumVariants != null {
+        var enumType = _cache.parameterize(symbol.resolvedType)
+        symbol.enumTag.type = Node.createType(symbol.isImportedOrExported ? _cache.stringType : _cache.intType)
+        if symbol.isImportedOrExported && (_options.target is JavaScriptTarget || _options.target is WebAssemblyTarget) {
+          symbol.enumTag.rename = "tag"
+        }
+        for variant in symbol.enumVariants {
+          variant.factory.returnType = Node.createType(enumType).withRange(variant.factory.range)
+          variant.allocation.dotTarget.become(Node.createType(enumType).withRange(symbol.range))
+          if symbol.isImportedOrExported {
+            variant.tag.become(Node.createString(variant.factory.name).withRange(variant.tag.range))
+            if _options.target is JavaScriptTarget || _options.target is WebAssemblyTarget {
+              for i in 0..variant.fields.count {
+                variant.fields[i].rename = variant.payload[i].name
+              }
+            }
+          }
+        }
+      }
 
       # Create a default constructor if one doesn't exist
       var constructor = symbol.members.get("new", null)
@@ -1882,6 +1903,10 @@ namespace Skew.Resolving {
     }
 
     def _resolveIf(node Node, scope Scope) {
+      if .IS_ENUM_IF_LET in node.flags {
+        _resolveEnumIfLet(node, scope)
+        return
+      }
       var test = node.ifTest
       var ifFalse = node.ifFalse
       _resolveAsParameterizedExpressionWithConversion(test, scope, _cache.boolType)
@@ -1953,6 +1978,10 @@ namespace Skew.Resolving {
     }
 
     def _resolveSwitch(node Node, scope Scope) {
+      if .IS_ENUM_MATCH in node.flags {
+        _resolveEnumMatch(node, scope)
+        return
+      }
       var duplicateCases IntMap<Range> = {}
       var mustEnsureConstantIntegers = _options.target.requiresIntegerSwitchStatements
       var allValuesAreIntegers = true
@@ -2105,7 +2134,11 @@ namespace Skew.Resolving {
         }
       }
 
-      _resolveAsParameterizedExpression(value, scope)
+      if context != null && context.isClass && context.symbol.asObjectSymbol.enumVariants != null && value.kind == .DOT && value.dotTarget == null {
+        _resolveAsParameterizedExpressionWithTypeContext(value, scope, context)
+      } else {
+        _resolveAsParameterizedExpression(value, scope)
+      }
       var type = value.resolvedType
 
       switch type.kind {
@@ -3138,6 +3171,11 @@ namespace Skew.Resolving {
       _resolveAsParameterizedType(type, scope)
       _checkConversion(value, type.resolvedType, .EXPLICIT)
       node.resolvedType = _cache.boolType
+
+      if type.resolvedType.isClass && type.resolvedType.symbol.asObjectSymbol.enumVariants != null {
+        _log.append(_log.newError(type.range, "Use match or if let to inspect tagged enums"))
+        return
+      }
 
       # Type checks don't work against interfaces
       if type.resolvedType.isInterface {

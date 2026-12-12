@@ -817,7 +817,7 @@ namespace Skew {
         case .OBJECT_CLASS {
           var variable = _specialVariables[SpecialVariable.EXTENDS]
           for function in symbol.functions {
-            if function.isPrimaryConstructor {
+            if function.isPrimaryConstructor && symbol.enumVariants == null {
               if function.comments == null && symbol.comments != null {
                 function.comments = symbol.comments
               }
@@ -1518,6 +1518,10 @@ namespace Skew {
         }
 
         case .CALL {
+          if node.symbol != null && node.symbol.kind == .FUNCTION_CONSTRUCTOR && node.symbol.parent.asObjectSymbol.enumVariants != null {
+            _emit("({})")
+            return
+          }
           var value = node.callValue
           var call = value.kind == .SUPER
           var nativeSuper = call && node.symbol.kind == .FUNCTION_CONSTRUCTOR && _enclosingFunction.parent.asObjectSymbol.needsJavaScriptClass

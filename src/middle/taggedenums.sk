@@ -1,0 +1,164 @@
+namespace Skew.Resolving {
+  class Resolver {
+    def _enumError(range Range, message string) {
+      _log.append(_log.newError(range, message))
+    }
+
+    def _enumSubject(value Node, scope Scope) VariableSymbol {
+      _resolveAsParameterizedExpression(value, scope)
+      var type = value.resolvedType
+      if !type.isClass || type.symbol.asObjectSymbol.enumVariants == null {
+        _enumError(value.range, "Expected a tagged enum value")
+        return null
+      }
+      var temporary = VariableSymbol.new(.VARIABLE_LOCAL, "matchValue\(value.id)")
+      temporary.range = value.range
+      temporary.value = value
+      return temporary
+    }
+
+    def _enumPattern(pattern Node, subject VariableSymbol, block Node, scope Scope) EnumVariant {
+      var member = pattern.kind == .CALL ? pattern.callValue : pattern
+      if member.kind != .DOT {
+        _enumError(pattern.range, "Expected an enum variant pattern")
+        return null
+      }
+      var type = subject.value.resolvedType
+      var object = type.symbol.asObjectSymbol
+      if member.dotTarget != null {
+        _resolveAsParameterizedType(member.dotTarget, scope)
+        if member.dotTarget.resolvedType != type {
+          _enumError(member.range, "Pattern enum type does not match the subject type")
+          return null
+        }
+      }
+      var variant EnumVariant = null
+      for candidate in object.enumVariants {
+        if candidate.factory.name == member.asString { variant = candidate }
+      }
+      if variant == null {
+        _enumError(member.range, "Unknown enum variant \"\(member.asString)\"")
+        return null
+      }
+      _initializeSymbol(variant.factory)
+      var count = pattern.kind == .CALL ? pattern.childCount - 1 : 0
+      if count != variant.payload.count {
+        _enumError(pattern.range, "Expected \(variant.payload.count) payload bindings for \"\(member.asString)\", found \(count)")
+        return null
+      }
+      var bindings = Node.createVariables.withRange(pattern.range)
+      var child = member.nextSibling
+      var index = 0
+      for argument in variant.payload {
+        if child.kind != .NAME {
+          _enumError(child.range, "Expected a binding name or \"_\" in enum pattern")
+        } else if child.asString != "_" {
+          var binding = VariableSymbol.new(.VARIABLE_LOCAL, child.asString)
+          binding.range = child.range
+          var field = Node.createDot(Node.createSymbolReference(subject), variant.fields[index].name).withRange(child.range)
+          var payloadType = _cache.substitute(argument.resolvedType, type.environment)
+          binding.type = Node.createType(payloadType).withRange(child.range)
+          binding.value = field
+          binding.flags |= .IS_CONST
+          bindings.appendChild(Node.createVariable(binding).withRange(child.range))
+        }
+        child = child.nextSibling
+        index++
+      }
+      if bindings.hasChildren { block.prependChild(bindings) }
+      return variant
+    }
+
+    def _resolveEnumIfLet(node Node, scope Scope) {
+      var assignment = node.ifTest
+      if assignment.kind != .ASSIGN {
+        _enumError(assignment.range, "Expected \"if let pattern = value\"")
+        node.become(Node.createCommentBlock.withType(.DYNAMIC))
+        return
+      }
+      var pattern = assignment.binaryLeft
+      var value = assignment.binaryRight
+      pattern.remove
+      value.remove
+      var subject = _enumSubject(value, scope)
+      if subject == null {
+        node.become(Node.createCommentBlock.withType(.DYNAMIC))
+        return
+      }
+      var trueBlock = node.ifTrue
+      var falseBlock = node.ifFalse
+      trueBlock.remove
+      falseBlock?.remove
+      var variant = _enumPattern(pattern, subject, trueBlock, scope)
+      if variant == null {
+        node.become(Node.createCommentBlock.withType(.DYNAMIC))
+        return
+      }
+      var test = Node.createBinary(.EQUAL,
+        Node.createDot(Node.createSymbolReference(subject), subject.value.resolvedType.symbol.asObjectSymbol.enumTag.name).withRange(pattern.range),
+        variant.tag.clone).withRange(pattern.range)
+      node.become(Node.createBlock.withRange(node.range)
+        .appendChild(Node.createVariables.appendChild(Node.createVariable(subject)))
+        .appendChild(Node.createIf(test, trueBlock, falseBlock).withRange(node.range)))
+      node.resolvedType = .DYNAMIC
+      _resolveBlock(node, LocalScope.new(scope, .NORMAL))
+      while node.hasChildren { node.parent.insertChildBefore(node, node.firstChild.remove) }
+      node.remove
+    }
+
+    def _resolveEnumMatch(node Node, scope Scope) {
+      var value = node.switchValue.remove
+      var subject = _enumSubject(value, scope)
+      if subject == null {
+        node.become(Node.createCommentBlock.withType(.DYNAMIC))
+        return
+      }
+      var switchNode = Node.createSwitch(Node.createDot(Node.createSymbolReference(subject), value.resolvedType.symbol.asObjectSymbol.enumTag.name).withRange(value.range)).withRange(node.range)
+      var seen StringMap<bool> = {}
+      var hasDefault = false
+      var object = value.resolvedType.symbol.asObjectSymbol
+      while node.hasChildren {
+        var child = node.firstChild.remove
+        var block = child.caseBlock
+        var pattern = child.hasOneChild ? null : child.firstChild
+        if hasDefault {
+          _enumError(child.range, "Unreachable match arm after catch-all")
+        }
+        if pattern == null || pattern.kind == .NAME && pattern.asString == "_" {
+          hasDefault = true
+          if pattern != null { pattern.remove }
+        } else {
+          var variant = _enumPattern(pattern, subject, block, scope)
+          if variant != null {
+            var name = variant.factory.name
+            if name in seen { _enumError(pattern.range, "Duplicate match arm for \"\(name)\"") }
+            seen[name] = true
+            pattern.become(variant.tag.clone)
+          } else {
+            pattern.become(Node.createInt(-1).withRange(pattern.range))
+          }
+        }
+        switchNode.appendChild(child)
+      }
+      var missing List<string> = []
+      for variant in object.enumVariants {
+        if !(variant.factory.name in seen) { missing.append(variant.factory.name) }
+      }
+      if !hasDefault && !missing.isEmpty {
+        _enumError(node.range, "Non-exhaustive match; missing: " + ", ".join(missing))
+      }
+      # An exhaustive final arm is a default at runtime. This also lets the
+      # existing control-flow analysis prove that all arms return.
+      if !hasDefault && missing.isEmpty && switchNode.childCount > 1 {
+        switchNode.lastChild.firstChild.remove
+      }
+      node.become(Node.createBlock.withRange(node.range)
+        .appendChild(Node.createVariables.appendChild(Node.createVariable(subject)))
+        .appendChild(switchNode))
+      node.resolvedType = .DYNAMIC
+      _resolveBlock(node, LocalScope.new(scope, .NORMAL))
+      while node.hasChildren { node.parent.insertChildBefore(node, node.firstChild.remove) }
+      node.remove
+    }
+  }
+}
