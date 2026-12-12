@@ -1,0 +1,127 @@
+@export
+def optionMethods List<int> {
+  var some = Option<int>.Some(5)
+  var none = Option<int>.None
+  return [
+    some.isSome as int,
+    some.isNone as int,
+    none.isSome as int,
+    none.isNone as int,
+    some.unwrap,
+    some.unwrapOr(99),
+    none.unwrapOr(99),
+    some.map<int>(x => x * 2).unwrap,
+    none.map<int>(x => x * 2).unwrapOr(99),
+    some.andThen<int>(x => Option<int>.Some(x + 2)).unwrap,
+    none.andThen<int>(x => Option<int>.Some(x + 2)).unwrapOr(99),
+    some.filter(x => x > 0).unwrap,
+    some.filter(x => x < 0).isNone as int,
+    none.filter(x => x > 0).isNone as int,
+    some.orElse(=> Option<int>.Some(99)).unwrap,
+    none.orElse(=> Option<int>.Some(99)).unwrap,
+    some.map<string>(x => x.toString).unwrap.count,
+  ]
+}
+
+@export
+def resultMethods List<int> {
+  var ok = Result<int, string>.Ok(7)
+  var err = Result<int, string>.Err("bad")
+  return [
+    ok.isOk as int,
+    ok.isErr as int,
+    err.isOk as int,
+    err.isErr as int,
+    ok.unwrap,
+    err.unwrapErr.count,
+    ok.unwrapOr(99),
+    err.unwrapOr(99),
+    ok.map<int>(x => x + 1).unwrap,
+    err.map<int>(x => x + 1).unwrapErr.count,
+    ok.mapErr<int>(error => error.count).unwrap,
+    err.mapErr<int>(error => error.count).unwrapErr,
+    ok.andThen<int>(x => Result<int, string>.Ok(x * 2)).unwrap,
+    err.andThen<int>(x => Result<int, string>.Ok(x * 2)).unwrapErr.count,
+    ok.andThen<int>(x => Result<int, string>.Err("failed")).unwrapErr.count,
+    ok.ok.unwrap,
+    err.ok.isNone as int,
+    ok.err.isNone as int,
+    err.err.unwrap.count,
+  ]
+}
+
+@export
+def lazyMethods List<int> {
+  var calls = 0
+  var some = Option<int>.Some(5)
+  var none = Option<int>.None
+  var ok = Result<int, string>.Ok(7)
+  var err = Result<int, string>.Err("bad")
+  var first = some.unwrapOrElse(=> { calls++
+    return 99 })
+  var second = none.unwrapOrElse(=> { calls++
+    return 99 })
+  var third = ok.unwrapOrElse(error => { calls++
+    return error.count })
+  var fourth = err.unwrapOrElse(error => { calls++
+    return error.count })
+  none.map<int>(x => { calls += 100
+    return x })
+  none.andThen<int>(x => { calls += 100
+    return Option<int>.Some(x) })
+  none.filter(x => { calls += 100
+    return true })
+  some.orElse(=> { calls += 100
+    return none })
+  err.map<int>(x => { calls += 100
+    return x })
+  ok.mapErr<string>(error => { calls += 100
+    return error })
+  err.andThen<int>(x => { calls += 100
+    return ok })
+  return [first, second, third, fourth, calls]
+}
+
+@export
+def chain int {
+  return Option<int>.Some(5).map<int>(x => x * 2).unwrap + Result<int, string>.Err("bad").mapErr<int>(error => error.count).unwrapErr
+}
+
+@export
+def unwrapNone int { return Option<int>.None.unwrap }
+
+@export
+def unwrapError int { return Result<int, string>.Err("bad").unwrap }
+
+@export
+def unwrapOkError string { return Result<int, string>.Ok(1).unwrapErr }
+
+@export
+def nullableMethod bool { return Option<string>.Some(null).isSome }
+
+@export
+def capturedMethod int {
+  var value = Option<int>.Some(11)
+  var read = (fallback int) => value.unwrapOr(fallback)
+  return read(99)
+}
+
+enum Counter {
+  Value(int)
+
+  def doubled int {
+    if let .Value(value) = self { return value * 2 }
+    return 0
+  }
+
+  def map<U>(transform fn(int) U) Option<U> {
+    if let .Value(value) = self { return .Some(transform(value)) }
+    return .None
+  }
+}
+
+@export
+def counterMethod int {
+  var value = Counter.Value(8)
+  return value.doubled + value.map<string>(x => x.toString).unwrap.count
+}

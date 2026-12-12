@@ -5,6 +5,31 @@ Visit https://evanw.github.io/skew-lang.org/ for more information and a live dem
 [Tagged enums](docs/tagged-enums.md) support generic payloads, `if let` destructuring,
 exhaustive `match` statements, and stable exported JavaScript values.
 
+The standard library includes `Option<T>` (`None`, `Some(T)`) and `Result<T, E>`
+(`Ok(T)`, `Err(E)`). Both are available without imports:
+
+```skew
+var value Option<int> = .Some(42)
+var empty = Option<int>.None
+var success Result<int, string> = .Ok(42)
+var failure Result<int, string> = .Err("failed")
+```
+
+Both types provide `unwrap`, `unwrapOr`, `unwrapOrElse`, `map<U>`, and
+`andThen<U>`. `Option` also has `isSome`, `isNone`, `filter`, and `orElse`.
+`Result` adds `isOk`, `isErr`, `unwrapErr`, `mapErr<F>`, and the `ok`/`err`
+getters, which convert either branch to an `Option`.
+
+```skew
+var doubled = value.map<int>(x => x * 2).unwrapOr(0)
+var length = failure.mapErr<int>(error => error.count).unwrapErr
+```
+
+`unwrap` and `unwrapErr` throw with a descriptive message on the wrong variant.
+`unwrapOrElse` and `orElse` call their fallback only when needed; the `Result`
+fallback receives the error. Mapping and chaining callbacks run only on their
+corresponding variant.
+
 Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
 - `--encode-enum-values`: permute internal enum values within 0–255 (a larger power-of-two range for enums with more than 256 cases), translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.

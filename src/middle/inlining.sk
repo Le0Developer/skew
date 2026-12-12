@@ -10,6 +10,7 @@ namespace Skew {
 
     over run(context PassContext) {
       var graph = Inlining.InliningGraph.new(context.callGraph, context.log, context.options.inlineAllFunctions)
+      graph.cache = context.cache
       for info in graph.inliningInfo {
         Inlining.inlineSymbol(graph, info)
       }
@@ -102,6 +103,9 @@ namespace Skew.Inlining {
 
       var clone = info.inlineValue.clone
       var value = node.firstChild.remove
+      if graph.cache != null && value.resolvedType.environment != null {
+        substituteInlineTypes(clone, graph.cache, value.resolvedType.environment)
+      }
       var values List<Node> = []
       while node.hasChildren {
         assert(node.firstChild.resolvedType != null)
@@ -125,6 +129,20 @@ namespace Skew.Inlining {
       if parent != null && parent.kind == .EXPRESSION && node.hasNoSideEffects {
         parent.remove
       }
+    }
+  }
+
+  # Explicit type arguments inside a generic body must be specialized along
+  # with its values, or native emitters can leak the callee's type parameters.
+  def substituteInlineTypes(node Node, cache TypeCache, environment Environment) {
+    var type = cache.substitute(node.resolvedType, environment)
+    if node.isType && type != node.resolvedType {
+      node.become(Node.createType(type).withRange(node.range))
+      return
+    }
+    node.resolvedType = type
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      substituteInlineTypes(child, cache, environment)
     }
   }
 
@@ -195,6 +213,7 @@ namespace Skew.Inlining {
   # calls that may become direct calls through inlining can be discovered by
   # traversing edges of this graph.
   class InliningGraph {
+    var cache TypeCache = null
     var inliningInfo List<InliningInfo> = []
     var symbolToInfoIndex IntMap<int> = {}
 

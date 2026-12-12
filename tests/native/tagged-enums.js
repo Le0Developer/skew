@@ -22,7 +22,7 @@ function compile(source, flags = [], expectedError) {
   assert.strictEqual(result.status, 0, log);
   return fs.readFileSync(output, 'utf8');
 }
-const option = `enum Option<T> {
+const option = `enum TestOption<T> {
   None
   Some(T)
 }
@@ -54,20 +54,20 @@ def pair Positional { return .Pair(3, "four") }
 @export
 def named Positional { return .Named(5) }
 @export
-def some Option<int> { return .Some(42) }
+def some TestOption<int> { return .Some(42) }
 @export
-def none Option<int> { return .None }
+def none TestOption<int> { return .None }
 @export
 def move Event { return .Move(10, 20) }
 @export
-def unwrap(value Option<int>) int {
+def unwrap(value TestOption<int>) int {
   match value {
     case .None { return -1 }
     case .Some(x) { return x }
   }
 }
 @export
-def conditional(value Option<int>) int {
+def conditional(value TestOption<int>) int {
   if let .Some(x) = value { return x }
   else if let .None = value { return -2 }
   else { return -3 }
@@ -81,14 +81,14 @@ def event(value Event) int {
   }
 }
 @export
-def wildcard(value Option<int>) int {
+def wildcard(value TestOption<int>) int {
   match value {
     case .Some(_) { return 1 }
     case _ { return 2 }
   }
 }
 var evaluations = 0
-def subject Option<int> {
+def subject TestOption<int> {
   evaluations++
   return .Some(8)
 }
@@ -104,7 +104,7 @@ def once int {
   return evaluations * 100 + sum
 }
 @export
-def nested(value Option<Option<List<int>>>) int {
+def nested(value TestOption<TestOption<List<int>>>) int {
   if let .Some(inner) = value {
     if let .Some(items) = inner { return items[0] }
   }
@@ -112,22 +112,22 @@ def nested(value Option<Option<List<int>>>) int {
 }
 @export
 def qualified int {
-  var value = Option<int>.Some(7)
+  var value = TestOption<int>.Some(7)
   match value {
-    case Option<int>.None { return 0 }
-    case Option<int>.Some(x) { return x }
+    case TestOption<int>.None { return 0 }
+    case TestOption<int>.Some(x) { return x }
   }
 }
 `;
-const privateSource = `enum Result<T, E> {
+const privateSource = `enum TestResult<T, E> {
   Ok(T)
   Err(E)
   Empty
 }
 @export
 def run int {
-  var value Result<int, string> = .Ok(42)
-  var error Result<int, string> = .Err("hello")
+  var value TestResult<int, string> = .Ok(42)
+  var error TestResult<int, string> = .Err("hello")
   match value {
     case .Ok(n) {
       if let .Err(text) = error { return n + text.count }
@@ -138,6 +138,20 @@ def run int {
   }
 }
 `;
+const stdlibSource = fs.readFileSync(path.join(__dirname, 'stdlib-enums.sk'), 'utf8');
+const methodsSource = fs.readFileSync(path.join(__dirname, 'stdlib-enum-methods.sk'), 'utf8');
+function checkMethods(scope) {
+  assert.deepStrictEqual(Array.from(scope.optionMethods()), [1, 0, 0, 1, 5, 5, 99, 10, 99, 7, 99, 5, 1, 1, 5, 99, 1]);
+  assert.deepStrictEqual(Array.from(scope.resultMethods()), [1, 0, 0, 1, 7, 3, 7, 99, 8, 3, 7, 3, 14, 3, 6, 7, 1, 1, 3]);
+  assert.deepStrictEqual(Array.from(scope.lazyMethods()), [5, 99, 7, 3, 2]);
+  assert.strictEqual(scope.chain(), 13);
+  assert.strictEqual(scope.nullableMethod(), true);
+  assert.strictEqual(scope.capturedMethod(), 11);
+  assert.strictEqual(scope.counterMethod(), 17);
+  assert.throws(() => scope.unwrapNone(), error => String(error).includes('Cannot unwrap Option.None'));
+  assert.throws(() => scope.unwrapError(), error => String(error).includes('Cannot unwrap Result.Err'));
+  assert.throws(() => scope.unwrapOkError(), error => String(error).includes('Cannot unwrapErr Result.Ok'));
+}
 try {
   for (const flags of [[], ['--release'], ['--release', '--inline-functions'], ['--release', '--obfuscate']]) {
     const code = compile(source, flags);
@@ -151,10 +165,10 @@ try {
     assert.deepStrictEqual(plain(scope.err()), {tag: 'Err', value: 'bad'});
     assert.deepStrictEqual(plain(scope.pair()), {tag: 'Pair', value0: 3, value1: 'four'});
     assert.deepStrictEqual(plain(scope.named()), {tag: 'Named', value0: 5});
-    assert.deepStrictEqual(plain(scope.Option.Some(11)), {tag: 'Some', value: 11});
-    assert.deepStrictEqual(plain(scope.Option.None()), {tag: 'None'});
+    assert.deepStrictEqual(plain(scope.TestOption.Some(11)), {tag: 'Some', value: 11});
+    assert.deepStrictEqual(plain(scope.TestOption.None()), {tag: 'None'});
     assert.strictEqual(Object.getPrototypeOf(scope.some()), vm.runInContext('Object.prototype', scope));
-    assert.strictEqual(typeof scope.Option, 'object');
+    assert.strictEqual(typeof scope.TestOption, 'object');
     assert.strictEqual(scope.unwrap({tag: 'Some', value: 9}), 9);
     assert.strictEqual(scope.unwrap({tag: 'None'}), -1);
     assert.strictEqual(scope.conditional(scope.some()), 42);
@@ -168,6 +182,12 @@ try {
     assert.strictEqual(scope.nested({tag: 'Some', value: {tag: 'Some', value: [99]}}), 99);
     assert.strictEqual(scope.nested({tag: 'Some', value: {tag: 'None'}}), 0);
     assert.strictEqual(scope.qualified(), 7);
+    const stdlib = {};
+    vm.runInNewContext(compile(stdlibSource, flags), stdlib);
+    assert.strictEqual(stdlib.run(), 55);
+    const methods = {};
+    vm.runInNewContext(compile(methodsSource, flags), methods);
+    checkMethods(methods);
     const privateCode = compile(privateSource, flags);
     const privateScope = {};
     vm.runInNewContext(privateCode, privateScope);
@@ -180,10 +200,28 @@ try {
     const scope = {};
     vm.runInNewContext(compile(privateSource, ['--target=wasm', ...flags]), scope);
     assert.strictEqual(scope.run(), 47);
+    const stdlib = {};
+    vm.runInNewContext(compile(stdlibSource, ['--target=wasm', ...flags]), stdlib);
+    assert.strictEqual(stdlib.run(), 55);
+    const methods = {};
+    vm.runInNewContext(compile(methodsSource, ['--target=wasm', ...flags]), methods);
+    checkMethods(methods);
   }
-  for (const prefix of ['@import\n', 'namespace Option {}\n']) {
+  const publicMethods = {};
+  vm.runInNewContext(compile('@export\nnamespace Option {}\n@export\nnamespace Result {}\n' + methodsSource, ['--release']), publicMethods);
+  checkMethods(publicMethods);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(publicMethods.Option.Some(5))), {tag: 'Some', value: 5});
+  // Inlining generic helper calls must substitute explicit type arguments,
+  // including calls nested inside getters such as isNone and isErr.
+  const nativeCode = compile(methodsSource, ['--target=cpp', '--release', '--inline-functions']);
+  for (const name of ['optionMethods', 'resultMethods']) {
+    const body = nativeCode.match(new RegExp(name + '\\(\\) \\{([\\s\\S]*?)\\n\\}'));
+    assert(body, nativeCode);
+    assert(!/\b(T|U|E|F)\b/.test(body[1]), body[1]);
+  }
+  for (const prefix of ['@import\n', 'namespace TestOption {}\n']) {
     const scope = {};
-    vm.runInNewContext(compile(prefix + option + '@export\ndef check(value Option<int>) int {\nif let .Some(x) = value { return x }\nreturn 0\n}'), scope);
+    vm.runInNewContext(compile(prefix + option + '@export\ndef check(value TestOption<int>) int {\nif let .Some(x) = value { return x }\nreturn 0\n}'), scope);
     // Namespace additions keep private enums private; imported enums use the
     // public string tags and names supplied by their JavaScript owner.
     if (prefix.startsWith('@import')) {
@@ -203,16 +241,16 @@ try {
     ['match 42 { default { return 0 } }', /Expected a tagged enum value/],
     ['if let .Some(x) = value { return x }\nreturn x', /"x" is not declared/],
     ['if let .Some(42) = value { return 0 }\nreturn 1', /Expected a binding name/],
-    ['var bad Option<int> = .Some("wrong")\nreturn 0', /convert/i],
+    ['var bad TestOption<int> = .Some("wrong")\nreturn 0', /convert/i],
     ['if let .Some(x) = value { return 1 }\nelse { return x }', /"x" is not declared/],
-    ['return value is Option<int> ? 1 : 0', /Use match or if let/],
+    ['return value is TestOption<int> ? 1 : 0', /Use match or if let/],
   ]) {
-    compile(option + '@export\ndef check(value Option<int>) int {\n' + body + '\n}', [], error);
+    compile(option + '@export\ndef check(value TestOption<int>) int {\n' + body + '\n}', [], error);
   }
   compile('flags Flag { Some(int) }', [], /Flags cannot have payloads/);
   compile('enum Bad<T> { Some(tag T) }', [], /reserved enum payload name/);
   compile('enum Bad<T> { Some(x T, x T) }', [], /Duplicate or reserved enum payload name/);
-  compile(option + 'class Child : Option<int> {}', [], /Cannot extend|Invalid base|base type|Cannot inherit/i);
+  compile(option + 'class Child : TestOption<int> {}', [], /Cannot extend|Invalid base|base type|Cannot inherit/i);
   console.log('Tagged enum tests passed');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true});

@@ -759,7 +759,7 @@ namespace Skew {
         _emit(_mangleName(symbol))
       }
 
-      _emitTypeParameters(symbol.kind == .FUNCTION_GLOBAL && symbol.parent.asObjectSymbol.enumVariants != null ? symbol.parent.asObjectSymbol.parameters : symbol.parameters)
+      _emitTypeParameters(symbol.kind == .FUNCTION_GLOBAL && symbol.asFunctionSymbol.isEnumVariantFactory ? symbol.parent.asObjectSymbol.parameters : symbol.parameters)
       _emitArgumentList(symbol)
       if symbol.kind != .FUNCTION_CONSTRUCTOR {
         _emit(": ")
@@ -1319,7 +1319,7 @@ namespace Skew {
 
         case .NAME {
           _emit(symbol != null ? _fullName(symbol) : node.asString)
-          if symbol != null && symbol.kind == .FUNCTION_GLOBAL && symbol.parent.asObjectSymbol.enumVariants != null && node.resolvedType.returnType.isParameterized {
+          if symbol != null && symbol.kind == .FUNCTION_GLOBAL && symbol.asFunctionSymbol.isEnumVariantFactory && node.resolvedType.returnType.isParameterized {
             _emit("<")
             var substitutions = node.resolvedType.returnType.substitutions
             for i in 0..substitutions.count {

@@ -328,6 +328,128 @@ class Box<T> {
   var value T
 }
 
+if TARGET == .CSHARP {
+  def _enumUnwrapError(message string) dynamic {
+    return dynamic.System.InvalidOperationException.new(message)
+  }
+} else {
+  def _enumUnwrapError(message string) string { return message }
+}
+
+enum Option<T> {
+  None
+  Some(T)
+
+  def isSome bool {
+    if let .Some(_) = self { return true }
+    return false
+  }
+
+  def isNone bool { return !isSome }
+
+  def unwrap T {
+    if let .Some(value) = self { return value }
+    throw _enumUnwrapError(\"Cannot unwrap Option.None\")
+  }
+
+  def unwrapOr(defaultValue T) T {
+    if let .Some(value) = self { return value }
+    return defaultValue
+  }
+
+  def unwrapOrElse(fallback fn() T) T {
+    if let .Some(value) = self { return value }
+    return fallback()
+  }
+
+  def map<U>(transform fn(T) U) Option<U> {
+    if let .Some(value) = self { return .Some(transform(value)) }
+    return .None
+  }
+
+  def andThen<U>(transform fn(T) Option<U>) Option<U> {
+    if let .Some(value) = self { return transform(value) }
+    return .None
+  }
+
+  def filter(predicate fn(T) bool) Option<T> {
+    if let .Some(value) = self {
+      if predicate(value) { return self }
+    }
+    return .None
+  }
+
+  def orElse(fallback fn() Option<T>) Option<T> {
+    if isSome { return self }
+    return fallback()
+  }
+}
+
+enum Result<T, E> {
+  Ok(T)
+  Err(E)
+
+  def isOk bool {
+    if let .Ok(_) = self { return true }
+    return false
+  }
+
+  def isErr bool { return !isOk }
+
+  def unwrap T {
+    if let .Ok(value) = self { return value }
+    throw _enumUnwrapError(\"Cannot unwrap Result.Err\")
+  }
+
+  def unwrapErr E {
+    if let .Err(error) = self { return error }
+    throw _enumUnwrapError(\"Cannot unwrapErr Result.Ok\")
+  }
+
+  def unwrapOr(defaultValue T) T {
+    if let .Ok(value) = self { return value }
+    return defaultValue
+  }
+
+  def unwrapOrElse(fallback fn(E) T) T {
+    match self {
+      case .Ok(value) { return value }
+      case .Err(error) { return fallback(error) }
+    }
+  }
+
+  def map<U>(transform fn(T) U) Result<U, E> {
+    match self {
+      case .Ok(value) { return .Ok(transform(value)) }
+      case .Err(error) { return .Err(error) }
+    }
+  }
+
+  def mapErr<F>(transform fn(E) F) Result<T, F> {
+    match self {
+      case .Ok(value) { return .Ok(value) }
+      case .Err(error) { return .Err(transform(error)) }
+    }
+  }
+
+  def andThen<U>(transform fn(T) Result<U, E>) Result<U, E> {
+    match self {
+      case .Ok(value) { return transform(value) }
+      case .Err(error) { return .Err(error) }
+    }
+  }
+
+  def ok Option<T> {
+    if let .Ok(value) = self { return .Some(value) }
+    return .None
+  }
+
+  def err Option<E> {
+    if let .Err(error) = self { return .Some(error) }
+    return .None
+  }
+}
+
 ################################################################################
 # Implementations
 

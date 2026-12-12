@@ -1,0 +1,60 @@
+@export
+def present Option<int> { return .Some(42) }
+
+@export
+def absent Option<int> { return .None }
+
+@export
+def optional(value Option<int>) int {
+  match value {
+    case .Some(x) { return x }
+    case .None { return -1 }
+  }
+}
+
+@export
+def success Result<int, string> { return .Ok(7) }
+
+@export
+def failure Result<int, string> { return .Err("failed") }
+
+@export
+def result(value Result<int, string>) int {
+  match value {
+    case .Ok(x) { return x }
+    case .Err(error) { return -error.count }
+  }
+}
+
+@export
+def nested int {
+  var empty = Option<Option<int>>.None
+  var present Option<Option<int>> = .Some(.None)
+  var score = 0
+  if let .None = empty { score += 1 }
+  if let .Some(inner) = present {
+    if let .None = inner { score += 2 }
+  }
+  return score
+}
+
+@export
+def nullablePayload int {
+  var value Option<string> = .Some(null)
+  if let .Some(text) = value { return text == null ? 1 : 0 }
+  return -1
+}
+
+@export
+def qualified int {
+  var value = Result<int, string>.Ok(9)
+  match value {
+    case Result<int, string>.Ok(x) { return x }
+    case Result<int, string>.Err(_) { return 0 }
+  }
+}
+
+@export
+def run int {
+  return optional(present) + optional(absent) + result(success) + result(failure) + nested + nullablePayload + qualified
+}

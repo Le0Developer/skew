@@ -378,6 +378,7 @@ namespace Skew {
   }
 
   class FunctionSymbol : Symbol {
+    var isEnumVariantFactory = false
     var overridden FunctionSymbol = null # For derived class functions
     var overloaded OverloadedFunctionSymbol = null # Links overloaded functions to the other overloads on that type (not on derived types)
     var implementations List<FunctionSymbol> = null # For interface functions
@@ -393,6 +394,7 @@ namespace Skew {
     def clone FunctionSymbol {
       var clone = new(kind, name)
       var symbols IntMap<Symbol> = {}
+      clone.isEnumVariantFactory = isEnumVariantFactory
 
       clone._cloneFrom(self)
 

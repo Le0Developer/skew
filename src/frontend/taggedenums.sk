@@ -40,8 +40,8 @@ namespace Skew.Parsing {
   }
 
   def lowerTaggedEnum(context ParserContext, object ObjectSymbol) {
-    if object.extends != null || object.implements != null || object.mixins != null || !object.objects.isEmpty || !object.functions.isEmpty {
-      context.log.append(context.log.newError(object.range, "Tagged enums only support variant declarations"))
+    if object.extends != null || object.implements != null || object.mixins != null || !object.objects.isEmpty {
+      context.log.append(context.log.newError(object.range, "Tagged enums only support variants and methods"))
     }
     object.kind = .OBJECT_CLASS
     object.enumVariants = []
@@ -73,6 +73,7 @@ namespace Skew.Parsing {
       var function = FunctionSymbol.new(.FUNCTION_GLOBAL, variable.name)
       function.range = variable.range
       function.parent = object
+      function.isEnumVariantFactory = true
       function.annotations = variable.annotations
       function.comments = variable.comments
       function.arguments = payload

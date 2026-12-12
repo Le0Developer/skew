@@ -825,7 +825,7 @@ namespace Skew {
         }
 
         case .NAME {
-          if symbol != null && symbol.kind == .FUNCTION_GLOBAL && symbol.parent.asObjectSymbol.enumVariants != null {
+          if symbol != null && symbol.kind == .FUNCTION_GLOBAL && symbol.asFunctionSymbol.isEnumVariantFactory {
             _emitType(node.resolvedType.returnType)
             _emit("." + _mangleName(symbol))
           } else {
