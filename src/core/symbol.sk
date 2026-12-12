@@ -297,6 +297,22 @@ namespace Skew {
       return ++_nextID
     }
 
+    # Function bodies clone local declarations along with their nodes. Pair
+    # those declarations with their originals before updating all references,
+    # including references captured by nested lambdas.
+    def _collectClonedLocals(original Node, clone Node, symbols IntMap<Symbol>) {
+      if original.kind == .LAMBDA { return }
+      if original.kind == .VARIABLE {
+        symbols[original.symbol.id] = clone.symbol
+      } else if (original.kind == .FOREACH || original.kind == .CATCH) && original.symbol != null {
+        clone.symbol = original.symbol.asVariableSymbol.clone
+        symbols[original.symbol.id] = clone.symbol
+      }
+      for child = original.firstChild, clonedChild = clone.firstChild; child != null; child = child.nextSibling, clonedChild = clonedChild.nextSibling {
+        _collectClonedLocals(child, clonedChild, symbols)
+      }
+    }
+
     def _substituteSymbols(node Node, symbols IntMap<Symbol>) {
       if node.symbol != null {
         node.symbol = symbols.get(node.symbol.id, node.symbol)
@@ -426,6 +442,7 @@ namespace Skew {
 
       if block != null {
         clone.block = block.clone
+        Symbol._collectClonedLocals(block, clone.block, symbols)
         Symbol._substituteSymbols(clone.block, symbols)
       }
 

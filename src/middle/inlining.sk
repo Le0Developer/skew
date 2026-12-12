@@ -11,6 +11,7 @@ namespace Skew {
     over run(context PassContext) {
       var graph = Inlining.InliningGraph.new(context.callGraph, context.log, context.options.inlineAllFunctions)
       graph.cache = context.cache
+      graph.global = context.global
       for info in graph.inliningInfo {
         Inlining.inlineSymbol(graph, info)
       }
@@ -31,6 +32,7 @@ namespace Skew.Inlining {
       inlineSymbol(graph, bodyCall)
     }
 
+    info.inlineValue = expressionForStatements(info.symbol.block.firstChild, null) ?? info.inlineValue
     var spreadingAnnotations = info.symbol.spreadingAnnotations
     for i in 0..info.callSites.count {
       var callSite = info.callSites[i]
@@ -47,7 +49,7 @@ namespace Skew.Inlining {
       # just means we lose out on those inlining opportunities. This isn't the
       # end of the world and is a pretty rare occurrence.
       var node = callSite.callNode
-      if node.childCount != info.symbol.arguments.count + 1 {
+      if node.childCount != info.symbol.arguments.count + 1 || !canInlineCall(node, info.symbol, info.inlineValue) {
         continue
       }
 
@@ -83,51 +85,295 @@ namespace Skew.Inlining {
       # This should compile to:
       #
       #   def test int {
-      #     return bar(0, foo(0)) + 2
+      #     return (foo(0), 0) + 2
       #   }
       #
-      if !info.unusedArguments.isEmpty {
-        var hasSideEffects = false
-        for child = node.callValue.nextSibling; child != null; child = child.nextSibling {
-          if !child.hasNoSideEffects {
-            hasSideEffects = true
-            break
-          }
-        }
-        if hasSideEffects {
-          continue
-        }
-      }
-
+      inlineCall(graph, node, info.symbol, info.inlineValue, callSite.enclosingSymbol)
       info.symbol.inlinedCount++
-
-      var clone = info.inlineValue.clone
-      var value = node.firstChild.remove
-      if graph.cache != null && value.resolvedType.environment != null {
-        substituteInlineTypes(clone, graph.cache, value.resolvedType.environment)
-      }
-      var values List<Node> = []
-      while node.hasChildren {
-        assert(node.firstChild.resolvedType != null)
-        values.append(node.firstChild.remove)
-      }
-
-      # Make sure not to update the type if the function dynamic because the
-      # expression inside the function may have a more specific type that is
-      # necessary during code generation
-      if node.resolvedType != .DYNAMIC {
-        clone.resolvedType = node.resolvedType
-      }
-
-      assert((value.kind == .PARAMETERIZE ? value.parameterizeValue : value).kind == .NAME && value.symbol == info.symbol)
-      assert(clone.resolvedType != null)
-      node.become(clone)
-      recursivelySubstituteArguments(node, node, info.symbol.arguments, values)
+      inlineCallbacks(graph, node, callSite.enclosingSymbol)
 
       # Remove the inlined result entirely if appropriate
       var parent = node.parent
       if parent != null && parent.kind == .EXPRESSION && node.hasNoSideEffects {
         parent.remove
+      }
+    }
+  }
+
+  # Preserve eager, left-to-right argument evaluation before substituting into
+  # an expression that may repeat, reorder, or conditionally use parameters.
+  def inlineCall(graph InliningGraph, node Node, symbol FunctionSymbol, body Node, enclosing Symbol) {
+    recordLocals(graph, symbol.block)
+    var clone = body.clone
+    var value = node.firstChild.remove
+    if graph.cache != null && value.resolvedType.environment != null {
+      substituteInlineTypes(clone, graph.cache, value.resolvedType.environment)
+    }
+    # Nested inlining may have introduced locals in this expression. Give each
+    # expansion its own storage, including expansions in the same function.
+    var locals List<VariableSymbol> = []
+    collectTemporaries(graph, clone, locals)
+    var replacements List<Node> = []
+    for local in locals {
+      var type = local.resolvedType
+      if graph.cache != null && value.resolvedType.environment != null {
+        type = graph.cache.substitute(type, value.resolvedType.environment)
+      }
+      replacements.append(Node.createSymbolReference(createTemporary(graph, node, enclosing, type)))
+    }
+    recursivelySubstituteArguments(clone, clone, locals, replacements)
+    var values List<Node> = []
+    var sequence = Node.createSequence.withType(node.resolvedType)
+    var argumentIndex = 0
+    while node.hasChildren {
+      var argument = node.firstChild.remove
+      assert(argument.resolvedType != null)
+      var uses = countUses(clone, symbol.arguments[argumentIndex])
+      if argument.kind != .LAMBDA && !argument.hasNoSideEffects && uses == 0 {
+        sequence.appendChild(argument.clone)
+      } else if uses > 1 && !argument.hasNoSideEffects &&
+          (argument.kind != .LAMBDA || !isOnlyCalled(clone, symbol.arguments[argumentIndex])) {
+        var temporary = createTemporary(graph, node, enclosing, argument.resolvedType)
+        sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(temporary), argument).withType(argument.resolvedType))
+        argument = Node.createSymbolReference(temporary)
+      }
+      values.append(argument)
+      argumentIndex++
+    }
+    # Make sure not to update the type if the function dynamic because the
+    # expression inside the function may have a more specific type that is
+    # necessary during code generation
+    if node.resolvedType != .DYNAMIC { clone.resolvedType = node.resolvedType }
+    assert(value.symbol == symbol)
+    assert(clone.resolvedType != null)
+    node.become(clone)
+    recursivelySubstituteArguments(node, node, symbol.arguments, values)
+    if sequence.hasChildren {
+      sequence.resolvedType = node.resolvedType
+      sequence.appendChild(node.cloneAndStealChildren)
+      node.become(sequence)
+    }
+  }
+
+  # Only repeated, effectful arguments receive temporary storage. Keep the
+  # call when direct substitution would change when a single-use argument runs
+  # or when a pure read observes a mutation.
+  def canInlineCall(node Node, symbol FunctionSymbol, body Node) bool {
+    if isForwarding(body, symbol.arguments) { return true }
+    var effectfulArguments = 0
+    for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+      if argument.kind != .LAMBDA && !argument.hasNoSideEffects { effectfulArguments++ }
+    }
+    var unsafeReads IntMap<bool> = {}
+    findUnsafeReads(body, symbol.arguments, unsafeReads, false)
+    # Preserve the original simple-substitution path: arguments used once in
+    # order do not need storage, even when some of the arguments have effects.
+    var orderedUses List<VariableSymbol> = []
+    if collectOrderedUses(body, symbol.arguments, orderedUses) && orderedUses.count == symbol.arguments.count {
+      var ordered = true
+      for i in 0..orderedUses.count {
+        if orderedUses[i] != symbol.arguments[i] || unsafeReads.get(orderedUses[i].id, false) { ordered = false }
+      }
+      if ordered { return true }
+    }
+    var index = 0
+    for argument = node.callValue.nextSibling; argument != null; argument = argument.nextSibling {
+      var parameter = symbol.arguments[index]
+      if argument.kind != .LAMBDA && argument.kind != .CONSTANT && argument.kind != .NULL {
+        if argument.hasNoSideEffects {
+          if effectfulArguments > 0 || unsafeReads.get(parameter.id, false) { return false }
+        } else if countUses(body, parameter) == 1 {
+          if effectfulArguments > 1 || !canSubstituteSingleUse(body, parameter) { return false }
+        }
+      }
+      index++
+    }
+    return true
+  }
+
+  # Conditional uses cannot replace eager call arguments. Record the remaining
+  # parameter reads in evaluation order to recognize simple substitutions.
+  def collectOrderedUses(node Node, arguments List<VariableSymbol>, uses List<VariableSymbol>) bool {
+    if node.kind == .LAMBDA { return false }
+    if node.kind == .NAME && node.symbol != null && node.symbol.kind.isVariable && node.symbol.asVariableSymbol in arguments {
+      uses.append(node.symbol.asVariableSymbol)
+    }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      var conditional = node.kind == .HOOK && child != node.hookTest ||
+        (node.kind == .LOGICAL_AND || node.kind == .LOGICAL_OR) && child != node.firstChild
+      var before = uses.count
+      if !collectOrderedUses(child, arguments, uses) || conditional && uses.count != before { return false }
+    }
+    return true
+  }
+
+  def countUses(node Node, parameter VariableSymbol) int {
+    var count = node.symbol == parameter ? 1 : 0
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      count += countUses(child, parameter)
+    }
+    return count
+  }
+
+  # Callback literals can be substituted into direct calls, but duplicating a
+  # function value used elsewhere could expose different function identities.
+  def isOnlyCalled(node Node, parameter VariableSymbol) bool {
+    if node.symbol == parameter && (node.parent == null || node.parent.kind != .CALL || node.parent.callValue != node) { return false }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if !isOnlyCalled(child, parameter) { return false }
+    }
+    return true
+  }
+
+  # Find a guaranteed first evaluation of the argument. Constants and direct
+  # function names can precede it without observing or changing program state.
+  def canSubstituteSingleUse(node Node, parameter VariableSymbol) bool {
+    if node.kind == .NAME && node.symbol == parameter { return true }
+    if node.kind == .LAMBDA { return false }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if countUses(child, parameter) > 0 {
+        if node.kind == .HOOK && child != node.hookTest ||
+            (node.kind == .LOGICAL_AND || node.kind == .LOGICAL_OR) && child != node.firstChild {
+          return false
+        }
+        return canSubstituteSingleUse(child, parameter)
+      }
+      if child.kind != .CONSTANT && child.kind != .NULL && child.kind != .TYPE &&
+          !(child.kind == .NAME && (child.symbol == null || child.symbol.kind.isFunction)) {
+        return false
+      }
+    }
+    return false
+  }
+
+  # A forwarding expression preserves argument evaluation without storage.
+  def isForwarding(node Node, arguments List<VariableSymbol>) bool {
+    if arguments.count == 1 {
+      var value = node
+      while value.kind == .CAST { value = value.castValue }
+      if value.kind == .NAME && value.symbol == arguments[0] { return true }
+    }
+    if node.kind != .CALL || node.childCount != arguments.count + 1 || node.callValue.kind != .NAME || node.callValue.symbol != null && !node.callValue.symbol.kind.isFunction { return false }
+    var child = node.callValue.nextSibling
+    for argument in arguments {
+      var value = child
+      while value.kind == .CAST { value = value.castValue }
+      if value.kind != .NAME || value.symbol != argument { return false }
+      child = child.nextSibling
+    }
+    return true
+  }
+
+  # Reads after a possible mutation must refer to the value passed by the caller.
+  # Calls themselves mutate only after their operands have been evaluated.
+  def findUnsafeReads(node Node, arguments List<VariableSymbol>, unsafeReads IntMap<bool>, afterEffect bool) bool {
+    if node.kind == .LAMBDA { return true }
+    if node.kind == .PARAMETERIZE { return findUnsafeReads(node.parameterizeValue, arguments, unsafeReads, afterEffect) }
+    if node.kind == .NAME && node.symbol != null && node.symbol.kind.isVariable && node.symbol.asVariableSymbol in arguments {
+      if afterEffect { unsafeReads[node.symbol.id] = true }
+      return afterEffect
+    }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      afterEffect = findUnsafeReads(child, arguments, unsafeReads, afterEffect)
+    }
+    return afterEffect || !node.hasNoSideEffects
+  }
+
+  def createTemporary(graph InliningGraph, node Node, enclosing Symbol, type Type) VariableSymbol {
+    var owner = enclosing
+    for parent = node.parent; parent != null; parent = parent.parent {
+      if parent.kind == .LAMBDA {
+        owner = parent.symbol
+        break
+      }
+    }
+    var scope = owner.kind.isFunction ? owner.scope : graph.global.scope
+    var temporary = VariableSymbol.new(owner.kind.isFunction ? .VARIABLE_LOCAL : .VARIABLE_GLOBAL, scope.generateName("inlineArgument"))
+    temporary.scope = scope
+    temporary.initializeWithType(type)
+    if owner.kind.isFunction {
+      var block = owner.asFunctionSymbol.block
+      var first = block.firstChild
+      if owner.kind == .FUNCTION_CONSTRUCTOR && first != null && first.isSuperCallStatement {
+        block.insertChildAfter(first, Node.createVariables.appendChild(Node.createVariable(temporary)))
+      } else {
+        block.prependChild(Node.createVariables.appendChild(Node.createVariable(temporary)))
+      }
+    } else {
+      temporary.parent = graph.global
+      graph.global.variables.append(temporary)
+    }
+    graph.temporaries[temporary.id] = true
+    return temporary
+  }
+
+  def collectTemporaries(graph InliningGraph, node Node, locals List<VariableSymbol>) {
+    if node.kind == .NAME && node.symbol != null && node.symbol.id in graph.temporaries && !(node.symbol.asVariableSymbol in locals) {
+      locals.append(node.symbol.asVariableSymbol)
+    }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      collectTemporaries(graph, child, locals)
+    }
+  }
+
+  # Convert straight-line setup and returning branches to an expression. Keep
+  # assignments in sequences so bindings retain their original evaluation point.
+  def expressionForStatements(node Node, fallback Node) Node {
+    if node == null { return fallback?.clone }
+    if node.kind == .RETURN { return node.returnValue?.clone }
+    if node.kind == .BLOCK { return expressionForStatements(node.firstChild, expressionForStatements(node.nextSibling, fallback)) }
+    var rest = expressionForStatements(node.nextSibling, fallback)
+    if node.kind == .IF {
+      var yes = expressionForStatements(node.ifTrue.firstChild, rest)
+      var no = node.ifFalse == null ? rest : expressionForStatements(node.ifFalse.firstChild, rest)
+      if yes == null || no == null { return null }
+      return Node.createHook(node.ifTest.clone, yes, no).withType(yes.resolvedType)
+    }
+    if rest == null { return null }
+    if node.kind == .VARIABLES {
+      for child = node.lastChild; child != null; child = child.previousSibling {
+        var variable = child.symbol.asVariableSymbol
+        if variable.value != null {
+          var unsafeReads IntMap<bool> = {}
+          findUnsafeReads(rest, [variable], unsafeReads, false)
+          if variable.value.hasNoSideEffects && !unsafeReads.get(variable.id, false) && !isModified(rest, variable) {
+            recursivelySubstituteArguments(rest, rest, [variable], [variable.value])
+          } else {
+            rest = Node.createSequence(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), variable.value.clone).withType(variable.resolvedType), rest)
+          }
+        }
+      }
+      return rest
+    }
+    if node.kind == .EXPRESSION { return Node.createSequence(node.expressionValue.clone, rest) }
+    return null
+  }
+
+  def isModified(node Node, variable VariableSymbol) bool {
+    if node.kind == .LAMBDA || node.symbol == variable && node.isAssignTarget { return true }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if isModified(child, variable) { return true }
+    }
+    return false
+  }
+
+  def recordLocals(graph InliningGraph, node Node) {
+    if node.kind == .LAMBDA { return }
+    if node.kind == .VARIABLE { graph.temporaries[node.symbol.id] = true }
+    for child = node.firstChild; child != null; child = child.nextSibling { recordLocals(graph, child) }
+  }
+
+  # Substitution can expose a direct call of a callback literal.
+  def inlineCallbacks(graph InliningGraph, node Node, enclosing Symbol) {
+    for child = node.firstChild, next Node = null; child != null; child = next {
+      next = child.nextSibling
+      inlineCallbacks(graph, child, enclosing)
+    }
+    if node.kind == .CALL && node.callValue.kind == .LAMBDA {
+      var symbol = node.callValue.symbol.asFunctionSymbol
+      var info = InliningGraph.createInliningInfo(CallInfo.new(symbol))
+      if info != null && !symbol.isInliningPrevented && canInlineCall(node, symbol, info.inlineValue) {
+        inlineCall(graph, node, symbol, info.inlineValue, enclosing)
       }
     }
   }
@@ -173,7 +419,7 @@ namespace Skew.Inlining {
         var parent = node.parent
 
         # If we're in a wrapped type cast, replace the cast itself
-        if parent.kind == .CAST {
+        if parent != null && parent.kind == .CAST {
           var valueType = parent.castValue.resolvedType
           var targetType = parent.castType.resolvedType
           if valueType.isWrapped && targetType.symbol != null &&
@@ -183,9 +429,9 @@ namespace Skew.Inlining {
         }
 
         if node == root {
-          node.become(values[index])
+          node.become(values[index].clone)
         } else {
-          node.replaceWith(values[index])
+          node.replaceWith(values[index].clone)
         }
         return
       }
@@ -213,6 +459,8 @@ namespace Skew.Inlining {
   # calls that may become direct calls through inlining can be discovered by
   # traversing edges of this graph.
   class InliningGraph {
+    var global ObjectSymbol = null
+    var temporaries IntMap<bool> = {}
     var cache TypeCache = null
     var inliningInfo List<InliningInfo> = []
     var symbolToInfoIndex IntMap<int> = {}
@@ -224,7 +472,7 @@ namespace Skew.Inlining {
         if symbol.isInliningPrevented {
           continue
         }
-        var info = _createInliningInfo(callInfo)
+        var info = createInliningInfo(callInfo)
         if info != null {
           if inlineAllFunctions || symbol.isInliningForced {
             symbolToInfoIndex[symbol.id] = inliningInfo.count
@@ -273,11 +521,11 @@ namespace Skew.Inlining {
       return false
     }
 
-    def _createInliningInfo(info CallInfo) InliningInfo {
+    def createInliningInfo(info CallInfo) InliningInfo {
       var symbol = info.symbol
 
       # Inline functions consisting of a single return statement
-      if symbol.kind == .FUNCTION_GLOBAL {
+      if symbol.kind == .FUNCTION_GLOBAL || symbol.kind == .FUNCTION_LOCAL {
         var block = symbol.block
         if block == null {
           return null
@@ -307,30 +555,25 @@ namespace Skew.Inlining {
           inlineValue = first.expressionValue
         }
 
+        if inlineValue == null && (symbol.isInliningForced || block.childCount <= 3 && (first.kind == .VARIABLES || first.kind == .IF)) {
+          inlineValue = expressionForStatements(block.firstChild, null)
+        }
+
         if inlineValue != null {
           # Count the number of times each symbol is observed. Argument
           # variables that are used more than once may need a let statement
-          # to avoid changing the semantics of the call site. For now, just
-          # only inline functions where each argument is used exactly once.
+          # to avoid changing the semantics of the call site. The call-site
+          # substitution allocates temporary storage when needed.
           var argumentCounts IntMap<int> = {}
           for argument in symbol.arguments {
             argumentCounts[argument.id] = 0
           }
           if _recursivelyCountArgumentUses(inlineValue, argumentCounts) {
             var unusedArguments List<int> = []
-            var isSimpleSubstitution = true
             for i in 0..symbol.arguments.count {
-              var count = argumentCounts[symbol.arguments[i].id]
-              if count == 0 {
-                unusedArguments.append(i)
-              } else if count != 1 {
-                isSimpleSubstitution = false
-                break
-              }
+              if argumentCounts[symbol.arguments[i].id] == 0 { unusedArguments.append(i) }
             }
-            if isSimpleSubstitution {
-              return InliningInfo.new(symbol, inlineValue, info.callSites, unusedArguments)
-            }
+            return InliningInfo.new(symbol, inlineValue, info.callSites, unusedArguments)
           }
         }
       }

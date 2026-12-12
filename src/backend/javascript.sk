@@ -1759,7 +1759,7 @@ namespace Skew {
         case .PAIR {
           _emitExpression(node.firstValue, .LOWEST)
           _emit(":" + _space)
-          _emitExpression(node.secondValue, .LOWEST)
+          _emitExpression(node.secondValue, .COMMA)
         }
 
         case .INDEX {

@@ -277,6 +277,7 @@ def test_js():
   run_js('out/test.min.js', [])
   run_js('tests/native/tagged-enums.js', ['out/skewc.js'])
   run_js('tests/native/array-records.js', ['out/skewc.js'])
+  run_js('tests/native/inlining.js', ['out/skewc.js'])
 
 @job
 def test_wasm():

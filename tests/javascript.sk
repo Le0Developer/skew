@@ -1652,14 +1652,8 @@ def isOrange(color Color) bool {
 }
 ", "
 (function(exports) {
-  var Color = {};
-
-  Color.opaque = function(self) {
-    return self | -16777216;
-  };
-
   exports.isOrange = function(color) {
-    return Color.opaque(color) == -16744449;
+    return (color | -16777216) == -16744449;
   };
 })(this);
 ").js.foldAllConstants.inlineAllFunctions
