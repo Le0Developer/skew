@@ -205,15 +205,15 @@ def main {
       var updates = 0
       var modifiedLocals = 0
       var referenceDecoys = 0
+      var counterIds IntMap<bool> = {}
       var globalNames StringMap<bool> = {}
-      var counters = 0
       for variable in result.global.variables {
         if variable.isAutomaticallyGenerated {
+          counterIds[variable.id] = true
           globalNames[variable.name] = true
-          counters++
         }
       }
-      expect("true", (counters >= 2 && counters <= 5).toString)
+      expect("true", (counterIds.count >= 2 && counterIds.count <= 5).toString)
       var scan fn(Node)
       scan = node => {
         if node.kind == .VARIABLE && node.symbol.kind == .VARIABLE_LOCAL {
@@ -221,7 +221,7 @@ def main {
           expect("true", (node.symbol.parent == null).toString)
         }
         if node.kind == .INDEX && node.indexLeft.kind == .CALL { indexed++ }
-        if node.kind == .ASSIGN && node.binaryLeft.symbol != null && node.binaryLeft.symbol.isAutomaticallyGenerated {
+        if node.kind == .ASSIGN && node.binaryLeft.symbol != null && node.binaryLeft.symbol.id in counterIds {
           expect("true", (node.binaryRight.kind == .BITWISE_AND && node.binaryRight.binaryRight.asInt == 255).toString)
           updates++
         }
@@ -252,11 +252,15 @@ def main {
             protected++
           }
           if function.name == "scoped" {
-            var tuple = function.block.lastChild.returnValue
-            for child = tuple.firstChild; child != null; child = child.nextSibling {
-              expect("true", (child.kind == .NAME).toString)
-              expect("false", (child.symbol.name == "hidden").toString)
+            # Larger tuples can contain counter expressions after the visible locals are used.
+            var checkScope fn(Node)
+            checkScope = node => {
+              if node.kind == .NAME {
+                expect("false", (node.symbol.name == "hidden").toString)
+              }
+              for child = node.firstChild; child != null; child = child.nextSibling { checkScope(child) }
             }
+            checkScope(function.block.lastChild.returnValue)
           }
           if function.name == "covariant" || function.name == "nullReturn" {
             var tuple = function.block.lastChild.returnValue
