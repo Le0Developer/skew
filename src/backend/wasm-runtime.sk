@@ -18,6 +18,7 @@ var exceptionTag dynamic
 var blocks = dynamic.Map.new()
 var free dynamic = []
 var foreign = dynamic.Map.new()
+var foreignObjects = dynamic.WeakMap.new()
 var nextHandle dynamic = 5
 var pending = dynamic.Set.new()
 var wrappers = dynamic.Map.new()
@@ -58,8 +59,15 @@ def hold(value dynamic) dynamic {
   if value == root { return 2 }
   if value == false { return 3 }
   if value == true { return 4 }
-  if nextHandle > 4294967295.0 { throw dynamic.RangeError.new(\"Foreign handle table exhausted\") }
-  var handle = nextHandle++
+  var kind = dynamic.typeof(value)
+  var object = kind == \"object\" || kind == \"function\"
+  var handle = object ? foreignObjects.get(value) : 0
+  if !handle {
+    if nextHandle > 4294967295.0 { throw dynamic.RangeError.new(\"Foreign handle table exhausted\") }
+    handle = nextHandle++
+    if object { foreignObjects.set(value, handle) }
+  }
+  if pending.has(handle) { return handle }
   foreign.set(handle, value)
   pending.add(handle)
   return handle
@@ -163,12 +171,12 @@ def word(address dynamic) dynamic {
 def descriptor(type dynamic) dynamic { return word(8 + type * 4) }
 
 def traceHeap(pointer dynamic, stack dynamic) {
-  var address = descriptor(blocks.get(pointer).type)
+  var address = descriptor(word(pointer))
   for i in 0..(word(address) as int) { stack.push(word(pointer + word(address + 16 + i * 4))) }
 }
 
 def traceForeign(pointer dynamic, handles dynamic) {
-  var address = descriptor(blocks.get(pointer).type)
+  var address = descriptor(word(pointer))
   var start = address + 16 + word(address) * 4
   for i in 0..(word(address + 4) as int) { handles.add(word(pointer + word(start + i * 4))) }
 }
@@ -211,8 +219,14 @@ def reserve(size dynamic) dynamic {
     pointer = top
     var end = pointer + size
     if end > 4294967295.0 { throw dynamic.RangeError.new(\"WASM heap exhausted\") }
-    if end > memory.buffer.byteLength {
-      memory.grow(dynamic.Math.ceil((end - memory.buffer.byteLength) / 65536))
+    var capacity = memory.buffer.byteLength
+    if end > capacity {
+      var needed = dynamic.Math.ceil((end - capacity) / 65536)
+      var growth = dynamic.Math.max(needed, dynamic.Math.min(256, dynamic.Math.floor(capacity / 131072)))
+      try { memory.grow(growth) } catch {
+        if growth == needed { throw dynamic.RangeError.new(\"WASM heap exhausted\") }
+        memory.grow(needed)
+      }
     }
     top = end
   }
@@ -220,24 +234,47 @@ def reserve(size dynamic) dynamic {
   return pointer
 }
 
-# WASM allocates structs and strings within reserved chunks. Its linked log
-# lives before each allocation, outside the object's existing eight-byte header.
-def flushAllocations {
+# Native allocations stay in their linear-memory log. Sweep that log
+# directly so short-lived structs never need entries in the JS block map.
+def sweepNative(marked dynamic) {
   if heap == null { return }
+  var view = memoryView
   var record = heap.head.value >>> 0
-  heap.head.value = 0
+  var live dynamic = 0
+  var start dynamic = 0
+  var end dynamic = 0
   while record {
-    var pointer = record + 8
-    blocks.set(pointer, {\"type\": word(pointer), \"size\": word(record + 4), \"base\": record})
-    record = word(record)
+    var next = view.getUint32(record, true)
+    if marked.has(record + 8) {
+      view.setUint32(record, live, true)
+      live = record
+    } else {
+      var size = view.getUint32(record + 4, true)
+      if record + size == start {
+        start = record
+      } else if record == end {
+        end += size
+      } else {
+        if start { free.push({\"p\": start, \"size\": end - start}) }
+        start = record
+        end = record + size
+      }
+    }
+    record = next
   }
+  if start { free.push({\"p\": start, \"size\": end - start}) }
+  heap.head.value = live
 }
+
+var heapTails dynamic = []
 
 def releaseHeapTail {
   if heap == null { return }
   var cursor = heap.cursor.value >>> 0
   var end = heap.end.value >>> 0
-  if cursor < end { free.push({\"p\": cursor, \"size\": end - cursor}) }
+  # Most tails are smaller than the next chunk. Delay returning them to the
+  # free list until collection so each refill can avoid scanning past them.
+  if cursor < end { heapTails.push({\"p\": cursor, \"size\": end - cursor}) }
   heap.cursor.value = 0
   heap.end.value = 0
 }
@@ -298,24 +335,22 @@ def toJSString(pointer dynamic) dynamic {
 def unwrap(value dynamic) dynamic {
   if value == null || value == dynamic.void(0) { return 0 }
   var pointer = pointers.get(value)
-  if !pointer || !blocks.has(pointer) {
+  if !pointer {
     throw dynamic.TypeError.new(\"Expected a WASM object\")
   }
   return pointer
 }
 
 def wrap(pointer dynamic) dynamic {
-  flushAllocations
   pointer = pointer >>> 0
   if !pointer { return null }
   var old = wrappers.get(pointer)
   var value = old ? old.deref() : null
   if value { return value }
-  var block = blocks.get(pointer)
-  if !block { throw dynamic.Error.new(\"Invalid WASM pointer\") }
-  if block.type == nativeFunctionType { return read(word(pointer + 8)) }
-  if block.type == stringType { return toJSString(pointer) }
-  var layout = bridges.get(block.type)
+  var type = word(pointer)
+  if type == nativeFunctionType { return read(word(pointer + 8)) }
+  if type == stringType { return toJSString(pointer) }
+  var layout = bridges.get(type)
   if layout && layout.call != null && layout.call != dynamic.void(0) {
     value = () dynamic => {
       var args = dynamic.arguments
@@ -333,7 +368,6 @@ def wrap(pointer dynamic) dynamic {
 }
 
 def collect {
-  flushAllocations
   releaseHeapTail
   # Collection only runs with no suspended WASM frames, including reentrant imports.
   var marked = dynamic.Set.new()
@@ -346,21 +380,22 @@ def collect {
   while stack.length {
     var pointer = stack.pop() >>> 0
     if !pointer || marked.has(pointer) { continue }
-    var block = blocks.get(pointer)
-    if !block { throw dynamic.Error.new(\"Invalid heap reference\") }
     marked.add(pointer)
     traceHeap(pointer, stack)
     traceForeign(pointer, handles)
   }
+  sweepNative(marked)
   blocks.forEach((block dynamic, pointer dynamic) => {
     if !block.literal && !marked.has(pointer) {
       blocks.delete(pointer)
-      free.push({\"p\": block.base ? block.base : pointer, \"size\": block.size})
+      free.push({\"p\": pointer, \"size\": block.size})
     }
   })
   foreign.forEach((value dynamic, handle dynamic) => {
     if !handles.has(handle) { foreign.delete(handle) }
   })
+  for i in 0..(heapTails.length as int) { free.push(heapTails[i]) }
+  heapTails.length = 0
   # Coalesce adjacent free blocks so differently sized objects can reuse space.
   free.sort((a dynamic, b dynamic) => a.p - b.p)
   for i = (free.length as int) - 1; i > 0; i-- {
@@ -444,9 +479,7 @@ def isInstance(value dynamic, constructor dynamic) dynamic {
 def isHeapType(pointer dynamic, type dynamic) bool {
   pointer = pointer >>> 0
   if !pointer { return false }
-  var block = blocks.get(pointer)
-  if block == dynamic.void(0) { return false }
-  var address = descriptor(block.type)
+  var address = descriptor(word(pointer))
   var start = address + 16 + (word(address) + word(address + 4) + word(address + 8) * 2) * 4
   for i in 0..(word(address + 12) as int) { if word(start + i * 4) == type { return true } }
   return false
@@ -476,10 +509,8 @@ def makeObject(values dynamic) dynamic {
 
 
 def adoptNative(pointer dynamic, constructor dynamic, args dynamic) dynamic {
-  flushAllocations
   pointer = pointer >>> 0
-  var block = blocks.get(pointer)
-  var layout = bridges.get(block.type)
+  var layout = bridges.get(word(pointer))
   var value = dynamic.Reflect.construct(constructor, args, layout.ctor)
   # Only JS-visible accessors need adopting. No field-name layout is retained.
   dynamic.Object.getOwnPropertyNames(layout.proto).forEach((name dynamic) => {
@@ -504,9 +535,7 @@ def nativeDescendants(roots dynamic) dynamic {
     var pointer = stack.pop() >>> 0
     if !pointer || visited.has(pointer) { continue }
     visited.add(pointer)
-    var block = blocks.get(pointer)
-    if !block { continue }
-    var layout = bridges.get(block.type)
+    var layout = bridges.get(word(pointer))
     if layout && layout.nativeBase != null && layout.nativeBase != dynamic.void(0) {
       var reference = wrappers.get(pointer)
       var value = reference ? reference.deref() : null
@@ -518,7 +547,6 @@ def nativeDescendants(roots dynamic) dynamic {
 }
 
 def retainNativeObjects {
-  flushAllocations
   nativeOwners.set(root, nativeDescendants(globalRoots()))
   wrappers.forEach((reference dynamic, pointer dynamic) => {
     var owner = reference.deref()

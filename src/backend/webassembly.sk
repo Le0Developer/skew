@@ -381,6 +381,9 @@ namespace Skew {
     var _blockStacks List<List<int>> = []
     const _functions List<FunctionSymbol> = []
     const _functionIndices IntMap<int> = {}
+    const _indirectFunctions List<FunctionSymbol> = []
+    const _indirectIndices IntMap<int> = {}
+    const _interfaceSlots IntMap<List<int>> = {}
     const _globals List<VariableSymbol> = []
     const _globalIndices IntMap<int> = {}
     const _classes List<ObjectSymbol> = []
@@ -964,6 +967,19 @@ namespace Skew {
           }
         }
         if constructorCount > 1 && object.id in _classIndices { _error(object.extends, "multiple constructors are not supported yet") }
+      }
+      # Interface dispatch uses the same class slot as the implementation,
+      # including overrides inherited by subclasses.
+      for object in objects {
+        if object.kind != .OBJECT_INTERFACE || object.isImported { continue }
+        for function in object.functions {
+          if function.implementations == null { continue }
+          for implementation in function.implementations {
+            var slot = _virtualRoot(implementation).id
+            if !(slot in _interfaceSlots) { _interfaceSlots[slot] = [] }
+            _interfaceSlots[slot].append(function.id)
+          }
+        }
       }
       for function in _functions { _compileFunction(function) }
       # Initialization runs after instantiation so imports can access memory.
@@ -1607,6 +1623,7 @@ namespace Skew {
           for child = node.firstChild; child != null; child = child.nextSibling {
             _expression(child)
             if child.nextSibling != null { _op(WasmOpcode.DROP) }
+            else { _coerce(child.resolvedType, node.resolvedType) }
           }
         }
         case .NEGATIVE {
@@ -1936,8 +1953,10 @@ namespace Skew {
         }
         return
       }
-      if symbol != null && symbol.id in _functionIndices {
-        var functionIndex = _functionIndices[symbol.id]
+      var nativeVirtual = symbol != null && symbol.kind == .FUNCTION_INSTANCE && !symbol.isImported &&
+        symbol.isVirtual && value.kind == .DOT && _heap(value.dotTarget.resolvedType)
+      if symbol != null && (symbol.id in _functionIndices || nativeVirtual) {
+        var function = symbol.asFunctionSymbol
         var virtual = false
         var temp = -1
         if symbol.kind == .FUNCTION_CONSTRUCTOR {
@@ -1962,20 +1981,24 @@ namespace Skew {
         var argumentIndex = 0
         for arg = value.nextSibling; arg != null; arg = arg.nextSibling {
           _expression(arg)
-          _coerce(arg.resolvedType, symbol.asFunctionSymbol.arguments[argumentIndex++].resolvedType)
+          _coerce(arg.resolvedType, function.arguments[argumentIndex++].resolvedType)
         }
         if virtual {
           _get(temp)
-          _number(_virtualRoot(symbol.asFunctionSymbol).id)
+          _number(_virtualRoot(function).id)
           _nativeCall(1, 2)
-          _popTypes(1 + _parameters(symbol.asFunctionSymbol).count)
-          _stack.append(_result(symbol.asFunctionSymbol))
+          _popTypes(1 + _parameters(function).count)
+          _stack.append(_result(function))
           _op(WasmOpcode.CALL_INDIRECT)
-          _body.typeRelocations[_body.code.bytes.count] = functionIndex
+          if !(symbol.id in _indirectIndices) {
+            _indirectIndices[symbol.id] = _indirectFunctions.count
+            _indirectFunctions.append(function)
+          }
+          _body.typeRelocations[_body.code.bytes.count] = _indirectIndices[symbol.id]
           for i in 0..5 { _body.code.byte(0) }
           _body.code.uint(0)
         } else {
-          _call(functionIndex)
+          _call(_functionIndices[symbol.id])
         }
         # A statement discards the ABI's void placeholder. Boxing undefined
         # would add a host call and a foreign handle for every successful assert.
@@ -1993,6 +2016,13 @@ namespace Skew {
       var construct = symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR || value.kind == .DOT && value.asString == "new"
       if symbol != null && symbol.isImported && symbol.kind != .FUNCTION_INSTANCE {
         target = _importName(construct ? symbol.parent : symbol)
+        if !construct && target.indexOf(".") < 0 {
+          # A bare import is a getter in the glue. Resolve it before the
+          # arguments and call the returned host function.
+          _host("hold(" + target + ")", 0)
+          target = "read(a0)"
+          count++
+        }
       } else if storedField {
         # A callable stored in a struct is a memory load, not a JS property.
         _expression(value.dotTarget)
@@ -2053,6 +2083,10 @@ namespace Skew {
       var results = _importResults.clone
       for body in _bodies { parameters.append(body.parameters)
         results.append(body.result) }
+      for function in _indirectFunctions {
+        parameters.append(_parameters(function))
+        results.append(_result(function))
+      }
       var signatures StringMap<int> = {}
       var typeIndices List<int> = []
       var entries = WasmBytes.new
@@ -2210,7 +2244,7 @@ namespace Skew {
             function.uint(_imports.count + body.relocations[offset])
             offset += 5
           } else if offset in body.typeRelocations {
-            function.uint(typeIndices[_imports.count + body.typeRelocations[offset]])
+            function.uint(typeIndices[_imports.count + _bodies.count + body.typeRelocations[offset]])
             offset += 5
           } else {
             function.byte(body.code.bytes[offset])
@@ -2248,6 +2282,11 @@ namespace Skew {
             if _foreign(field.resolvedType) { foreign.append(_offsets[field.id]) }
           }
           _findMethods(object, methods)
+          for slot in methods.keys {
+            if slot in _interfaceSlots {
+              for alias in _interfaceSlots[slot] { methods[alias] = methods[slot] }
+            }
+          }
           _collectTypes(object, types)
         } else if i == _classes.count { foreign.append(8) } # A native callback's foreign function handle.
         else { types.append(_context.cache.stringType.symbol.id) }

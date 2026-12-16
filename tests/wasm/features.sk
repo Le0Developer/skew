@@ -238,6 +238,10 @@ def nativeHolder dynamic { return Holder.new(ClapError.new("child", 33)) }
 def installWrappers {
   dynamic.exports["wrappedCounter"] = (start int) => makeCounter(start)
   dynamic.module.exports["wrappedApply"] = (callback fn(int) int, value int) => apply(callback, value)
+  testImportedCallback
+  testDynamicSplit
+  if shadePanel(1.5) != 4.5 { throw "Abstract and interface dispatch did not reach the override" }
+  if priorityAt(43) != 1 || priorityAt(41) != 0 { throw "Incorrect result from a typed map lookup" }
 }
 
 @export
@@ -298,3 +302,54 @@ enum Code { INVALID
 
 @export
 def isCode(value dynamic) bool { return value is Code }
+
+interface Surface {
+  def shade(value double) double
+}
+
+class Tile :: Surface {
+  def shade(value double) double { return value * 2 }
+}
+
+class BrightTile : Tile {
+  over shade(value double) double { return value * 3 }
+}
+
+class Shape {
+  def surface Surface
+}
+
+class Panel : Shape {
+  over surface Surface { return BrightTile.new }
+}
+
+def shadePanel(value double) double {
+  var shape Shape = Panel.new
+  return shape.surface.shade(value)
+}
+
+def priorityAt(key int) int {
+  var priorities = {'+': 1, '*': 2}
+  return priorities.get(key, 0)
+}
+
+@import
+def scheduleFrame(callback fn())
+
+def testImportedCallback {
+  var frames List<fn()> = []
+  var ran = false
+  dynamic.scheduleFrame = (callback fn()) => { frames.append(callback) }
+  scheduleFrame(=> { ran = true })
+  if ran || frames.count != 1 { throw "Imported scheduler did not defer the callback" }
+  var callback = frames.first
+  callback()
+  if !ran { throw "Imported scheduler lost the callback" }
+}
+
+def testDynamicSplit {
+  var separator = dynamic.RegExp.new("(\\d+|\\+)")
+  if "|".join("1+23".split(separator)) != "|1||+||23|" { throw "Split did not preserve regex captures" }
+  separator = ","
+  if "|".join("a,b".split(separator)) != "a|b" { throw "Split rejected a dynamic string separator" }
+}

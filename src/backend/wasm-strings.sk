@@ -145,6 +145,12 @@ class string {
     }
     return result
   }
+  def split(separator dynamic) List<string> {
+    var parts = (self as dynamic).split(separator)
+    var result List<string> = []
+    for i in 0..(parts.length as int) { result.append(parts[i] as string) }
+    return result
+  }
   def join(parts List<string>) string {
     var separator = WasmStringOps.text(self)
     var size = 0
