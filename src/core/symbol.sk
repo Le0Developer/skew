@@ -313,13 +313,13 @@ namespace Skew {
       }
     }
 
-    def _substituteSymbols(node Node, symbols IntMap<Symbol>) {
+    def substituteSymbols(node Node, symbols IntMap<Symbol>) {
       if node.symbol != null {
         node.symbol = symbols.get(node.symbol.id, node.symbol)
       }
 
       for child = node.firstChild; child != null; child = child.nextSibling {
-        _substituteSymbols(child, symbols)
+        substituteSymbols(child, symbols)
       }
     }
   }
@@ -443,7 +443,7 @@ namespace Skew {
       if block != null {
         clone.block = block.clone
         Symbol._collectClonedLocals(block, clone.block, symbols)
-        Symbol._substituteSymbols(clone.block, symbols)
+        Symbol.substituteSymbols(clone.block, symbols)
       }
 
       return clone
@@ -468,7 +468,7 @@ namespace Skew {
 
       if value != null {
         clone.value = value.clone
-        Symbol._substituteSymbols(clone.value, {id: clone})
+        Symbol.substituteSymbols(clone.value, {id: clone})
       }
 
       return clone

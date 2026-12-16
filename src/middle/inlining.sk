@@ -12,6 +12,7 @@ namespace Skew {
       var graph = Inlining.InliningGraph.new(context.callGraph, context.log, context.options.inlineAllFunctions)
       graph.cache = context.cache
       graph.global = context.global
+      graph.isCSharp = context.options.target is CSharpTarget
       for info in graph.inliningInfo {
         Inlining.inlineSymbol(graph, info)
       }
@@ -21,7 +22,7 @@ namespace Skew {
 
 namespace Skew.Inlining {
   def inlineSymbol(graph InliningGraph, info InliningInfo) {
-    if !info.shouldInline {
+    if !info.shouldInline || info.processed {
       return
     }
 
@@ -32,7 +33,12 @@ namespace Skew.Inlining {
       inlineSymbol(graph, bodyCall)
     }
 
-    info.inlineValue = expressionForStatements(info.symbol.block.firstChild, null) ?? info.inlineValue
+    info.processed = true
+    if info.symbol.isInliningForced {
+      info.inlineValue = forcedExpression(info.symbol)
+    } else {
+      info.inlineValue = expressionForStatements(info.symbol.block.firstChild, null, false) ?? info.inlineValue
+    }
     var spreadingAnnotations = info.symbol.spreadingAnnotations
     for i in 0..info.callSites.count {
       var callSite = info.callSites[i]
@@ -49,7 +55,21 @@ namespace Skew.Inlining {
       # just means we lose out on those inlining opportunities. This isn't the
       # end of the world and is a pretty rare occurrence.
       var node = callSite.callNode
-      if node.childCount != info.symbol.arguments.count + 1 || !canInlineCall(node, info.symbol, info.inlineValue) {
+      if node.childCount != info.symbol.arguments.count + 1 || node.callValue.symbol != info.symbol {
+        continue
+      }
+      var body = info.inlineValue
+      var stageArguments = body != null && (!canInlineCall(node, info.symbol, body) ||
+        info.symbol.isInliningForced && hasModifiedParameter(body, info.symbol.arguments))
+      if stageArguments && !info.symbol.isInliningForced {
+        continue
+      }
+      if body != null && info.symbol.isInliningForced && graph.isCSharp &&
+          (stageArguments || containsSequence(body) || needsArgumentSequence(node, info.symbol, body)) {
+        body = null
+      }
+      var statement = body == null && info.symbol.isInliningForced ? statementForCall(node, info.symbol, callSite.enclosingSymbol) : null
+      if body == null && statement == null {
         continue
       }
 
@@ -88,8 +108,12 @@ namespace Skew.Inlining {
       #     return (foo(0), 0) + 2
       #   }
       #
-      inlineCall(graph, node, info.symbol, info.inlineValue, callSite.enclosingSymbol)
       info.symbol.inlinedCount++
+      if statement != null {
+        inlineStatements(graph, node, info.symbol, statement, callSite.enclosingSymbol)
+        continue
+      }
+      inlineCall(graph, node, info.symbol, body, callSite.enclosingSymbol, stageArguments)
       inlineCallbacks(graph, node, callSite.enclosingSymbol)
 
       # Remove the inlined result entirely if appropriate
@@ -100,9 +124,171 @@ namespace Skew.Inlining {
     }
   }
 
+  # Moving statements is safe at a statement boundary, where no other
+  # operands have to be evaluated first.
+  def statementForCall(node Node, symbol FunctionSymbol, enclosing Symbol) Node {
+    var parent = node.parent
+    if parent == null { return null }
+    var statement = parent.kind == .VARIABLE ? parent.parent : parent
+    if statement == null || statement.parent == null || statement.parent.kind != .BLOCK { return null }
+    var owner = temporaryOwner(node, enclosing)
+    var tailReturn = parent.kind == .RETURN && owner.kind.isFunction &&
+      owner.asFunctionSymbol.resolvedType.returnType == node.resolvedType
+    if tailReturn {
+      return canMoveStatements(symbol.block, true, true) ? statement : null
+    }
+    var initializer = parent.kind == .VARIABLE && statement.kind == .VARIABLES && statement.childCount == 1 &&
+      containsReturn(symbol.block)
+    var discardedVoid = parent.kind == .EXPRESSION && symbol.resolvedType.returnType == null
+    if (initializer || discardedVoid) && canMoveStatements(symbol.block, true, false) {
+      return statement
+    }
+    return null
+  }
+
+  def canMoveStatements(node Node, allowReturns bool, keepReturns bool) bool {
+    if node.kind == .LAMBDA || node.kind == .SUPER || node.kind == .RETURN && !allowReturns {
+      return false
+    }
+    if !keepReturns && (node.kind.isLoop || node.kind == .SWITCH || node.kind == .TRY) {
+      allowReturns = false
+    }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if !canMoveStatements(child, allowReturns, keepReturns) { return false }
+    }
+    return true
+  }
+
+  def containsReturn(node Node) bool {
+    if node.kind == .RETURN { return true }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if containsReturn(child) { return true }
+    }
+    return false
+  }
+
+  # A break from the synthetic loop exits just this expansion. Only returns
+  # whose nearest break target will be that loop reach this rewrite.
+  def rewriteInlineReturns(node Node, result VariableSymbol) {
+    for child = node.firstChild, next Node = null; child != null; child = next {
+      next = child.nextSibling
+      if child.kind == .RETURN {
+        if result != null {
+          var assignment = Node.createBinary(.ASSIGN, Node.createSymbolReference(result), child.returnValue.remove).withType(result.resolvedType)
+          node.insertChildBefore(child, Node.createExpression(assignment))
+        }
+        child.become(Node.createBreak)
+      } else {
+        rewriteInlineReturns(child, result)
+      }
+    }
+  }
+
+  def inlineStatements(graph InliningGraph, node Node, symbol FunctionSymbol, statement Node, enclosing Symbol) {
+    var owner = temporaryOwner(node, enclosing)
+    var scope = owner.scope
+    var environment = node.callValue.resolvedType.environment
+    var symbols IntMap<Symbol> = {}
+    var argument = node.callValue.nextSibling
+    for parameter in symbol.arguments {
+      var local = newInlineLocal(scope, parameter, graph.cache, environment)
+      var next = argument.nextSibling
+      local.value = argument.remove
+      argument = next
+      symbols[parameter.id] = local
+      statement.parent.insertChildBefore(statement, Node.createVariables.appendChild(Node.createVariable(local)))
+    }
+    var body = symbol.block.clone
+    rebindInlineLocals(symbol.block, body, scope, symbols, graph.cache, environment)
+    Symbol.substituteSymbols(body, symbols)
+    if environment != null { substituteInlineTypes(body, graph.cache, environment) }
+
+    if statement.kind != .RETURN {
+      var last = body.lastChild
+      var hasEarlyReturn = false
+      for child = body.firstChild; child != null && child != last; child = child.nextSibling {
+        if containsReturn(child) { hasEarlyReturn = true }
+      }
+      if last != null && last.kind != .RETURN && containsReturn(last) { hasEarlyReturn = true }
+
+      if hasEarlyReturn {
+        var result = statement.kind == .VARIABLES ? createTemporary(graph, node, enclosing, node.resolvedType) : null
+        rewriteInlineReturns(body, result)
+        if result != null {
+          node.become(Node.createSymbolReference(result))
+        } else if last == null || last.kind != .BREAK {
+          body.appendChild(Node.createBreak)
+        }
+        statement.parent.insertChildBefore(statement, Node.createWhile(graph.cache.createBool(true), body))
+      } else if last != null && last.kind == .RETURN {
+        if statement.kind == .VARIABLES { node.become(last.returnValue.remove) }
+        last.remove
+      }
+    }
+    if body.parent == null {
+      while body.hasChildren {
+        statement.parent.insertChildBefore(statement, body.firstChild.remove)
+      }
+    }
+    if statement.kind != .VARIABLES { statement.remove }
+  }
+
+  def newInlineLocal(scope Scope, original VariableSymbol, cache TypeCache, environment Environment) VariableSymbol {
+    var local = VariableSymbol.new(.VARIABLE_LOCAL, scope.generateName("inlineArgument"))
+    local.scope = scope
+    local.flags = original.flags
+    local.obfuscationIndex = original.obfuscationIndex
+    local.initializeWithType(environment == null ? original.resolvedType : cache.substitute(original.resolvedType, environment))
+    return local
+  }
+
+  # A cloned declaration has its own symbol, but cloned references still
+  # point at the original declaration until the whole block is rebound.
+  def rebindInlineLocals(original Node, clone Node, scope Scope, symbols IntMap<Symbol>, cache TypeCache, environment Environment) {
+    if original.symbol != null && (original.kind == .VARIABLE || original.kind == .CATCH || original.kind == .FOREACH) {
+      var local = newInlineLocal(scope, original.symbol.asVariableSymbol, cache, environment)
+      if original.kind == .VARIABLE { local.value = clone.variableValue }
+      symbols[original.symbol.id] = local
+      clone.symbol = local
+    }
+    var copy = clone.firstChild
+    for child = original.firstChild; child != null; child = child.nextSibling {
+      rebindInlineLocals(child, copy, scope, symbols, cache, environment)
+      copy = copy.nextSibling
+    }
+  }
+
+  def hasModifiedParameter(node Node, parameters List<VariableSymbol>) bool {
+    for parameter in parameters {
+      if isModified(node, parameter) { return true }
+    }
+    return false
+  }
+
+  def containsSequence(node Node) bool {
+    if node.kind == .SEQUENCE { return true }
+    for child = node.firstChild; child != null; child = child.nextSibling {
+      if containsSequence(child) { return true }
+    }
+    return false
+  }
+
+  def needsArgumentSequence(node Node, symbol FunctionSymbol, body Node) bool {
+    var argument = node.callValue.nextSibling
+    for parameter in symbol.arguments {
+      if !argument.hasNoSideEffects {
+        var uses = countUses(body, parameter)
+        if uses == 0 && argument.kind != .LAMBDA || uses > 1 &&
+            (argument.kind != .LAMBDA || !isOnlyCalled(body, parameter)) { return true }
+      }
+      argument = argument.nextSibling
+    }
+    return false
+  }
+
   # Preserve eager, left-to-right argument evaluation before substituting into
   # an expression that may repeat, reorder, or conditionally use parameters.
-  def inlineCall(graph InliningGraph, node Node, symbol FunctionSymbol, body Node, enclosing Symbol) {
+  def inlineCall(graph InliningGraph, node Node, symbol FunctionSymbol, body Node, enclosing Symbol, stageArguments bool) {
     recordLocals(graph, symbol.block)
     var clone = body.clone
     var value = node.firstChild.remove
@@ -131,10 +317,16 @@ namespace Skew.Inlining {
       var uses = countUses(clone, symbol.arguments[argumentIndex])
       if argument.kind != .LAMBDA && !argument.hasNoSideEffects && uses == 0 {
         sequence.appendChild(argument.clone)
-      } else if uses > 1 && !argument.hasNoSideEffects &&
+      } else if uses > 0 && stageArguments &&
+          (argument.kind != .CONSTANT && argument.kind != .NULL || isModified(clone, symbol.arguments[argumentIndex])) ||
+          uses > 1 && !argument.hasNoSideEffects &&
           (argument.kind != .LAMBDA || !isOnlyCalled(clone, symbol.arguments[argumentIndex])) {
-        var temporary = createTemporary(graph, node, enclosing, argument.resolvedType)
-        sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(temporary), argument).withType(argument.resolvedType))
+        var type = stageArguments ? symbol.arguments[argumentIndex].resolvedType : argument.resolvedType
+        if stageArguments && value.resolvedType.environment != null {
+          type = graph.cache.substitute(type, value.resolvedType.environment)
+        }
+        var temporary = createTemporary(graph, node, enclosing, type)
+        sequence.appendChild(Node.createBinary(.ASSIGN, Node.createSymbolReference(temporary), argument).withType(type))
         argument = Node.createSymbolReference(temporary)
       }
       values.append(argument)
@@ -279,14 +471,17 @@ namespace Skew.Inlining {
     return afterEffect || !node.hasNoSideEffects
   }
 
-  def createTemporary(graph InliningGraph, node Node, enclosing Symbol, type Type) VariableSymbol {
-    var owner = enclosing
+  def temporaryOwner(node Node, enclosing Symbol) Symbol {
     for parent = node.parent; parent != null; parent = parent.parent {
       if parent.kind == .LAMBDA {
-        owner = parent.symbol
-        break
+        return parent.symbol
       }
     }
+    return enclosing
+  }
+
+  def createTemporary(graph InliningGraph, node Node, enclosing Symbol, type Type) VariableSymbol {
+    var owner = temporaryOwner(node, enclosing)
     var scope = owner.kind.isFunction ? owner.scope : graph.global.scope
     var temporary = VariableSymbol.new(owner.kind.isFunction ? .VARIABLE_LOCAL : .VARIABLE_GLOBAL, scope.generateName("inlineArgument"))
     temporary.scope = scope
@@ -316,16 +511,33 @@ namespace Skew.Inlining {
     }
   }
 
+  def forcedExpression(symbol FunctionSymbol) Node {
+    var first = symbol.block.firstChild
+    if first == null { return Node.createNull.withType(.NULL) }
+    var body = first.kind == .EXPRESSION && first.nextSibling == null ?
+      first.expressionValue : expressionForStatements(first, null, true)
+    return body != null && InliningGraph.recursivelyCountArgumentUses(body, {}, true) ? body : null
+  }
+
   # Convert straight-line setup and returning branches to an expression. Keep
   # assignments in sequences so bindings retain their original evaluation point.
-  def expressionForStatements(node Node, fallback Node) Node {
+  def expressionForStatements(node Node, fallback Node, forced bool) Node {
     if node == null { return fallback?.clone }
     if node.kind == .RETURN { return node.returnValue?.clone }
-    if node.kind == .BLOCK { return expressionForStatements(node.firstChild, expressionForStatements(node.nextSibling, fallback)) }
-    var rest = expressionForStatements(node.nextSibling, fallback)
+    if node.kind == .BLOCK { return expressionForStatements(node.firstChild, expressionForStatements(node.nextSibling, fallback, forced), forced) }
+    var rest = expressionForStatements(node.nextSibling, fallback, forced)
     if node.kind == .IF {
-      var yes = expressionForStatements(node.ifTrue.firstChild, rest)
-      var no = node.ifFalse == null ? rest : expressionForStatements(node.ifFalse.firstChild, rest)
+      # Keep the continuation outside conditionals that only perform setup.
+      # Copying it into every branch can grow the expression exponentially.
+      if forced && rest != null && !containsReturn(node) {
+        var done = Node.createBool(false).withType(node.ifTest.resolvedType)
+        var yes = expressionForStatements(node.ifTrue.firstChild, done, true)
+        var no = node.ifFalse == null ? done : expressionForStatements(node.ifFalse.firstChild, done, true)
+        if yes == null || no == null { return null }
+        return Node.createSequence(Node.createHook(node.ifTest.clone, yes, no).withType(done.resolvedType), rest)
+      }
+      var yes = expressionForStatements(node.ifTrue.firstChild, rest, forced)
+      var no = node.ifFalse == null ? rest : expressionForStatements(node.ifFalse.firstChild, rest, forced)
       if yes == null || no == null { return null }
       return Node.createHook(node.ifTest.clone, yes, no).withType(yes.resolvedType)
     }
@@ -336,7 +548,7 @@ namespace Skew.Inlining {
         if variable.value != null {
           var unsafeReads IntMap<bool> = {}
           findUnsafeReads(rest, [variable], unsafeReads, false)
-          if variable.value.hasNoSideEffects && !unsafeReads.get(variable.id, false) && !isModified(rest, variable) {
+          if !forced && variable.value.hasNoSideEffects && !unsafeReads.get(variable.id, false) && !isModified(rest, variable) {
             recursivelySubstituteArguments(rest, rest, [variable], [variable.value])
           } else {
             rest = Node.createSequence(Node.createBinary(.ASSIGN, Node.createSymbolReference(variable), variable.value.clone).withType(variable.resolvedType), rest)
@@ -372,8 +584,8 @@ namespace Skew.Inlining {
     if node.kind == .CALL && node.callValue.kind == .LAMBDA {
       var symbol = node.callValue.symbol.asFunctionSymbol
       var info = InliningGraph.createInliningInfo(CallInfo.new(symbol))
-      if info != null && !symbol.isInliningPrevented && canInlineCall(node, symbol, info.inlineValue) {
-        inlineCall(graph, node, symbol, info.inlineValue, enclosing)
+      if info != null && info.inlineValue != null && !symbol.isInliningPrevented && canInlineCall(node, symbol, info.inlineValue) {
+        inlineCall(graph, node, symbol, info.inlineValue, enclosing, false)
       }
     }
   }
@@ -381,12 +593,14 @@ namespace Skew.Inlining {
   # Explicit type arguments inside a generic body must be specialized along
   # with its values, or native emitters can leak the callee's type parameters.
   def substituteInlineTypes(node Node, cache TypeCache, environment Environment) {
-    var type = cache.substitute(node.resolvedType, environment)
-    if node.isType && type != node.resolvedType {
-      node.become(Node.createType(type).withRange(node.range))
-      return
+    if node.resolvedType != null {
+      var type = cache.substitute(node.resolvedType, environment)
+      if node.isType && type != node.resolvedType {
+        node.become(Node.createType(type).withRange(node.range))
+        return
+      }
+      node.resolvedType = type
     }
-    node.resolvedType = type
     for child = node.firstChild; child != null; child = child.nextSibling {
       substituteInlineTypes(child, cache, environment)
     }
@@ -450,6 +664,7 @@ namespace Skew.Inlining {
     var callSites List<CallSite>
     var unusedArguments List<int>
     var shouldInline = true
+    var processed = false
     var bodyCalls List<InliningInfo> = []
   }
 
@@ -460,6 +675,7 @@ namespace Skew.Inlining {
   # traversing edges of this graph.
   class InliningGraph {
     var global ObjectSymbol = null
+    var isCSharp = false
     var temporaries IntMap<bool> = {}
     var cache TypeCache = null
     var inliningInfo List<InliningInfo> = []
@@ -487,7 +703,7 @@ namespace Skew.Inlining {
       # Create the edges in the graph
       for info in inliningInfo {
         for callSite in graph.callInfoForSymbol(info.symbol).callSites {
-          if callSite.enclosingSymbol.kind == .FUNCTION_GLOBAL {
+          if callSite.enclosingSymbol.kind.isFunction {
             var index = symbolToInfoIndex.get(callSite.enclosingSymbol.id, -1)
             if index != -1 {
               inliningInfo[index].bodyCalls.append(info)
@@ -531,6 +747,11 @@ namespace Skew.Inlining {
           return null
         }
 
+        # Forced functions can also be expanded directly as statements.
+        if symbol.isInliningForced {
+          return InliningInfo.new(symbol, null, info.callSites, [])
+        }
+
         # Replace functions with empty bodies with null
         if !block.hasChildren {
           var unusedArguments List<int> = []
@@ -555,8 +776,8 @@ namespace Skew.Inlining {
           inlineValue = first.expressionValue
         }
 
-        if inlineValue == null && (symbol.isInliningForced || block.childCount <= 3 && (first.kind == .VARIABLES || first.kind == .IF)) {
-          inlineValue = expressionForStatements(block.firstChild, null)
+        if inlineValue == null && block.childCount <= 3 && (first.kind == .VARIABLES || first.kind == .IF) {
+          inlineValue = expressionForStatements(block.firstChild, null, false)
         }
 
         if inlineValue != null {
@@ -568,7 +789,7 @@ namespace Skew.Inlining {
           for argument in symbol.arguments {
             argumentCounts[argument.id] = 0
           }
-          if _recursivelyCountArgumentUses(inlineValue, argumentCounts) {
+          if recursivelyCountArgumentUses(inlineValue, argumentCounts, false) {
             var unusedArguments List<int> = []
             for i in 0..symbol.arguments.count {
               if argumentCounts[symbol.arguments[i].id] == 0 { unusedArguments.append(i) }
@@ -582,7 +803,7 @@ namespace Skew.Inlining {
     }
 
     # This returns false if inlining is impossible
-    def _recursivelyCountArgumentUses(node Node, argumentCounts IntMap<int>) bool {
+    def recursivelyCountArgumentUses(node Node, argumentCounts IntMap<int>, forced bool) bool {
       # Prevent inlining of lambda expressions. They have their own function
       # symbols that reference the original block and won't work with cloning.
       # Plus inlining lambdas leads to code bloat.
@@ -592,7 +813,7 @@ namespace Skew.Inlining {
 
       # Inlining is impossible at this node if it's impossible for any child node
       for child = node.firstChild; child != null; child = child.nextSibling {
-        if !_recursivelyCountArgumentUses(child, argumentCounts) {
+        if !recursivelyCountArgumentUses(child, argumentCounts, forced) {
           return false
         }
       }
@@ -614,7 +835,7 @@ namespace Skew.Inlining {
           #     foo(1, 2)
           #   }
           #
-          if node.isAssignTarget {
+          if !forced && node.isAssignTarget {
             return false
           }
         }

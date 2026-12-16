@@ -64,6 +64,58 @@ def setup(value int) int {
 def forced int { events = 0
   var result = setup(1)
   return result * 1000 + events }
+@alwaysinline
+def forcedOrder(first int, second int) int {
+  next(3)
+  if second == 2 { first += 1 }
+  if first > second { return first }
+  return second * 10 + first
+}
+@export
+def forcedArguments int {
+  events = 0
+  current = 10
+  var result = 1 + forcedOrder(current, next(2))
+  return result * 100 + events
+}
+@alwaysinline
+def forcedLoop(value int) int {
+  var sum = 0
+  for i in 0..value {
+    if i == 3 { return sum }
+    sum += i
+  }
+  return sum
+}
+@alwaysinline
+def forcedForward(value int) int { return forcedLoop(value) }
+@export
+def forcedTail(value int) int { return forcedForward(value) }
+@alwaysinline
+def forcedInitializer(value int) int {
+  var sum = 0
+  if value < 0 { return 7 }
+  for i in 0..value { sum += i }
+  return sum
+}
+@export
+def forcedLocal(value int) int {
+  var first = forcedInitializer(value)
+  var second = forcedInitializer(value + 1)
+  return first * 100 + second
+}
+@alwaysinline
+def forcedVoid(value int) {
+  next(value)
+  if value < 0 { return }
+  next(value + 1)
+}
+@export
+def forcedEffects int {
+  events = 0
+  forcedVoid(next(1))
+  return events
+}
 @export
 def objectValue dynamic { return {"answer": twice(next(2))} }
 @export
@@ -122,6 +174,23 @@ def eventLog int { return events }
     assert.strictEqual(scope.appendSingle(7), "7");
     assert.strictEqual(scope.mixed(), 30);
     assert.strictEqual(scope.forced(), 6123);
+    assert.strictEqual(scope.forcedArguments(), 1223);
+    assert.strictEqual(scope.forcedTail(2), 1);
+    assert.strictEqual(scope.forcedTail(8), 3);
+    assert.strictEqual(scope.forcedLocal(4), 610);
+    assert.strictEqual(scope.forcedLocal(-2), 707);
+    assert.strictEqual(scope.forcedEffects(), 112);
+    if (!flags.includes('--release')) {
+      for (const [caller, callee] of [
+        ['forcedArguments', 'forcedOrder'],
+        ['forcedTail', 'forcedLoop'],
+        ['forcedTail', 'forcedForward'],
+        ['forcedLocal', 'forcedInitializer'],
+        ['forcedEffects', 'forcedVoid'],
+      ]) {
+        assert(!scope[caller].toString().includes(callee), scope[caller].toString());
+      }
+    }
     assert.strictEqual(scope.objectValue().answer, 4);
     assert.strictEqual(scope.repeated(), 402);
     assert.strictEqual(scope.ordered(), 2112);
