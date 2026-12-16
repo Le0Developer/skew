@@ -23,6 +23,22 @@ function compile(source, flags = [], expectedError) {
   return fs.readFileSync(output, 'utf8');
 }
 try {
+  const chain = compile(`
+type Test : int {
+  def inc Test { return (value + 1) as Test }
+  def value int { return self as int }
+}
+@export
+def main dynamic {
+  var x = 0 as Test
+  return x.inc.inc.inc.inc.inc.inc.inc.inc.inc.inc.value
+}
+`, ['--release']);
+  const chainScope = {};
+  vm.runInNewContext(chain, chainScope);
+  assert.strictEqual(chainScope.main(), 10);
+  assert(/return 10\b/.test(chainScope.main.toString()), chain);
+
   const source = `
 var events = 0
 var current = 10

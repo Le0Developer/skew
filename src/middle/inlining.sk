@@ -10,18 +10,25 @@ namespace Skew {
 
     over run(context PassContext) {
       var graph = Inlining.InliningGraph.new(context.callGraph, context.log, context.options.inlineAllFunctions)
+      graph.callGraph = context.callGraph
       graph.cache = context.cache
       graph.global = context.global
       graph.isCSharp = context.options.target is CSharpTarget
       for info in graph.inliningInfo {
-        Inlining.inlineSymbol(graph, info)
+        Inlining.prepareSymbol(graph, info)
+      }
+      for callSite in context.callGraph.callSites {
+        var owner = graph.infoForSymbol(callSite.enclosingSymbol)
+        if owner == null || !owner.processed {
+          Inlining.inlineSite(graph, callSite)
+        }
       }
     }
   }
 }
 
 namespace Skew.Inlining {
-  def inlineSymbol(graph InliningGraph, info InliningInfo) {
+  def prepareSymbol(graph InliningGraph, info InliningInfo) {
     if !info.shouldInline || info.processed {
       return
     }
@@ -30,97 +37,77 @@ namespace Skew.Inlining {
     # fewer inlining operations. This won't enter an infinite loop because
     # inlining for all such functions has already been disabled.
     for bodyCall in info.bodyCalls {
-      inlineSymbol(graph, bodyCall)
+      prepareSymbol(graph, bodyCall)
     }
 
+    for callSite in info.bodySites {
+      inlineSite(graph, callSite)
+    }
     info.processed = true
     if info.symbol.isInliningForced {
       info.inlineValue = forcedExpression(info.symbol)
     } else {
       info.inlineValue = expressionForStatements(info.symbol.block.firstChild, null, false) ?? info.inlineValue
     }
+  }
+
+  def inlineSite(graph InliningGraph, callSite CallSite) {
+    var node = callSite.callNode
+    if node.kind != .CALL { return }
+    var info = graph.infoForSymbol(callSite.callee)
+    if info == null || !info.processed { return }
+
+    # Make sure the call site hasn't been tampered with. An example of where
+    # this can happen is constant folding "false ? 0 : foo.foo" to "foo.foo".
+    # The children of "foo.foo" are stolen and parented under the hook
+    # expression as part of a become() call. Skipping inlining in this case
+    # just means we lose out on those inlining opportunities. This isn't the
+    # end of the world and is a pretty rare occurrence.
+    if node.childCount != info.symbol.arguments.count + 1 || node.callValue.symbol != info.symbol {
+      return
+    }
+    var body = info.inlineValue
+    var stageArguments = body != null && (!canInlineCall(node, info.symbol, body) ||
+      info.symbol.isInliningForced && hasModifiedParameter(body, info.symbol.arguments))
+    if stageArguments && !info.symbol.isInliningForced {
+      return
+    }
+    if body != null && info.symbol.isInliningForced && graph.isCSharp &&
+        (stageArguments || containsSequence(body) || needsArgumentSequence(node, info.symbol, body)) {
+      body = null
+    }
+    var statement = body == null && info.symbol.isInliningForced ? statementForCall(node, info.symbol, callSite.enclosingSymbol) : null
+    if body == null && statement == null {
+      return
+    }
+
+    # Propagate spreading annotations that must be preserved through inlining
     var spreadingAnnotations = info.symbol.spreadingAnnotations
-    for i in 0..info.callSites.count {
-      var callSite = info.callSites[i]
+    if spreadingAnnotations != null {
+      var annotations = callSite.enclosingSymbol.annotations
+      if annotations == null {
+        annotations = []
+        callSite.enclosingSymbol.annotations = annotations
+      }
+      for annotation in spreadingAnnotations {
+        annotations.appendOne(annotation)
+      }
+    }
 
-      # Some calls may be reused for other node types during constant folding
-      if callSite == null || callSite.callNode.kind != .CALL {
-        continue
-      }
+    # Expansion can leave a different call at the same node.
+    graph.callGraph.callInfoForSymbol(info.symbol).callSites[callSite.indexInCallee] = null
+    info.symbol.inlinedCount++
+    if statement != null {
+      inlineStatements(graph, node, info.symbol, statement, callSite.enclosingSymbol)
+      return
+    }
+    inlineCall(graph, node, info.symbol, body, callSite.enclosingSymbol, stageArguments)
+    inlineCallbacks(graph, node, callSite.enclosingSymbol)
 
-      # Make sure the call site hasn't been tampered with. An example of where
-      # this can happen is constant folding "false ? 0 : foo.foo" to "foo.foo".
-      # The children of "foo.foo" are stolen and parented under the hook
-      # expression as part of a become() call. Skipping inlining in this case
-      # just means we lose out on those inlining opportunities. This isn't the
-      # end of the world and is a pretty rare occurrence.
-      var node = callSite.callNode
-      if node.childCount != info.symbol.arguments.count + 1 || node.callValue.symbol != info.symbol {
-        continue
-      }
-      var body = info.inlineValue
-      var stageArguments = body != null && (!canInlineCall(node, info.symbol, body) ||
-        info.symbol.isInliningForced && hasModifiedParameter(body, info.symbol.arguments))
-      if stageArguments && !info.symbol.isInliningForced {
-        continue
-      }
-      if body != null && info.symbol.isInliningForced && graph.isCSharp &&
-          (stageArguments || containsSequence(body) || needsArgumentSequence(node, info.symbol, body)) {
-        body = null
-      }
-      var statement = body == null && info.symbol.isInliningForced ? statementForCall(node, info.symbol, callSite.enclosingSymbol) : null
-      if body == null && statement == null {
-        continue
-      }
-
-      # Propagate spreading annotations that must be preserved through inlining
-      if spreadingAnnotations != null {
-        var annotations = callSite.enclosingSymbol.annotations
-        if annotations == null {
-          annotations = []
-          callSite.enclosingSymbol.annotations = annotations
-        }
-        for annotation in spreadingAnnotations {
-          annotations.appendOne(annotation)
-        }
-      }
-
-      # Make sure each call site is inlined once by setting the call site to
-      # null. The call site isn't removed from the list since we don't want
-      # to mess up the indices of another call to inlineSymbol further up
-      # the call stack.
-      info.callSites[i] = null
-
-      # If there are unused arguments, drop those expressions entirely if
-      # they don't have side effects:
-      #
-      #   def bar(a int, b int) int {
-      #     return a
-      #   }
-      #
-      #   def test int {
-      #     return bar(0, foo(0)) + bar(1, 2)
-      #   }
-      #
-      # This should compile to:
-      #
-      #   def test int {
-      #     return (foo(0), 0) + 2
-      #   }
-      #
-      info.symbol.inlinedCount++
-      if statement != null {
-        inlineStatements(graph, node, info.symbol, statement, callSite.enclosingSymbol)
-        continue
-      }
-      inlineCall(graph, node, info.symbol, body, callSite.enclosingSymbol, stageArguments)
-      inlineCallbacks(graph, node, callSite.enclosingSymbol)
-
-      # Remove the inlined result entirely if appropriate
-      var parent = node.parent
-      if parent != null && parent.kind == .EXPRESSION && node.hasNoSideEffects {
-        parent.remove
-      }
+    # Remove the inlined result entirely if appropriate
+    var parent = node.parent
+    if parent != null && parent.kind == .EXPRESSION && node.hasNoSideEffects {
+      parent.remove
     }
   }
 
@@ -583,7 +570,7 @@ namespace Skew.Inlining {
     }
     if node.kind == .CALL && node.callValue.kind == .LAMBDA {
       var symbol = node.callValue.symbol.asFunctionSymbol
-      var info = InliningGraph.createInliningInfo(CallInfo.new(symbol))
+      var info = InliningGraph.createInliningInfo(symbol)
       if info != null && info.inlineValue != null && !symbol.isInliningPrevented && canInlineCall(node, symbol, info.inlineValue) {
         inlineCall(graph, node, symbol, info.inlineValue, enclosing, false)
       }
@@ -603,24 +590,6 @@ namespace Skew.Inlining {
     }
     for child = node.firstChild; child != null; child = child.nextSibling {
       substituteInlineTypes(child, cache, environment)
-    }
-  }
-
-  def recursivelyInlineFunctionCalls(graph InliningGraph, node Node) {
-    # Recursively inline child nodes first
-    for child = node.firstChild; child != null; child = child.nextSibling {
-      recursivelyInlineFunctionCalls(graph, child)
-    }
-
-    # Inline calls after all children have been processed
-    if node.kind == .CALL {
-      var symbol = node.callValue.symbol
-      if symbol != null {
-        var index = graph.symbolToInfoIndex.get(symbol.id, -1)
-        if index != -1 {
-          inlineSymbol(graph, graph.inliningInfo[index])
-        }
-      }
     }
   }
 
@@ -661,11 +630,10 @@ namespace Skew.Inlining {
   class InliningInfo {
     var symbol FunctionSymbol
     var inlineValue Node
-    var callSites List<CallSite>
-    var unusedArguments List<int>
     var shouldInline = true
     var processed = false
     var bodyCalls List<InliningInfo> = []
+    var bodySites List<CallSite> = []
   }
 
   # Each node in the inlining graph is a symbol of an inlineable function and
@@ -674,6 +642,7 @@ namespace Skew.Inlining {
   # calls that may become direct calls through inlining can be discovered by
   # traversing edges of this graph.
   class InliningGraph {
+    var callGraph CallGraph = null
     var global ObjectSymbol = null
     var isCSharp = false
     var temporaries IntMap<bool> = {}
@@ -688,7 +657,7 @@ namespace Skew.Inlining {
         if symbol.isInliningPrevented {
           continue
         }
-        var info = createInliningInfo(callInfo)
+        var info = createInliningInfo(symbol)
         if info != null {
           if inlineAllFunctions || symbol.isInliningForced {
             symbolToInfoIndex[symbol.id] = inliningInfo.count
@@ -700,15 +669,14 @@ namespace Skew.Inlining {
         }
       }
 
-      # Create the edges in the graph
-      for info in inliningInfo {
-        for callSite in graph.callInfoForSymbol(info.symbol).callSites {
-          if callSite.enclosingSymbol.kind.isFunction {
-            var index = symbolToInfoIndex.get(callSite.enclosingSymbol.id, -1)
-            if index != -1 {
-              inliningInfo[index].bodyCalls.append(info)
-            }
-          }
+      # The call graph records arguments before their enclosing call. Keep
+      # that order when processing the body before cloning it into callers.
+      for site in graph.callSites {
+        var owner = infoForSymbol(site.enclosingSymbol)
+        var callee = infoForSymbol(site.callee)
+        if owner != null && callee != null {
+          owner.bodySites.append(site)
+          owner.bodyCalls.append(callee)
         }
       }
 
@@ -716,6 +684,11 @@ namespace Skew.Inlining {
       for info in inliningInfo {
         info.shouldInline = !_containsInfiniteExpansion(info, [])
       }
+    }
+
+    def infoForSymbol(symbol Symbol) InliningInfo {
+      var index = symbol == null ? -1 : symbolToInfoIndex.get(symbol.id, -1)
+      return index == -1 ? null : inliningInfo[index]
     }
   }
 
@@ -737,9 +710,7 @@ namespace Skew.Inlining {
       return false
     }
 
-    def createInliningInfo(info CallInfo) InliningInfo {
-      var symbol = info.symbol
-
+    def createInliningInfo(symbol FunctionSymbol) InliningInfo {
       # Inline functions consisting of a single return statement
       if symbol.kind == .FUNCTION_GLOBAL || symbol.kind == .FUNCTION_LOCAL {
         var block = symbol.block
@@ -749,16 +720,12 @@ namespace Skew.Inlining {
 
         # Forced functions can also be expanded directly as statements.
         if symbol.isInliningForced {
-          return InliningInfo.new(symbol, null, info.callSites, [])
+          return InliningInfo.new(symbol, null)
         }
 
         # Replace functions with empty bodies with null
         if !block.hasChildren {
-          var unusedArguments List<int> = []
-          for i in 0..symbol.arguments.count {
-            unusedArguments.append(i)
-          }
-          return InliningInfo.new(symbol, Node.createNull.withType(.NULL), info.callSites, unusedArguments)
+          return InliningInfo.new(symbol, Node.createNull.withType(.NULL))
         }
 
         var first = block.firstChild
@@ -790,11 +757,7 @@ namespace Skew.Inlining {
             argumentCounts[argument.id] = 0
           }
           if recursivelyCountArgumentUses(inlineValue, argumentCounts, false) {
-            var unusedArguments List<int> = []
-            for i in 0..symbol.arguments.count {
-              if argumentCounts[symbol.arguments[i].id] == 0 { unusedArguments.append(i) }
-            }
-            return InliningInfo.new(symbol, inlineValue, info.callSites, unusedArguments)
+            return InliningInfo.new(symbol, inlineValue)
           }
         }
       }

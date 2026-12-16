@@ -16,6 +16,8 @@ namespace Skew {
   class CallSite {
     const callNode Node
     const enclosingSymbol Symbol
+    const callee FunctionSymbol
+    const indexInCallee int
   }
 
   class CallInfo {
@@ -25,6 +27,7 @@ namespace Skew {
 
   class CallGraph {
     const callInfo List<CallInfo> = []
+    const callSites List<CallSite> = []
     const symbolToInfoIndex IntMap<int> = {}
 
     def new(global ObjectSymbol) {
@@ -72,7 +75,9 @@ namespace Skew {
         callInfo.append(info)
       }
       if node != null {
-        info.callSites.append(CallSite.new(node, context))
+        var site = CallSite.new(node, context, symbol, info.callSites.count)
+        info.callSites.append(site)
+        callSites.append(site)
       }
     }
   }
