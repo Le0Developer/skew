@@ -167,19 +167,19 @@ namespace string {
 }
 
 class StringBuilder {
-  var buffer = \"\"
+  var buffer List<string> = []
 
   def new {
   }
 
   @alwaysinline
   def append(x string) {
-    buffer += x
+    buffer.append(x)
   }
 
   @alwaysinline
   def toString string {
-    return buffer
+    return \"\".join(buffer)
   }
 }
 
