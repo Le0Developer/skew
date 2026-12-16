@@ -2,6 +2,30 @@ namespace Skew.Tests {
   def testSimple {
 
 test("
+class Container<T> {
+  const value T
+}
+
+def identity<T>(value T) T { return value }
+def empty<T> List<T> { return [] }
+def first<T>(values List<T>) T { return values[0] }
+def transform<T, R>(callback fn(T) R, value T) R { return callback(value) }
+def transform(value int) int { return value }
+
+def example(values List<int>) string {
+  var a List<int> = empty
+  var b List<int> = List.new
+  var c Container<int> = .new(identity(1))
+  var mapped List<string> = values.map(x => x.toString)
+  var inferred = values.map(x => x.toString)
+  var widened double = first(values)
+  a.append(b.count + c.value)
+  return transform(x => x.toString, first(values)) + first(mapped) + first(inferred) + widened.toString
+}
+", "
+")
+
+test("
 var foo Foo<dynamic> = null
 ", "
 <stdin>:1:9: error: \"Foo\" is not declared
@@ -162,9 +186,6 @@ def main {
 <stdin>:17:17: error: Cannot convert from type \"int\" to type \"bool\" without a cast
   x.filter(x => x + 100)
                 ~~~~~~~
-<stdin>:18:3: error: Cannot use unparameterized type \"Foo.map\" here
-  x.map(x => x + 100)
-  ~~~~~
 <stdin>:19:29: error: Cannot convert from type \"double\" to type \"fn(int) string\"
   var y int = x.map<string>(1.0)
                             ~~~
@@ -187,9 +208,6 @@ def main {
   Foo.new.foo<bool>(0).foo<int>(0.0)
 }
 ", "
-<stdin>:7:3: error: Cannot use unparameterized type \"Foo.foo\" here
-  Foo.new.foo(0).foo(0.0)
-  ~~~~~~~~~~~
 <stdin>:8:21: error: Cannot convert from type \"int\" to type \"bool\" without a cast
   Foo.new.foo<bool>(0).foo<int>(0.0)
                     ^

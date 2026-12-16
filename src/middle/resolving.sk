@@ -1422,7 +1422,7 @@ namespace Skew.Resolving {
         case .INITIALIZER_LIST, .INITIALIZER_MAP { _resolveInitializer(node, scope, context) }
         case .LAMBDA { _resolveLambda(node, scope, context) }
         case .LAMBDA_TYPE { _resolveLambdaType(node, scope) }
-        case .NAME { _resolveName(node, scope) }
+        case .NAME { _resolveName(node, scope, context) }
         case .NULL { node.resolvedType = .NULL }
         case .NULL_DOT { _resolveNullDot(node, scope) }
         case .PARAMETERIZE { _resolveParameterize(node, scope) }
@@ -2138,17 +2138,23 @@ namespace Skew.Resolving {
         }
       }
 
-      if context != null && context.isClass && context.symbol.asObjectSymbol.enumVariants != null && value.kind == .DOT && value.dotTarget == null {
-        _resolveAsParameterizedExpressionWithTypeContext(value, scope, context)
-      } else {
-        _resolveAsParameterizedExpression(value, scope)
+      var calleeContext Type = null
+      if value.kind == .DOT && context != null && context.isClass &&
+          (value.asString == "new" || value.dotTarget == null && context.symbol.asObjectSymbol.enumVariants != null) {
+        calleeContext = context
+      }
+      _resolveNode(value, scope, calleeContext)
+      _checkIsInstance(value)
+      if value.resolvedType.parameters != null && !value.resolvedType.isParameterized &&
+          (!value.resolvedType.symbol.kind.isFunction || !_inferCallTypeArguments(node, scope, value.resolvedType, context)) {
+        _checkIsParameterized(value)
       }
       var type = value.resolvedType
 
       switch type.kind {
         # Each function has its own type for simplicity
         case .SYMBOL {
-          if _resolveSymbolCall(node, scope, type) {
+          if _resolveSymbolCall(node, scope, type, context) {
             return
           }
         }
@@ -2175,7 +2181,115 @@ namespace Skew.Resolving {
       }
     }
 
-    def _resolveSymbolCall(node Node, scope Scope, type Type) bool {
+    # Match the shape of the signature against a type known at the call site.
+    # The normal conversion checks still validate the specialized signature.
+    def _collectTypeArguments(pattern Type, actual Type, bindings IntMap<Type>) {
+      if pattern == null || actual == null || actual == .NULL || actual == .DYNAMIC {
+        return
+      }
+
+      if pattern.isParameter && (pattern.symbol.id in bindings) {
+        if bindings[pattern.symbol.id] == null {
+          bindings[pattern.symbol.id] = actual
+        }
+      } else if pattern.isParameterized && actual.isParameterized && pattern.symbol == actual.symbol {
+        for i in 0..pattern.substitutions.count {
+          _collectTypeArguments(pattern.substitutions[i], actual.substitutions[i], bindings)
+        }
+      } else if pattern.kind == .LAMBDA && actual.kind == .LAMBDA && pattern.argumentTypes.count == actual.argumentTypes.count {
+        for i in 0..pattern.argumentTypes.count {
+          _collectTypeArguments(pattern.argumentTypes[i], actual.argumentTypes[i], bindings)
+        }
+        _collectTypeArguments(pattern.returnType, actual.returnType, bindings)
+      }
+    }
+
+    def _hasUnboundTypeArgument(type Type, bindings IntMap<Type>) bool {
+      if type != null {
+        if type.isParameter {
+          return (type.symbol.id in bindings) && bindings[type.symbol.id] == null
+        }
+        if type.isParameterized {
+          return type.substitutions.any(item => _hasUnboundTypeArgument(item, bindings))
+        }
+        if type.kind == .LAMBDA {
+          return _hasUnboundTypeArgument(type.returnType, bindings) || type.argumentTypes.any(item => _hasUnboundTypeArgument(item, bindings))
+        }
+      }
+      return false
+    }
+
+    def _inferCallTypeArguments(node Node, scope Scope, type Type, context Type) bool {
+      var value = node.callValue
+      if type.argumentTypes.count != node.childCount - 1 {
+        return false
+      }
+
+      var parameters = type.parameters
+      var bindings IntMap<Type> = {}
+      for parameter in parameters {
+        _initializeSymbol(parameter)
+        bindings[parameter.id] = null
+      }
+
+      # Gather evidence from ordinary arguments before resolving callbacks and
+      # expressions that need a concrete expected type.
+      var child = value.nextSibling
+      for pattern in type.argumentTypes {
+        if _hasUnboundTypeArgument(pattern, bindings) && child.kind != .LAMBDA && !_needsTypeContext(child) {
+          _resolveAsParameterizedExpression(child, scope)
+          _collectTypeArguments(pattern, child.resolvedType, bindings)
+        }
+        child = child.nextSibling
+      }
+
+      # Prefer argument evidence. The expected result can fill in any remaining
+      # parameters, and normal conversions can still widen the call's result.
+      _collectTypeArguments(type.returnType, context, bindings)
+
+      child = value.nextSibling
+      for pattern in type.argumentTypes {
+        if child.kind == .LAMBDA && _hasUnboundTypeArgument(pattern, bindings) {
+          if pattern.kind != .LAMBDA || child.symbol.asFunctionSymbol.arguments.all(argument => argument.type != null) &&
+              pattern.argumentTypes.any(item => _hasUnboundTypeArgument(item, bindings)) {
+            _resolveAsParameterizedExpression(child, scope)
+          } else if pattern.argumentTypes.count == child.symbol.asFunctionSymbol.arguments.count &&
+              !pattern.argumentTypes.any(item => _hasUnboundTypeArgument(item, bindings)) {
+            var known = parameters.filter(parameter => bindings[parameter.id] != null)
+            var environment = _cache.createEnvironment(known, known.map<Type>(parameter => bindings[parameter.id]))
+            var inputs = _cache.substituteAll(pattern.argumentTypes, environment)
+            var result = _hasUnboundTypeArgument(pattern.returnType, bindings) ? null : pattern.returnType
+            if result != null {
+              result = _cache.substitute(result, environment)
+            } else if pattern.returnType != null && child.symbol.asFunctionSymbol.returnType == null {
+              child.symbol.flags |= .SHOULD_INFER_RETURN_TYPE
+            }
+            _resolveAsParameterizedExpressionWithTypeContext(child, scope, _cache.createLambdaType(inputs, result))
+          }
+          _collectTypeArguments(pattern, child.resolvedType, bindings)
+        }
+        child = child.nextSibling
+      }
+
+      var substitutions = parameters.map<Type>(parameter => bindings[parameter.id])
+      if substitutions.any(item => item == null) {
+        return false
+      }
+
+      # Use the same AST shape as an explicit specialization for code generation.
+      var environment = _cache.createEnvironment(parameters, substitutions)
+      var specialized = _cache.substitute(type, _cache.mergeEnvironments(type.environment, environment, null))
+      var parameterized = Node.createParameterize(value.cloneAndStealChildren).withRange(value.range).withType(specialized)
+      parameterized.flags = value.flags
+      parameterized.symbol = value.symbol
+      for substitution in substitutions {
+        parameterized.appendChild(Node.createType(substitution))
+      }
+      value.become(parameterized)
+      return true
+    }
+
+    def _resolveSymbolCall(node Node, scope Scope, type Type, context Type) bool {
       var symbol = type.symbol
 
       # Getters are called implicitly, so explicitly calling one is an error.
@@ -2206,7 +2320,7 @@ namespace Skew.Resolving {
 
       # Check for calling a set of functions, must not be ambiguous
       if symbol.kind.isOverloadedFunction {
-        return _resolveOverloadedFunctionCall(node, scope, type)
+        return _resolveOverloadedFunctionCall(node, scope, type, context)
       }
 
       # Can't call other symbols
@@ -2392,8 +2506,15 @@ namespace Skew.Resolving {
       return null
     }
 
-    def _resolveOverloadedFunctionCall(node Node, scope Scope, type Type) bool {
+    def _resolveOverloadedFunctionCall(node Node, scope Scope, type Type, context Type) bool {
       var match = _resolveOverloadedFunction(node.callValue.range, node, scope, type)
+      if match != null && match.parameters != null && !match.isParameterized {
+        if !_inferCallTypeArguments(node, scope, match, context) {
+          _log.semanticErrorUnparameterizedType(node.callValue.range, match)
+          return false
+        }
+        match = node.callValue.resolvedType
+      }
       if match != null && _resolveFunctionCall(node, scope, match) {
         _checkAccess(node, node.callValue.internalRangeOrRange, scope)
         return true
@@ -2590,6 +2711,12 @@ namespace Skew.Resolving {
         _checkForMemberCompletions(target.resolvedType, node.internalRange, name, target.isType ? .GLOBAL_ONLY : .INSTANCE_ONLY)
       }
 
+      # An expected constructed type can supply the class's type arguments.
+      if name == "new" && context != null && context.isClass && context.isParameterized &&
+          target.isType && target.resolvedType.symbol == context.symbol && !target.resolvedType.isParameterized {
+        target.resolvedType = context
+      }
+
       # Search for a setter first, then search for a normal member
       var symbol Symbol = null
       if _shouldCheckForSetter(node) {
@@ -2661,7 +2788,7 @@ namespace Skew.Resolving {
 
       node.symbol = symbol
       node.resolvedType = _cache.substitute(symbol.resolvedType, target.resolvedType.environment)
-      _automaticallyCallGetter(node, scope)
+      _automaticallyCallGetter(node, scope, context)
     }
 
     def _resolveHook(node Node, scope Scope, context Type) {
@@ -2935,7 +3062,7 @@ namespace Skew.Resolving {
       node.resolvedType = _cache.createLambdaType(argumentTypes, returnType)
     }
 
-    def _resolveName(node Node, scope Scope) {
+    def _resolveName(node Node, scope Scope, context Type) {
       var enclosingFunction = scope.findEnclosingFunction
       var thisVariable = enclosingFunction?.symbol.this
       var name = node.asString
@@ -3031,7 +3158,7 @@ namespace Skew.Resolving {
 
       node.symbol = symbol
       node.resolvedType = resolvedType
-      _automaticallyCallGetter(node, scope)
+      _automaticallyCallGetter(node, scope, context)
     }
 
     def _resolveNullDot(node Node, scope Scope) {
@@ -3164,7 +3291,7 @@ namespace Skew.Resolving {
 
       node.resolvedType = overridden.resolvedType
       node.symbol = overridden
-      _automaticallyCallGetter(node, scope)
+      _automaticallyCallGetter(node, scope, null)
     }
 
     def _resolveTypeCheck(node Node, scope Scope) {
@@ -3802,7 +3929,7 @@ namespace Skew.Resolving {
       }
     }
 
-    def _automaticallyCallGetter(node Node, scope Scope) bool {
+    def _automaticallyCallGetter(node Node, scope Scope, context Type) bool {
       var symbol = node.symbol
       if symbol == null {
         return false
@@ -3836,7 +3963,7 @@ namespace Skew.Resolving {
       # Automatically wrap the getter in a call expression
       if symbol.isGetter {
         node.become(Node.createCall(node.cloneAndStealChildren).withRange(node.range))
-        _resolveAsParameterizedExpression(node, scope)
+        _resolveAsParameterizedExpressionWithTypeContext(node, scope, context)
         return true
       }
 
