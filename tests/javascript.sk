@@ -2428,38 +2428,23 @@ def main(foo Foo) {
   };
 
   exports.main = function(foo) {
-    var ref15;
-    var ref14;
-    var ref13;
-    var ref12;
-    var ref11;
-    var ref10;
-    var ref9;
-    var ref8;
-    var ref7;
-    var ref6;
-    var ref5;
-    var ref4;
-    var ref3;
-    var ref2;
-    var ref1;
     var ref;
     use(foo != null ? foo.a.a : null);
     use(foo != null ? foo.b().b() : null);
     use(foo != null ? foo.c().c() : null);
     use(foo != null ? foo.d(0).d(0) : null);
     use((ref = foo != null ? foo.a : null) != null ? ref.a : null);
-    use((ref1 = foo != null ? foo.b() : null) != null ? ref1.b() : null);
-    use((ref2 = foo != null ? foo.c() : null) != null ? ref2.c() : null);
-    use((ref3 = foo != null ? foo.d(0) : null) != null ? ref3.d(0) : null);
-    use((ref4 = bar()) != null ? ref4.a.a : null);
-    use((ref5 = bar()) != null ? ref5.b().b() : null);
-    use((ref6 = bar()) != null ? ref6.c().c() : null);
-    use((ref7 = bar()) != null ? ref7.d(0).d(0) : null);
-    use((ref9 = (ref8 = bar()) != null ? ref8.a : null) != null ? ref9.a : null);
-    use((ref11 = (ref10 = bar()) != null ? ref10.b() : null) != null ? ref11.b() : null);
-    use((ref13 = (ref12 = bar()) != null ? ref12.c() : null) != null ? ref13.c() : null);
-    use((ref15 = (ref14 = bar()) != null ? ref14.d(0) : null) != null ? ref15.d(0) : null);
+    use((ref = foo != null ? foo.b() : null) != null ? ref.b() : null);
+    use((ref = foo != null ? foo.c() : null) != null ? ref.c() : null);
+    use((ref = foo != null ? foo.d(0) : null) != null ? ref.d(0) : null);
+    use((ref = bar()) != null ? ref.a.a : null);
+    use((ref = bar()) != null ? ref.b().b() : null);
+    use((ref = bar()) != null ? ref.c().c() : null);
+    use((ref = bar()) != null ? ref.d(0).d(0) : null);
+    use((ref = (ref = bar()) != null ? ref.a : null) != null ? ref.a : null);
+    use((ref = (ref = bar()) != null ? ref.b() : null) != null ? ref.b() : null);
+    use((ref = (ref = bar()) != null ? ref.c() : null) != null ? ref.c() : null);
+    use((ref = (ref = bar()) != null ? ref.d(0) : null) != null ? ref.d(0) : null);
   };
 })(this);
 ").js
@@ -2521,21 +2506,6 @@ def main(foo Foo) {
   };
 
   exports.main = function(foo) {
-    var ref15;
-    var ref14;
-    var ref13;
-    var ref12;
-    var ref11;
-    var ref10;
-    var ref9;
-    var ref8;
-    var ref7;
-    var ref6;
-    var ref5;
-    var ref4;
-    var ref3;
-    var ref2;
-    var ref1;
     var ref;
 
     if (foo != null) {
@@ -2558,48 +2528,48 @@ def main(foo Foo) {
       ref.a;
     }
 
-    if ((ref1 = foo != null ? foo.b() : null) != null) {
-      ref1.b();
+    if ((ref = foo != null ? foo.b() : null) != null) {
+      ref.b();
     }
 
-    if ((ref2 = foo != null ? foo.c() : null) != null) {
-      ref2.c();
+    if ((ref = foo != null ? foo.c() : null) != null) {
+      ref.c();
     }
 
-    if ((ref3 = foo != null ? foo.d(0) : null) != null) {
-      ref3.d(0);
+    if ((ref = foo != null ? foo.d(0) : null) != null) {
+      ref.d(0);
     }
 
-    if ((ref4 = bar()) != null) {
-      ref4.a.a;
+    if ((ref = bar()) != null) {
+      ref.a.a;
     }
 
-    if ((ref5 = bar()) != null) {
-      ref5.b().b();
+    if ((ref = bar()) != null) {
+      ref.b().b();
     }
 
-    if ((ref6 = bar()) != null) {
-      ref6.c().c();
+    if ((ref = bar()) != null) {
+      ref.c().c();
     }
 
-    if ((ref7 = bar()) != null) {
-      ref7.d(0).d(0);
+    if ((ref = bar()) != null) {
+      ref.d(0).d(0);
     }
 
-    if ((ref9 = (ref8 = bar()) != null ? ref8.a : null) != null) {
-      ref9.a;
+    if ((ref = (ref = bar()) != null ? ref.a : null) != null) {
+      ref.a;
     }
 
-    if ((ref11 = (ref10 = bar()) != null ? ref10.b() : null) != null) {
-      ref11.b();
+    if ((ref = (ref = bar()) != null ? ref.b() : null) != null) {
+      ref.b();
     }
 
-    if ((ref13 = (ref12 = bar()) != null ? ref12.c() : null) != null) {
-      ref13.c();
+    if ((ref = (ref = bar()) != null ? ref.c() : null) != null) {
+      ref.c();
     }
 
-    if ((ref15 = (ref14 = bar()) != null ? ref14.d(0) : null) != null) {
-      ref15.d(0);
+    if ((ref = (ref = bar()) != null ? ref.d(0) : null) != null) {
+      ref.d(0);
     }
   };
 })(this);
@@ -2661,13 +2631,6 @@ def main {
   }
 
   exports.main = function() {
-    var ref7;
-    var ref6;
-    var ref5;
-    var ref4;
-    var ref3;
-    var ref2;
-    var ref1;
     var ref;
     var x = 0;
     var y = 0;
@@ -2680,9 +2643,9 @@ def main {
     y--;
     --y;
     (ref = foo()).x = ref.x + 1 | 0;
-    (ref1 = foo()).x = ref1.x + 1 | 0;
-    (ref2 = foo()).x = ref2.x - 1 | 0;
-    (ref3 = foo()).x = ref3.x - 1 | 0;
+    (ref = foo()).x = ref.x + 1 | 0;
+    (ref = foo()).x = ref.x - 1 | 0;
+    (ref = foo()).x = ref.x - 1 | 0;
     use((x = x + 1 | 0) - 1 | 0);
     use(x = x + 1 | 0);
     use((x = x - 1 | 0) + 1 | 0);
@@ -2691,10 +2654,10 @@ def main {
     use(++y);
     use(y--);
     use(--y);
-    use(((ref4 = foo()).x = ref4.x + 1 | 0) - 1 | 0);
-    use((ref5 = foo()).x = ref5.x + 1 | 0);
-    use(((ref6 = foo()).x = ref6.x - 1 | 0) + 1 | 0);
-    use((ref7 = foo()).x = ref7.x - 1 | 0);
+    use(((ref = foo()).x = ref.x + 1 | 0) - 1 | 0);
+    use((ref = foo()).x = ref.x + 1 | 0);
+    use(((ref = foo()).x = ref.x - 1 | 0) + 1 | 0);
+    use((ref = foo()).x = ref.x - 1 | 0);
   };
 })(this);
 ").js.foldAllConstants
@@ -2813,6 +2776,7 @@ def main(baz Foo) {
   bar(baz.x ?= foo)
   bar(foo.x ?? foo)
   bar(foo.x ?= foo)
+  bar(foo.x ?= foo?.x)
 }
 ", "
 (function(exports) {
@@ -2853,7 +2817,8 @@ def main(baz Foo) {
     bar(baz.x ?? foo());
     bar(baz.x != null ? baz.x : baz.x = foo());
     bar(foo().x ?? foo());
-    bar((ref1 = foo()).x != null ? ref1.x : ref1.x = foo());
+    bar((ref = foo()).x != null ? ref.x : ref.x = foo());
+    bar((ref = foo()).x != null ? ref.x : ref.x = (ref1 = foo()) != null ? ref1.x : null);
   };
 })(this);
 ").js
@@ -3102,6 +3067,39 @@ class Foo {
       ref.append((ref1 = new Foo(), ref1.foo = i, ref1));
     }
   })(), ref);
+})(this);
+").js
+
+# Sibling XML literals reuse a local reference while nested literals use a separate reference
+test("
+class Foo {
+  var foo = 0
+  def <>...</>(child Foo) {}
+}
+
+@export
+def make Foo {
+  return <Foo>
+    <Foo foo=1><Foo foo=2/></Foo>
+    <Foo foo=3/>
+    <Foo foo=4/>
+  </Foo>
+}
+", "
+(function(exports) {
+  function Foo() {
+    this.foo = 0;
+  }
+
+  Foo.prototype.append = function(child) {
+  };
+
+  exports.make = function() {
+    var ref2;
+    var ref1;
+    var ref;
+    return ref = new Foo(), ref.append((ref1 = new Foo(), ref1.foo = 1, ref1.append((ref2 = new Foo(), ref2.foo = 2, ref2)), ref1)), ref.append((ref1 = new Foo(), ref1.foo = 3, ref1)), ref.append((ref1 = new Foo(), ref1.foo = 4, ref1)), ref;
+  };
 })(this);
 ").js
 

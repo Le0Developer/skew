@@ -51,6 +51,9 @@ namespace Skew.Resolving {
     const _localVariableStatistics IntMap<LocalVariableStatistics> = {}
     const _controlFlow = ControlFlowAnalyzer.new
     const _generatedGlobalVariables List<VariableSymbol> = []
+    const _availableTemporaries IntMap<List<VariableSymbol>> = {}
+    var _temporaryOwner Node = null
+    var _checkedOutTemporaries List<Node> = null
     var _constantFolder Folding.ConstantFolder = null
     var _isMergingGuards = true
 
@@ -1446,6 +1449,10 @@ namespace Skew.Resolving {
         return # Only resolve once
       }
 
+      var previousOwner = _temporaryOwner
+      var previousTemporaries = _checkedOutTemporaries
+      _temporaryOwner = node
+      _checkedOutTemporaries = null
       node.resolvedType = .DYNAMIC
       try {
         _resolveNodeSwitch(node, scope, context)
@@ -1455,6 +1462,16 @@ namespace Skew.Resolving {
       catch failure GuardMergingFailure {
         node.resolvedType = null
         throw failure
+      }
+
+      finally {
+        if _checkedOutTemporaries != null {
+          for reference in _checkedOutTemporaries {
+            _releaseTemporary(scope, reference)
+          }
+        }
+        _checkedOutTemporaries = previousTemporaries
+        _temporaryOwner = previousOwner
       }
 
       assert(node.resolvedType != null)
@@ -3582,6 +3599,69 @@ namespace Skew.Resolving {
       _resolveOperatorOverload(node, scope, context)
     }
 
+    # Keep a temporary checked out until its enclosing lowering finishes.
+    def _acquireTemporary(scope Scope, type Type) Node {
+      var available = _temporaryPool(scope)
+      if available == null {
+        return _generateReference(scope, type)
+      }
+
+      var reference Node = null
+      for i = available.count - 1; i >= 0; i-- {
+        var symbol = available[i]
+        # An operand resolved earlier can still use this temporary at runtime.
+        if symbol.resolvedType == type && !_usesTemporary(_temporaryOwner, symbol) {
+          available.removeAt(i)
+          reference = Node.createSymbolReference(symbol)
+          break
+        }
+      }
+      if reference == null {
+        reference = _generateReference(scope, type)
+      }
+      if _checkedOutTemporaries == null {
+        _checkedOutTemporaries = []
+      }
+      _checkedOutTemporaries.append(reference)
+      return reference
+    }
+
+    def _usesTemporary(node Node, symbol VariableSymbol) bool {
+      if node.symbol == symbol {
+        return true
+      }
+      if node.kind == .LAMBDA && node.lambdaBlock != null && _usesTemporary(node.lambdaBlock, symbol) {
+        return true
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _usesTemporary(child, symbol) {
+          return true
+        }
+      }
+      return false
+    }
+
+    def _releaseTemporary(scope Scope, reference Node) {
+      var available = _temporaryPool(scope)
+      if available != null {
+        available.append(reference.symbol.asVariableSymbol)
+      }
+    }
+
+    def _temporaryPool(scope Scope) List<VariableSymbol> {
+      var enclosingFunction = scope.findEnclosingFunctionOrLambda
+      if !(_options.target is JavaScriptTarget) || enclosingFunction == null {
+        return null
+      }
+      var id = enclosingFunction.symbol.id
+      var available = _availableTemporaries.get(id, null)
+      if available == null {
+        available = []
+        _availableTemporaries[id] = available
+      }
+      return available
+    }
+
     def _generateReference(scope Scope, type Type) Node {
       var enclosingFunction = scope.findEnclosingFunctionOrLambda
       var symbol VariableSymbol = null
@@ -3621,7 +3701,7 @@ namespace Skew.Resolving {
       }
 
       # Replace the original expression with a reference
-      var reference = _generateReference(scope, node.resolvedType).withRange(node.range).withFlags(.IS_IGNORED_BY_IDE)
+      var reference = _acquireTemporary(scope, node.resolvedType).withRange(node.range).withFlags(.IS_IGNORED_BY_IDE)
       var setup = node.cloneAndStealChildren
       node.become(reference)
       return Node.createBinary(.ASSIGN, reference, setup).withType(node.resolvedType).withRange(node.range)
@@ -3897,7 +3977,7 @@ namespace Skew.Resolving {
       else if kind.isUnaryAssign && !isRawImport {
         # "foo(x++)" => "foo((ref = x, x = ref.increment(), ref))"
         if kind.isUnaryPostfix && _isExpressionUsed(node) {
-          var reference = _generateReference(scope, target.resolvedType).withRange(target.range)
+          var reference = _acquireTemporary(scope, target.resolvedType).withRange(target.range)
           var original = _extractExpressionForAssignment(target, scope)
           target.replaceWith(reference)
           _promoteToAssignment(node, target)
