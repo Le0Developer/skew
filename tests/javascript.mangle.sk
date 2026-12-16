@@ -57,7 +57,7 @@ class Foo {
 ", "
 (function() {
   function e() {
-    var a = null, b = null, d = '0' + 0 + 'false' + a + b.c();
+    var a = null, b = null, d = '00false' + a + b.c();
   }
 
   e();

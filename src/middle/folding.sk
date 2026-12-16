@@ -453,8 +453,8 @@ namespace Skew.Folding {
         # Folding of double.toString can't be done in a platform-independent
         # manner. The obvious cases are NaN and infinity, but even fractions
         # are emitted differently on different platforms. Instead of having
-        # constant folding change how the code behaves, just don't fold double
-        # toString calls.
+        # constant folding change how the code behaves, just don't fold
+        # complex double toString calls.
         #
         # "bool.toString"
         # "int.toString"
@@ -462,6 +462,9 @@ namespace Skew.Folding {
         if target != null && target.kind == .CONSTANT {
           if _isKnownCall(symbol, _cache.boolToStringSymbol) { _flattenString(node, target.asBool.toString) }
           else if _isKnownCall(symbol, _cache.intToStringSymbol) { _flattenString(node, target.asInt.toString) }
+          else if _options.target is JavaScriptTarget && _isKnownCall(symbol, _cache.doubleToStringSymbol) {
+            _foldJavaScriptDoubleToString(node, target.asDouble)
+          }
         }
       }
 
@@ -501,6 +504,34 @@ namespace Skew.Folding {
           }
           _flattenString(node, string.fromCodePoints(codePoints)) # "fromCodePoints" is a superset of "fromCodeUnits"
         }
+      }
+    }
+
+    def _foldJavaScriptDoubleToString(node Node, value double) {
+      var magnitude = Math.abs(value)
+
+      # This range keeps the scaled value within a signed int and keeps
+      # adjacent decimal candidates far apart relative to double precision.
+      # The comparison also leaves NaN and infinities to the runtime.
+      if !(magnitude <= 1000000) {
+        return
+      }
+
+      # Use the shortest decimal that round-trips, using integer formatting
+      # so the result is independent of the compiler host's double formatting.
+      for scale = 1; scale <= 1000; scale *= 10 {
+        var scaled = Math.round(magnitude * scale) as int
+        if (scaled as double) / scale != magnitude {
+          continue
+        }
+
+        var result = (scaled / scale).toString
+        if scale != 1 {
+          # Prefix a digit to preserve leading zeroes in the fractional part.
+          result += "." + (scale + scaled % scale).toString.slice(1)
+        }
+        _flattenString(node, value < 0 ? "-" + result : result)
+        return
       }
     }
 
