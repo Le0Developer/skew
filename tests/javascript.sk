@@ -3039,6 +3039,49 @@ class Foo {
 })(this);
 ").js
 
+# Bind XML constructor arguments by name before running setters and appending children
+test("
+class Test {
+  var id string
+  var count int
+  var trace = \"\"
+
+  def label=(value string) {
+    trace += id + value
+  }
+
+  def <>...</>(value string) {
+    trace += value
+  }
+}
+
+@export
+def test dynamic {
+  return <Test label=\"!\" count=7 id=\"123\">\"child\"</Test>
+}
+", "
+(function(exports) {
+  function Test(id, count) {
+    this.id = id;
+    this.count = count;
+    this.trace = '';
+  }
+
+  Test.prototype.setLabel = function(value) {
+    this.trace += this.id + value;
+  };
+
+  Test.prototype.append = function(value) {
+    this.trace += value;
+  };
+
+  exports.test = function() {
+    var ref;
+    return ref = new Test('123', 7), ref.setLabel('!'), ref.append('child'), ref;
+  };
+})(this);
+").js
+
 # Check correct XML literal output for generated closures
 test("
 @export

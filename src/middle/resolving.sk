@@ -3345,7 +3345,8 @@ namespace Skew.Resolving {
       _resolveAsParameterizedType(tag, scope)
 
       # Make sure there's a constructor to call
-      if _findMember(tag.resolvedType, "new") == null {
+      var constructor = _findMember(tag.resolvedType, "new")
+      if constructor == null {
         attributes.removeChildren
         children.removeChildren
         attributes.resolvedType = .DYNAMIC
@@ -3359,6 +3360,27 @@ namespace Skew.Resolving {
 
       # Call the constructor
       var value = Node.createDot(tag.clone, "new").withRange(node.range).withFlags(.IS_IGNORED_BY_IDE)
+      if constructor.kind.isFunction && !constructor.isGetter {
+        var call = Node.createCall(value).withRange(node.range)
+        var namedAttributes StringMap<Node> = {}
+        for attribute = attributes.firstChild; attribute != null; attribute = attribute.nextSibling {
+          if attribute.kind == .ASSIGN && attribute.binaryLeft.kind == .NAME {
+            var name = attribute.binaryLeft.asString
+            if !(name in namedAttributes) {
+              namedAttributes[name] = attribute
+            }
+          }
+        }
+        for argument in constructor.asFunctionSymbol.arguments {
+          var attribute = namedAttributes.get(argument.name, null)
+          if attribute != null {
+            namedAttributes.remove(argument.name)
+            attribute.remove
+            call.appendChild(attribute.binaryRight.remove)
+          }
+        }
+        value = call
+      }
       var needsSequence = attributes.hasChildren || children.hasChildren
       var result = value
       _resolveAsParameterizedExpression(value, scope)
