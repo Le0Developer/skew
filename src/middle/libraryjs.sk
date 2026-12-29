@@ -183,6 +183,35 @@ class StringBuilder {
   }
 }
 
+namespace bytes {
+  def fromList(values List<int>) bytes {
+    return dynamic.Uint8Array.new(values)
+  }
+}
+
+@rename(\"Uint8Array\")
+class bytes {
+  def slice(start int, end int) bytes {
+    assert(0 <= start && start <= end && end <= count)
+    return dynamic.Uint8Array.new((self as dynamic).subarray(start, end))
+  }
+
+  @alwaysinline
+  def count int { return (self as dynamic).length }
+
+  @alwaysinline
+  def [](index int) int {
+    assert(0 <= index && index < count)
+    return (self as dynamic)[index]
+  }
+
+  @alwaysinline
+  def []=(index int, value int) int {
+    assert(0 <= index && index < count)
+    return (self as dynamic)[index] = value & 255
+  }
+}
+
 @rename(\"Array\")
 class List {
   @rename(\"unshift\")

@@ -784,7 +784,7 @@ namespace Skew.Resolving {
           _resolveNode(update, symbol.scope, null)
         }
 
-        else if _cache.isList(value.resolvedType) && !_options.target.supportsListForeach {
+        else if !_options.target.supportsListForeach && (_cache.isList(value.resolvedType) || value.resolvedType == _cache.bytesType) {
           # Create the index variable
           var index = VariableSymbol.new(.VARIABLE_LOCAL, scope.generateName("i"))
           index.initializeWithType(_cache.intType)
@@ -1903,6 +1903,10 @@ namespace Skew.Resolving {
       # Support "for i in [1, 2, 3]"
       else if _cache.isList(value.resolvedType) {
         type = value.resolvedType.substitutions[0]
+      }
+
+      else if value.resolvedType == _cache.bytesType {
+        type = _cache.intType
       }
 
       # Anything else is an error

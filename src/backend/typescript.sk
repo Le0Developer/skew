@@ -300,7 +300,7 @@ namespace Skew {
           (symbol.kind == .FUNCTION_GLOBAL && parent.kind != .OBJECT_CLASS) ||
           (symbol.kind == .VARIABLE_GLOBAL && parent.kind != .OBJECT_CLASS)) {
           var file = symbol.range.source.name
-          if _currentFile != file {
+          if _options.outputDirectory != null && _currentFile != file {
             file = _tsFileName(file)
             file = file.slice(0, file.count - ".ts".count)
             if !(file in _importedFiles) {
@@ -1133,7 +1133,7 @@ namespace Skew {
         case .FOREACH {
           var value = node.foreachValue
           _emit(_indent + "for (const " + _mangleName(node.symbol))
-          _emit(_cache.isList(value.resolvedType)  ? " of " : " in ")
+          _emit(_cache.isList(value.resolvedType) || value.resolvedType == _cache.bytesType ? " of " : " in ")
           _emitExpression(value, .LOWEST)
           _emit(")")
           _emitBlock(node.foreachBlock)

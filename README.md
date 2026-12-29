@@ -30,6 +30,27 @@ var length = failure.mapErr<int>(error => error.count).unwrapErr
 fallback receives the error. Mapping and chaining callbacks run only on their
 corresponding variant.
 
+The built-in `bytes` type is a fixed-length, mutable sequence of unsigned bytes.
+`bytes.new(n)` allocates zero-filled storage. Reads return an `int` from 0 to 255,
+and writes keep the low eight bits.
+
+```skew
+var data bytes = [1, 2, 3]
+data[0] = -1                      # stores 255
+var copy = data.slice(0, 2)       # [255, 2]
+var buffer = bytes.new(data.count)
+for i in 0..data.count { buffer[i] = data[i] }
+```
+
+Use `for value in data` to iterate, `data.isEmpty` to check for zero length,
+and `data.clone` or `data.slice(start, end)` to copy. The end index is exclusive
+and defaults to `data.count`. Convert to and from `List<int>` with `data.toList`
+and `bytes.fromList(values)`. An untyped list literal still creates a `List`.
+
+JavaScript and TypeScript use `Uint8Array`, as does the WebAssembly target
+through its JavaScript host. C# uses `byte[]` and C++ uses `Skew::Bytes`
+backed by `std::vector<unsigned char>`.
+
 Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
 
 - `--encode-enum-values`: permute internal enum values within 0–255 (a larger power-of-two range for enums with more than 256 cases), translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.

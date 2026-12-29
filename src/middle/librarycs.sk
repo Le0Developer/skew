@@ -192,6 +192,14 @@ namespace string {
   }
 }
 
+class bytes {
+  def count int { return (self as dynamic).Length }
+
+  def []=(index int, value int) int {
+    return (self as dynamic)[index] = (value & 255) as dynamic.byte
+  }
+}
+
 @using(\"System.Collections.Generic\")
 class List {
   @rename(\"Contains\")

@@ -49,6 +49,10 @@ class string {
   def in(x string) bool
 }
 
+@rename(\"Skew::Bytes\")
+class bytes {
+}
+
 @rename(\"Skew::List\")
 class List {
   @rename(\"contains\")

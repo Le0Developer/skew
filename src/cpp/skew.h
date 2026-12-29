@@ -287,6 +287,20 @@ namespace Skew {
 ////////////////////////////////////////////////////////////////////////////////
 
 namespace Skew {
+  struct Bytes : virtual Skew::Object {
+    explicit Bytes(int count) : _data(count) {}
+    int count() const { return static_cast<int>(_data.size()); }
+    std::vector<unsigned char>::const_iterator begin() const { return _data.begin(); }
+    std::vector<unsigned char>::const_iterator end() const { return _data.end(); }
+    unsigned char &operator [] (int index) {
+      assert(index >= 0 && index < count());
+      return _data[index];
+    }
+
+  private:
+    std::vector<unsigned char> _data;
+  };
+
   template <typename T>
   struct CharInsteadOfBool {
     using Type = T;

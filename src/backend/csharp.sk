@@ -444,7 +444,11 @@ namespace Skew {
 
       type = _cache.unwrappedType(type)
 
-      if type == .DYNAMIC {
+      if type == _cache.bytesType {
+        _emit("byte[]")
+      }
+
+      else if type == .DYNAMIC {
         _emit("dynamic")
       }
 
@@ -680,7 +684,8 @@ namespace Skew {
         }
 
         case .FOREACH {
-          _emit(_indent + "foreach (var " + _mangleName(node.symbol) + " in ")
+          var type = node.foreachValue.resolvedType == _cache.bytesType ? "int" : "var"
+          _emit(_indent + "foreach (" + type + " " + _mangleName(node.symbol) + " in ")
           _emitExpression(node.foreachValue, .LOWEST)
           _emit(")\n")
           _emitBlock(node.foreachBlock)
@@ -858,6 +863,12 @@ namespace Skew {
 
         case .CALL {
           var value = node.callValue
+          if symbol != null && symbol.kind == .FUNCTION_CONSTRUCTOR && node.resolvedType == _cache.bytesType {
+            _emit("new byte[")
+            _emitExpression(value.nextSibling, .LOWEST)
+            _emit("]")
+            return
+          }
           var wrap = value.kind == .LAMBDA
 
           if wrap {

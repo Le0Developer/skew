@@ -2,6 +2,7 @@ namespace Skew {
   class TypeCache {
     var boolType Type = null
     var boxType Type = null
+    var bytesType Type = null
     var doubleType Type = null
     var intMapType Type = null
     var intType Type = null
@@ -30,6 +31,7 @@ namespace Skew {
     def loadGlobals(log Log, global ObjectSymbol) {
       boolType = _loadGlobalObject(global, "bool", .OBJECT_CLASS, .IS_VALUE_TYPE)
       boxType = _loadGlobalObject(global, "Box", .OBJECT_CLASS, 0)
+      bytesType = _loadGlobalObject(global, "bytes", .OBJECT_CLASS, 0)
       doubleType = _loadGlobalObject(global, "double", .OBJECT_CLASS, .IS_VALUE_TYPE)
       intMapType = _loadGlobalObject(global, "IntMap", .OBJECT_CLASS, 0)
       intType = _loadGlobalObject(global, "int", .OBJECT_CLASS, .IS_VALUE_TYPE)

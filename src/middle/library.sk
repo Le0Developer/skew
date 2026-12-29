@@ -222,6 +222,45 @@ class StringBuilder {
 }
 
 @import
+class bytes {
+  def new(count int)
+  def count int
+  def [](index int) int
+  def []=(index int, value int) int
+
+  def isEmpty bool { return count == 0 }
+  def clone bytes { return slice(0, count) }
+  def slice(start int) bytes { return slice(start, count) }
+
+  if TARGET != .JAVASCRIPT {
+    def slice(start int, end int) bytes {
+      assert(0 <= start && start <= end && end <= count)
+      var result = bytes.new(end - start)
+      for i in start..end { result[i - start] = self[i] }
+      return result
+    }
+  }
+
+  def toList List<int> {
+    var result List<int> = []
+    for i in 0..count { result.append(self[i]) }
+    return result
+  }
+}
+
+namespace bytes {
+  def [new](values List<int>) bytes { return fromList(values) }
+
+  if TARGET != .JAVASCRIPT {
+    def fromList(values List<int>) bytes {
+      var result = bytes.new(values.count)
+      for i in 0..values.count { result[i] = values[i] }
+      return result
+    }
+  }
+}
+
+@import
 class List<T> {
   def new
   def [...](x T) List<T>
