@@ -12,6 +12,7 @@ namespace Skew {
       for tokens in context.tokens {
         Parsing.parseFile(context.log, tokens, context.global, context.options.warnAboutIgnoredComments)
       }
+      context.options.macros.prepare(context.log, context.global)
     }
   }
 }

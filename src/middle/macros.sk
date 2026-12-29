@@ -1,0 +1,171 @@
+namespace Skew {
+  # Build functions run on the compiler host, independently of the output target.
+  class MacroHost {
+    var modulePath string = null
+    var allowExecution = false
+    var depth = 0
+
+    def _error(log Log, range Range, message string) Node {
+      log.append(log.newError(range, message))
+      return null
+    }
+
+    def prepare(log Log, global ObjectSymbol) {
+      depth = 0
+      var sources List<Source> = []
+      var names StringMap<Range> = {}
+      for function in global.functions {
+        if function.annotations == null { continue }
+        for annotation in function.annotations {
+          var value = annotation.annotationValue
+          if value.kind != .NAME || (value.asString != "@comptime" && value.asString != "@macro") { continue }
+          if annotation.annotationTest != null || function.macroKind != null || function.returnType == null || function.parameters != null {
+            _error(log, annotation.range, "Expected one unconditional build annotation on a non-generic function with a return type")
+            continue
+          }
+          function.macroKind = value.asString
+          if function.name in names {
+            log.semanticErrorDuplicateSymbol(function.range, function.name, names[function.name])
+            continue
+          }
+          names[function.name] = function.range
+          if function.block != null && !log.hasErrors {
+            if !allowExecution {
+              _error(log, annotation.range, "Running Skew build code requires --allow-comptime")
+            }
+            var range = function.range
+            var body = function.block.range
+            var signature = range.source.contents.slice(range.start, function.returnType.range.start)
+            var result = value.asString == "@macro" ? "string" : function.returnType.range.toString
+            sources.append(Source.new(range.nameForMacro, "@export\ndef " + signature + result + " " + body.toString))
+            function.block = null
+            function.flags |= .IS_IMPORTED
+          }
+        }
+      }
+      if !log.hasErrors { _load(log, sources) }
+    }
+
+    def _bytes(range Range, values List<int>) Node {
+      var list = Node.createInitializer(.INITIALIZER_LIST).withRange(range)
+      for value in values { list.appendChild(Node.createInt(value).withRange(range)) }
+      return list
+    }
+
+    if TARGET == .JAVASCRIPT {
+      def configure(args dynamic) {
+        plugins = args.macros
+      }
+
+      var plugins dynamic = null
+      var _native dynamic = null
+      var _binary IntMap<dynamic> = {}
+
+      def _load(log Log, sources List<Source>) {
+        _binary = {}
+        _native = dynamic.Object.create(null)
+        try {
+          if modulePath != null {
+            var path = dynamic.require("path").resolve(modulePath)
+            plugins = dynamic.require(path)
+          }
+          if !sources.isEmpty && !log.hasErrors {
+            var options = CompilerOptions.new
+            options.target = JavaScriptTarget.new
+            options.outputFile = "comptime.js"
+            var result = compile(log, options, sources)
+            if log.hasErrors { return }
+            dynamic.Function.new(result.outputs[0].contents).call(_native)
+          }
+        } catch error dynamic {
+          _error(log, null, "Build plugin failed: " + error)
+        }
+      }
+
+      def _invoke(name string, args List<dynamic>) dynamic {
+        var callback = _native[name]
+        if !callback && plugins && dynamic.Object.prototype.hasOwnProperty.call(plugins, name) {
+          callback = plugins[name]
+        }
+        if dynamic.typeof(callback) != "function" {
+          throw dynamic.Error.new("Missing build function '" + name + "'")
+        }
+        return callback.apply(null, args)
+      }
+
+      def _argument(node Node, folder Folding.ConstantFolder) dynamic {
+        if node.id in _binary { return dynamic.Uint8Array.new(_binary[node.id]) }
+        if node.symbol != null && node.symbol.kind.isVariable && node.symbol.isConst {
+          var value = node.symbol.asVariableSymbol.value
+          if value != null && value.id in _binary { return dynamic.Uint8Array.new(_binary[value.id]) }
+        }
+        var copy = node.clone
+        folder.foldConstants(copy)
+        if copy.kind == .CONSTANT {
+          switch copy.content.kind {
+            case .STRING { return copy.asString }
+            case .BOOL { return copy.asBool }
+            case .INT { return copy.asInt }
+            case .DOUBLE { return copy.asDouble }
+          }
+        }
+        throw dynamic.Error.new("Expected a compile-time constant argument")
+      }
+
+      def expand(log Log, node Node, function FunctionSymbol, folder Folding.ConstantFolder, cache TypeCache) Node {
+        var range = node.range
+        if depth >= 32 { return _error(log, range, "Macro expansion limit exceeded") }
+        try {
+          var args List<dynamic> = []
+          for child = node.firstChild.nextSibling; child != null; child = child.nextSibling {
+            args.appendOne(_argument(child, folder))
+          }
+          var name = function.name
+          var result = _invoke(name, args)
+          if function.macroKind == "@macro" {
+            if dynamic.typeof(result) != "string" { return _error(log, range, "Macro must return a Skew expression") }
+            var source = Source.new(range.nameForMacro, result)
+            var parser = ParserContext.new(log, tokenize(log, source), false)
+            var expression = Parsing.expressionParser.parse(parser, .LOWEST)
+            parser.skipWhitespace
+            parser.expect(.END_OF_FILE)
+            return log.hasErrors ? null : expression
+          }
+          var type = node.resolvedType
+          if type == cache.stringType && dynamic.typeof(result) == "string" { return Node.createString(result).withRange(range) }
+          if type == cache.boolType && dynamic.typeof(result) == "boolean" { return Node.createBool(result).withRange(range) }
+          if type == cache.intType && dynamic.Number.isInteger(result) && result == (result | 0) { return Node.createInt(result).withRange(range) }
+          if type == cache.doubleType && dynamic.Number.isFinite(result) { return Node.createDouble(result).withRange(range) }
+          if type == cache.bytesType && result is dynamic.Uint8Array {
+            _binary[node.id] = dynamic.Uint8Array.new(result)
+            # A direct build-time consumer only needs the buffer. Avoid creating
+            # one AST node per byte for assets used solely to calculate a digest.
+            var parent = node.parent
+            if parent != null && parent.kind == .CALL && parent.symbol != null && parent.symbol.kind.isFunction && parent.symbol.asFunctionSymbol.macroKind != null {
+              return Node.createNull.withRange(range)
+            }
+            return _bytes(range, dynamic.Array.from(result))
+          }
+          return _error(log, range, "Build function '" + name + "' did not return " + type.toString)
+        } catch error dynamic {
+          return _error(log, range, "Cannot expand " + function.name + ": " + error)
+        }
+        return null
+      }
+    } else {
+      def configure(args dynamic) {}
+
+      def _load(log Log, sources List<Source>) {
+        if modulePath != null || !sources.isEmpty { _error(log, null, "Build plugins require the JavaScript compiler host") }
+      }
+
+      def expand(log Log, node Node, function FunctionSymbol, folder Folding.ConstantFolder, cache TypeCache) Node {
+        return _error(log, node.range, "Build functions require the JavaScript compiler host")
+      }
+    }
+  }
+
+  class Range {
+    def nameForMacro string { return "<generated at " + locationString + ">" }
+  }
+}

@@ -207,6 +207,7 @@ namespace Skew {
 
     # This flag marks nodes that were converted from NULL_JOIN to HOOK nodes.
     WAS_NULL_JOIN
+    IS_MACRO_EXPRESSION
   }
 
   # Nodes represent executable code (variable initializers and function bodies)

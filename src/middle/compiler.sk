@@ -39,6 +39,7 @@ namespace Skew {
   }
 
   class CompilerOptions {
+    var macros = MacroHost.new
     var completionContext CompletionContext = null
     var defines StringMap<Define> = {}
     var foldAllConstants = false

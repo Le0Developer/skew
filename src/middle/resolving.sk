@@ -1461,20 +1461,22 @@ namespace Skew.Resolving {
       # If guard merging failed, reset the type so we'll try again next time
       catch failure GuardMergingFailure {
         node.resolvedType = null
+        _restoreTemporaries(scope, previousOwner, previousTemporaries)
         throw failure
       }
 
-      finally {
-        if _checkedOutTemporaries != null {
-          for reference in _checkedOutTemporaries {
-            _releaseTemporary(scope, reference)
-          }
-        }
-        _checkedOutTemporaries = previousTemporaries
-        _temporaryOwner = previousOwner
-      }
-
+      _restoreTemporaries(scope, previousOwner, previousTemporaries)
       assert(node.resolvedType != null)
+    }
+
+    def _restoreTemporaries(scope Scope, owner Node, temporaries List<Node>) {
+      if _checkedOutTemporaries != null {
+        for reference in _checkedOutTemporaries {
+          _releaseTemporary(scope, reference)
+        }
+      }
+      _checkedOutTemporaries = temporaries
+      _temporaryOwner = owner
     }
 
     def _resolveAsParameterizedType(node Node, scope Scope) {
@@ -1662,6 +1664,12 @@ namespace Skew.Resolving {
         return false
       }
 
+      if value.symbol.fullName == "@comptime" || value.symbol.fullName == "@macro" {
+        if symbol.kind != .FUNCTION_GLOBAL || symbol.asFunctionSymbol.macroKind != value.symbol.fullName {
+          _log.semanticErrorInvalidAnnotation(value.range, value.symbol.name, symbol.name)
+          return false
+        }
+      }
       if value.symbol.fullName == "@jsclass" {
         if symbol.kind != .OBJECT_CLASS {
           _log.semanticErrorInvalidAnnotation(value.range, "@jsclass", symbol.name)
@@ -2382,6 +2390,26 @@ namespace Skew.Resolving {
       for argumentType in type.argumentTypes {
         _resolveAsParameterizedExpressionWithConversion(child, scope, argumentType)
         child = child.nextSibling
+      }
+
+      if function != null && function.macroKind != null && !_log.hasErrors {
+        var host = _options.macros
+        var replacement = host.expand(_log, node, function, _constantFolder, _cache)
+        if replacement != null {
+          host.depth++
+          node.become(replacement)
+          try {
+            _resolveAsParameterizedExpressionWithConversion(node, scope, type.returnType)
+          } catch failure GuardMergingFailure {
+            host.depth--
+            throw failure
+          }
+          host.depth--
+          if function.macroKind == "@macro" {
+            node.flags |= .IS_MACRO_EXPRESSION
+          }
+        }
+        return true
       }
 
       # Forbid constructing an abstract type

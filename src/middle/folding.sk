@@ -72,6 +72,7 @@ namespace Skew.Folding {
     }
 
     def foldConstants(node Node) {
+      if .IS_MACRO_EXPRESSION in node.flags { return }
       var kind = node.kind
 
       # Transform "a + (b + c)" => "(a + b) + c" before operands are folded

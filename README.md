@@ -2,6 +2,10 @@
 
 Visit https://evanw.github.io/skew-lang.org/ for more information and a live demo of the compiler.
 
+[Compile-time functions and macros](https://evanw.github.io/skew-lang.org/#macros) let you run Skew or JavaScript
+build functions and generate expressions. Projects can supply their own file
+loaders through the plugin or JavaScript API.
+
 [Tagged enums](docs/tagged-enums.md) support generic payloads, `if let` destructuring,
 exhaustive `match` statements, and stable exported JavaScript values.
 

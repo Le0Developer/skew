@@ -66,6 +66,8 @@ declare module "skew" {
     outputDirectory?: string
     outputFile?: string
     stopAfterResolve?: boolean
+    allowComptime?: boolean
+    macros?: Record<string, (...args: any[]) => unknown>
     defines?: { readonly [name: string]: string }
     target: "c#" | "ts" | "c++" | "js" | "wasm" | "lisp-tree"
     inputs: readonly Source[]

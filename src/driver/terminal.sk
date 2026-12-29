@@ -1,6 +1,8 @@
 namespace Skew {
   enum Option {
     DEFINE
+    MACROS
+    ALLOW_COMPTIME
     FIX_ALL
     FOLD_CONSTANTS
     GC_STRATEGY
@@ -259,6 +261,8 @@ namespace Skew {
     parser.define(.BOOL, .VERSION, "--version", "Prints the current compiler version (\(VERSION)) and exits.")
     parser.define(.INT, .MESSAGE_LIMIT, "--message-limit", "Sets the maximum number of messages to report. " +
       "Pass 0 to disable the message limit. The default is \(DEFAULT_MESSAGE_LIMIT).")
+    parser.define(.STRING, .MACROS, "--macros", "Load a trusted JavaScript build plugin.")
+    parser.define(.BOOL, .ALLOW_COMPTIME, "--allow-comptime", "Execute trusted Skew compile-time functions.")
     parser.define(.STRING_LIST, .DEFINE, "--define", "Override variable values at compile time.")
     parser.define(.BOOL, .OBFUSCATE, "--obfuscate", "Enable all obfuscation options. Individual options can override this with =false.")
     parser.define(.BOOL, .ENCODE_ENUM_VALUES, "--encode-enum-values", "Randomize internal enum representations and preserve ordinal conversions.")
@@ -304,6 +308,8 @@ namespace Skew {
 
     # Set up the options for the compiler
     var options = CompilerOptions.new
+    options.macros.allowExecution = parser.boolForOption(.ALLOW_COMPTIME, false)
+    options.macros.modulePath = parser.rangeForOption(.MACROS)?.toString
     var releaseFlag = parser.boolForOption(.RELEASE, false)
     options.foldAllConstants = parser.boolForOption(.FOLD_CONSTANTS, releaseFlag)
     options.globalizeAllFunctions = parser.boolForOption(.GLOBALIZE_FUNCTIONS, releaseFlag)

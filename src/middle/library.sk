@@ -12,6 +12,9 @@ enum Target {
 
 const TARGET Target = .NONE
 
+def @comptime
+def @macro
+
 def @alwaysinline
 def @deprecated
 def @deprecated(message string)

@@ -53,6 +53,8 @@ namespace Skew.API {
     }
 
     var options = CompilerOptions.new
+    options.macros.allowExecution = !!args.allowComptime
+    options.macros.configure(args)
     var release = !!args.release
     options.foldAllConstants = !!args.foldAllConstants || release
     options.globalizeAllFunctions = !!args.globalizeAllFunctions || release

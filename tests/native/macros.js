@@ -1,0 +1,147 @@
+const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {execFileSync} = require('child_process');
+const compiler = path.resolve(process.argv[2] || 'out/skewc.js');
+const api = require(path.resolve(process.argv[3] || 'out/skew-api.js')).create();
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'skew-macros-'));
+const input = path.join(dir, 'input.sk');
+const plugin = path.join(dir, 'plugin.cjs');
+const binary = Buffer.from([0, 0xff, 13, 10, 0x80]);
+const text = '  héllo 🌱\r\n';
+const digest = crypto.createHash('sha384').update(binary).digest('base64');
+
+function compile(contents, options = {}) {
+  return api.compile({target: 'js', inputs: [{name: 'src/input.sk', contents}], ...options});
+}
+
+try {
+  fs.writeFileSync(path.join(dir, 'data.bin'), binary);
+  fs.writeFileSync(path.join(dir, 'style.css'), text);
+  fs.writeFileSync(plugin, `
+    const fs = require('fs')
+    const path = require('path')
+    exports.embed = name => fs.readFileSync(path.join(__dirname, name), 'utf8')
+    exports.embedBytes = name => fs.readFileSync(path.join(__dirname, name))
+    exports.hash = data => require('crypto').createHash('sha384').update(data).digest('base64')
+    exports.trim = text => text.trim()
+    exports.add = n => 'x + ' + n
+  `);
+  fs.writeFileSync(input, `
+    @comptime
+    @import
+    def embed(name string) string
+
+    @comptime
+    @import
+    def embedBytes(name string) bytes
+
+    @comptime
+    @import
+    def hash(data bytes) string
+
+    @comptime
+    @import
+    def trim(text string) string
+
+    @macro
+    @import
+    def add(n int) int
+
+    @comptime
+    def sum(data bytes) int {
+      var result = 0
+      for value in data { result += value }
+      return result
+    }
+
+    @macro
+    def size(value string) int { return value.count.toString + " + 1" }
+
+    const FILE = embedBytes("data.bin")
+    const KEY = ""
+    @export
+    def raw bytes { return FILE }
+    @export
+    def css string { return trim(embed("style.css")) }
+    @export
+    def integrity string { return hash(embedBytes("data.bin")) }
+    @export
+    def amount(x int) int { return add(1 + 2) + size(KEY) + sum(FILE) }
+  `);
+  for (const release of [false, true]) {
+    const output = path.join(dir, release ? 'release.js' : 'debug.js');
+    execFileSync(process.execPath, [compiler, input, '--output-file=' + output, '--allow-comptime',
+      '--macros=' + plugin, '--define:KEY=build-only', ...(release ? ['--release'] : [])]);
+    const code = fs.readFileSync(output, 'utf8');
+    assert.doesNotMatch(code, /build-only|createHash|data\.bin|style\.css/);
+    const mod = require(output);
+    assert.deepStrictEqual(mod.raw(), new Uint8Array(binary));
+    assert.strictEqual(mod.integrity(), digest);
+    assert.strictEqual(mod.css(), text.trim());
+    assert.strictEqual(mod.amount(7), 7 + 3 + 11 + 255 + 13 + 10 + 128);
+  }
+
+  const expression = compile(`
+    @macro
+    def addOne(value int) int { return value.toString + " + 1" }
+    @export
+    def f int { return addOne(987) }
+  `, {allowComptime: true, release: true});
+  assert.strictEqual(expression.log.text, '');
+  assert.match(expression.outputs[0].contents, /987\s*\+\s*1/);
+
+  for (const target of ['ts', 'c++', 'c#', 'wasm']) {
+    const generated = compile(`
+      @comptime
+      @import
+      def embed(name string) string
+      @comptime
+      @import
+      def embedBytes(name string) bytes
+      @comptime
+      def upper(text string) string { return text.toUpperCase }
+      @export
+      def title string { return upper(embed("title")) }
+      @export
+      def data bytes { return embedBytes("data") }
+    `, {target, allowComptime: true, macros: {embed: () => 'hello', embedBytes: () => binary}});
+    assert.strictEqual(generated.log.text, '');
+    assert.ok(generated.outputs.length);
+  }
+
+  const result = compile(`
+    @macro
+    @import
+    def asset string
+    @comptime
+    @import
+    def embed(name string) string
+    @export
+    def f string { return asset + embed("a") }
+  `, {macros: {embed: name => name === 'a' ? text : '', asset: () => 'embed("a")'}});
+  assert.strictEqual(result.log.text, '');
+  const exports = {};
+  Function(result.outputs[0].contents).call(exports);
+  assert.strictEqual(exports.f(), text + text);
+
+  for (const [source, options, pattern] of [
+    ['def f string { return embed("a") }', {macros: {embed: () => text}}, /not declared/],
+    ['def f bytes { return embedBytes("a") }', {}, /not declared/],
+    ['@comptime\n@import\ndef embed(path string) string\ndef f string { return embed("a") }', {}, /Missing build function/],
+    ['@comptime\n@import\ndef embed(path string) string\ndef f(x string) string { return embed(x) }', {macros: {embed: () => text}}, /constant argument/],
+    ['@comptime\ndef f int { return 1 }', {}, /allow-comptime/],
+    ['@comptime\n@import\ndef m int\ndef f int { return m }', {}, /Missing build function/],
+    ['@comptime\n@import\ndef m int\ndef f int { return m }', {macros: {m: () => 1.5}}, /did not return int/],
+    ['@macro\n@import\ndef m int\ndef f int { return m }', {macros: {m: () => '"oops"'}}, /Cannot convert/],
+    ['@macro\n@import\ndef m int\ndef f int { return m }', {macros: {m: () => 'm'}}, /expansion limit/],
+  ]) {
+    const failure = compile(source, options);
+    assert.match(failure.log.text, pattern);
+    assert.strictEqual(failure.outputs.length, 0);
+  }
+} finally {
+  fs.rmSync(dir, {recursive: true, force: true});
+}
