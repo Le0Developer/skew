@@ -148,6 +148,74 @@ try {
     assert.doesNotMatch(registry.outputs[0].contents, /rules|register|gridCols/);
   }
 
+  const fluentSource = `
+    @comptime
+    var rules StringMap<string> = {}
+    @comptime
+    def add(s Style, key string, value string) Style {
+      rules[key] = value
+      return ((s as string) + key) as Style
+    }
+    type Style : string {
+      @comptime
+      def grid Style { return add(self, "a", "display:grid") }
+      @comptime
+      def gridCols(n int) Style { return gridCols(n.toString) }
+      @comptime
+      def gridCols(n string) Style { return add(self, " b", "columns:" + n) }
+      @comptime
+      def text string { return self as string }
+    }
+    @comptime(1)
+    def gen string { return rules["a"] + "," + rules[" b"] }
+    const style = "" as Style
+    const classes = style.grid.gridCols(4)
+    @export
+    def result string { return classes.text + ":" + gen }
+    @export
+    def other string { return style.gridCols("4") as string }
+  `;
+  const fluent = compile(fluentSource, {allowComptime: true});
+  assert.strictEqual(fluent.log.text, '');
+  const styles = {};
+  Function(fluent.outputs[0].contents).call(styles);
+  assert.strictEqual(styles.result(), 'a b:display:grid,columns:4');
+  assert.strictEqual(styles.other(), ' b');
+  assert.doesNotMatch(fluent.outputs[0].contents, /gridCols|rules|\.grid\b/);
+
+  for (const target of ['ts', 'c++', 'c#', 'wasm']) {
+    const build = compile(fluentSource, {target, allowComptime: true});
+    assert.strictEqual(build.log.text, '');
+    assert.ok(build.outputs.length);
+  }
+
+  const wrapped = compile(`
+    type Label = string
+    namespace ui {
+      type Size : int {
+        @comptime(1)
+        def inc Size { return ((self as int) + 1) as Size }
+        @comptime
+        def times(n int) int { return (self as int) * n }
+        @macro
+        def literal int { return (self as int).toString }
+      }
+    }
+    @comptime
+    def label(n int) Label { return n.toString as Label }
+    @comptime
+    def label(s string) Label { return ("=" + s) as Label }
+    @export
+    def result string {
+      const size = 3 as ui.Size
+      return (label(size.inc.times(2)) as string) + (label("x") as string) + size.literal.toString
+    }
+  `, {allowComptime: true});
+  assert.strictEqual(wrapped.log.text, '');
+  const labels = {};
+  Function(wrapped.outputs[0].contents).call(labels);
+  assert.strictEqual(labels.result(), '8=x3');
+
   const files = [
     {name: 'sheet.sk', contents: `
       @comptime
@@ -216,6 +284,9 @@ try {
   assert.strictEqual(exports.f(), text + text);
 
   for (const [source, options, pattern] of [
+    ['class S {\n@comptime\ndef get int { return 1 }\n}', {allowComptime: true}, /wrapped primitive/],
+    ['type S : List<int> {\n@comptime\ndef get int { return 1 }\n}', {allowComptime: true}, /wrapped primitive/],
+    ['type S : string {\n@comptime\ndef get string { return self as string }\n}\ndef f(s S) string { return s.get }', {allowComptime: true}, /constant receiver/],
     ['@comptime(1)\ndef flag bool { return true }\nif flag { const x = 1 }', {allowComptime: true}, /later phase/],
     ['@comptime\nvar x = 1', {}, /allow-comptime/],
     ['@comptime\nvar x = 1\ndef f int { return x }', {allowComptime: true}, /not declared/],

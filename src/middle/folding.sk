@@ -544,6 +544,11 @@ namespace Skew.Folding {
         var content = value.content
         var kind = content.kind
 
+        # A wrapped string has the same representation as its underlying value.
+        if kind == .STRING && _cache.isEquivalentToString(type) {
+          _flattenString(node, value.asString)
+        }
+
         # Cast "bool" values
         if kind == .BOOL {
           if _cache.isEquivalentToBool(type) { _flattenBool(node, value.asBool) }

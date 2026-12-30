@@ -15,7 +15,15 @@ namespace Skew {
       depth = 0
       phase = 0
       var sources List<Source> = []
-      _collect(log, global, sources, {})
+      var aliases List<ObjectSymbol> = []
+      _collect(log, global, sources, {}, aliases)
+      # A primitive wrapper can appear in a build signature without declaring
+      # any methods. Copy just its type, leaving runtime members behind.
+      if !sources.isEmpty && !log.hasErrors {
+        for alias in aliases {
+          _source(log, sources, alias, "type " + alias.name + " = " + alias.extends.range.toString)
+        }
+      }
       if !log.hasErrors { _load(log, sources) }
     }
 
@@ -35,18 +43,19 @@ namespace Skew {
       sources.append(Source.new(range.nameForMacro, code))
     }
 
-    def _collect(log Log, scope ObjectSymbol, sources List<Source>, names StringMap<Range>) {
+    def _collect(log Log, scope ObjectSymbol, sources List<Source>, names StringMap<Range>, aliases List<ObjectSymbol>) {
       for object in scope.objects {
-        if object.kind == .OBJECT_NAMESPACE {
+        if object.kind == .OBJECT_NAMESPACE || object.kind == .OBJECT_WRAPPED {
           var start = sources.count
-          _collect(log, object, sources, names)
-          if scope.kind == .OBJECT_GLOBAL && sources.count > start && !(object.name in names) {
+          _collect(log, object, sources, names, aliases)
+          if object.kind == .OBJECT_NAMESPACE && scope.kind == .OBJECT_GLOBAL && sources.count > start && !(object.name in names) {
             names[object.name] = object.range
             sources.append(Source.new(object.range.nameForMacro, "@export\nnamespace " + object.name + " {}"))
           }
         }
       }
       scope.variables.removeIf(variable => {
+        if scope.kind == .OBJECT_WRAPPED { return false }
         if variable.annotations != null {
           for annotation in variable.annotations {
             var value = annotation.annotationValue
@@ -64,6 +73,7 @@ namespace Skew {
         }
         return false
       })
+      var methods = ""
       for function in scope.functions {
         if function.annotations == null { continue }
         for annotation in function.annotations {
@@ -83,23 +93,39 @@ namespace Skew {
             continue
           }
           function.macroKind = name.asString
-          var key = function.fullName
-          if key in names {
-            log.semanticErrorDuplicateSymbol(function.range, key, names[key])
+          if scope.kind == .OBJECT_WRAPPED && (scope.parameters != null || scope.extends == null) {
+            _error(log, annotation.range, "Build methods require a non-generic wrapped type")
             continue
           }
-          names[key] = function.range
           if function.block != null && !log.hasErrors {
             var range = function.range
             var body = function.block.range
             var signature = range.source.contents.slice(range.start, function.returnType.range.start)
             var result = name.asString == "@macro" ? "string" : function.returnType.range.toString
             var prefix = scope.kind == .OBJECT_GLOBAL ? "@export\n" : ""
-            _source(log, sources, function, prefix + "def " + signature + result + " " + body.toString)
+            # Keep source names for overload resolution inside the build program.
+            # Each selected overload needs its own JavaScript export.
+            var alias = "skewBuild" + function.id.toString
+            function.macroExport = scope.kind == .OBJECT_GLOBAL ? alias : scope.fullName + "." + alias
+            var code = "@rename(\"" + alias + "\")\ndef " + signature + result + " " + body.toString
+            if scope.kind == .OBJECT_WRAPPED {
+              methods += code + "\n"
+            } else {
+              _source(log, sources, function, prefix + code)
+            }
             function.block = null
             function.flags |= .IS_IMPORTED
           }
         }
+      }
+      if scope.kind != .OBJECT_WRAPPED || scope.parameters != null || scope.extends == null { return }
+      if methods == "" {
+        switch scope.extends.range.toString {
+          case "bool", "int", "double", "string" { aliases.append(scope) }
+        }
+      } else {
+        var prefix = scope.parent.kind == .OBJECT_GLOBAL ? "@export\n" : ""
+        _source(log, sources, scope, prefix + "type " + scope.name + " : " + scope.extends.range.toString + " {\n" + methods + "}")
       }
     }
 
@@ -139,16 +165,19 @@ namespace Skew {
         }
       }
 
-      def _invoke(name string, args List<dynamic>) dynamic {
-        var callback = _native
-        for part in name.split(".") {
-          if !callback || !dynamic.Object.prototype.hasOwnProperty.call(callback, part) {
-            callback = null
-            break
+      def _invoke(function FunctionSymbol, args List<dynamic>) dynamic {
+        var name = function.fullName
+        var callback dynamic = null
+        if function.macroExport != null {
+          callback = _native
+          for part in function.macroExport.split(".") {
+            if !callback || !dynamic.Object.prototype.hasOwnProperty.call(callback, part) {
+              callback = null
+              break
+            }
+            callback = callback[part]
           }
-          callback = callback[part]
-        }
-        if !callback && plugins && dynamic.Object.prototype.hasOwnProperty.call(plugins, name) {
+        } else if plugins && dynamic.Object.prototype.hasOwnProperty.call(plugins, name) {
           callback = plugins[name]
         }
         if dynamic.typeof(callback) != "function" {
@@ -157,7 +186,7 @@ namespace Skew {
         return callback.apply(null, args)
       }
 
-      def _argument(node Node, folder Folding.ConstantFolder) dynamic {
+      def _argument(node Node, folder Folding.ConstantFolder, receiver bool) dynamic {
         if node.id in _binary { return dynamic.Uint8Array.new(_binary[node.id]) }
         if node.symbol != null && node.symbol.kind.isVariable && node.symbol.isConst {
           var value = node.symbol.asVariableSymbol.value
@@ -173,7 +202,7 @@ namespace Skew {
             case .DOUBLE { return copy.asDouble }
           }
         }
-        throw dynamic.Error.new("Expected a compile-time constant argument")
+        throw dynamic.Error.new(receiver ? "Expected a compile-time constant receiver" : "Expected a compile-time constant argument")
       }
 
       def expand(log Log, node Node, function FunctionSymbol, folder Folding.ConstantFolder, cache TypeCache) Node {
@@ -181,11 +210,18 @@ namespace Skew {
         if depth >= 32 { return _error(log, range, "Macro expansion limit exceeded") }
         try {
           var args List<dynamic> = []
+          if function.kind == .FUNCTION_INSTANCE {
+            var callee = node.callValue
+            if callee.kind != .DOT || callee.dotTarget == null {
+              return _error(log, range, "Expected a constant receiver for build method")
+            }
+            args.appendOne(_argument(callee.dotTarget, folder, true))
+          }
           for child = node.firstChild.nextSibling; child != null; child = child.nextSibling {
-            args.appendOne(_argument(child, folder))
+            args.appendOne(_argument(child, folder, false))
           }
           var name = function.fullName
-          var result = _invoke(name, args)
+          var result = _invoke(function, args)
           if function.macroKind == "@macro" {
             if dynamic.typeof(result) != "string" { return _error(log, range, "Macro must return a Skew expression") }
             var source = Source.new(range.nameForMacro, result)
@@ -195,11 +231,11 @@ namespace Skew {
             parser.expect(.END_OF_FILE)
             return log.hasErrors ? null : expression
           }
-          var type = node.resolvedType
-          if type == cache.stringType && dynamic.typeof(result) == "string" { return Node.createString(result).withRange(range) }
-          if type == cache.boolType && dynamic.typeof(result) == "boolean" { return Node.createBool(result).withRange(range) }
-          if type == cache.intType && dynamic.Number.isInteger(result) && result == (result | 0) { return Node.createInt(result).withRange(range) }
-          if type == cache.doubleType && dynamic.Number.isFinite(result) { return Node.createDouble(result).withRange(range) }
+          var type = cache.unwrappedType(node.resolvedType)
+          if type == cache.stringType && dynamic.typeof(result) == "string" { return Node.createString(result).withRange(range).withType(node.resolvedType) }
+          if type == cache.boolType && dynamic.typeof(result) == "boolean" { return Node.createBool(result).withRange(range).withType(node.resolvedType) }
+          if type == cache.intType && dynamic.Number.isInteger(result) && result == (result | 0) { return Node.createInt(result).withRange(range).withType(node.resolvedType) }
+          if type == cache.doubleType && dynamic.Number.isFinite(result) { return Node.createDouble(result).withRange(range).withType(node.resolvedType) }
           if type == cache.bytesType && result is dynamic.Uint8Array {
             _binary[node.id] = dynamic.Uint8Array.new(result)
             # A direct build-time consumer only needs the buffer. Avoid creating

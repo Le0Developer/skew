@@ -1678,7 +1678,15 @@ namespace Skew.Resolving {
       }
 
       if value.symbol.fullName == "@comptime" || value.symbol.fullName == "@macro" {
-        if symbol.kind != .FUNCTION_GLOBAL || symbol.asFunctionSymbol.macroKind != value.symbol.fullName {
+        if symbol.kind == .FUNCTION_INSTANCE {
+          var base = _cache.unwrappedType(symbol.parent.resolvedType)
+          if symbol.parent.kind != .OBJECT_WRAPPED ||
+              (base != _cache.stringType && base != _cache.intType && base != _cache.doubleType && base != _cache.boolType) {
+            _log.append(_log.newError(value.range, "Build methods require a wrapped primitive receiver (string, int, double, or bool)"))
+            return false
+          }
+        }
+        if (symbol.kind != .FUNCTION_GLOBAL && symbol.kind != .FUNCTION_INSTANCE) || symbol.asFunctionSymbol.macroKind != value.symbol.fullName {
           _log.semanticErrorInvalidAnnotation(value.range, value.symbol.name, symbol.name)
           return false
         }
@@ -2389,6 +2397,7 @@ namespace Skew.Resolving {
     }
 
     def _ready(node Node) bool {
+      if node.callValue.kind == .DOT && node.callValue.dotTarget != null && _waiting(node.callValue.dotTarget, {}) { return false }
       for arg = node.firstChild.nextSibling; arg != null; arg = arg.nextSibling {
         if _waiting(arg, {}) { return false }
       }
@@ -2646,6 +2655,13 @@ namespace Skew.Resolving {
           return false
         }
         match = node.callValue.resolvedType
+      }
+      # Expansion can replace the call with a literal. Check the selected
+      # overload while its symbol and source range are still available.
+      if match != null && match.symbol.asFunctionSymbol.macroKind != null {
+        node.symbol = match.symbol
+        _checkAccess(node, node.callValue.internalRangeOrRange, scope)
+        return _resolveFunctionCall(node, scope, match)
       }
       if match != null && _resolveFunctionCall(node, scope, match) {
         _checkAccess(node, node.callValue.internalRangeOrRange, scope)

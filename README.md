@@ -12,18 +12,25 @@ this stylesheet includes registrations from every input file, even when the
 compiler encounters `style.gen` first.
 
 ```skew
-namespace style {
-  @comptime
-  var rules StringMap<string> = {}
+@comptime
+var rules StringMap<string> = {}
 
-  namespace grid {
-    @comptime
-    def gridCols(n int) string {
-      var name = "cols-" + n.toString
-      rules["grid"] = "display:grid"
-      rules[name] = "grid-template-columns:repeat(" + n.toString + ",1fr)"
-      return "grid " + name
-    }
+@comptime
+def add(s Style, name string, rule string) Style {
+  rules[name] = rule
+  var prefix = s as string
+  var result = prefix == "" ? name : prefix + " " + name
+  return result as Style
+}
+
+type Style : string {
+  @comptime
+  def grid Style { return add(self, "grid", "display:grid") }
+
+  @comptime
+  def gridCols(n int) Style {
+    return add(self, "cols-" + n.toString,
+      "grid-template-columns:repeat(" + n.toString + ",1fr)")
   }
 
   @comptime(1)
@@ -34,9 +41,17 @@ namespace style {
   }
 }
 
+const style = "" as Style
 const css = style.gen
-const cls = style.grid.gridCols(4)
+const classes = style.grid.gridCols(4)
+const cls = classes as string  # "grid cols-4"
 ```
+
+Non-generic types wrapping `string`, `int`, `double`, or `bool` can declare
+`@comptime` and `@macro` methods. The receiver and arguments must be compile-time
+constants. Skew resolves overloads before expansion and preserves the declared
+wrapper type on each result, so getters and methods can be chained. Ordinary
+class instances cannot be passed to build functions.
 
 The optional integer in `@comptime(phase)` and `@macro(phase)` sets the earliest
 phase for a call in the target program. The default is zero. Lower phases run
