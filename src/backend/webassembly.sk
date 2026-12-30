@@ -919,7 +919,9 @@ namespace Skew {
     def _externalName(symbol Symbol) string { return symbol.rename != null ? symbol.rename : symbol.name }
     def _fullName(symbol Symbol) string {
       var name = _externalName(symbol)
-      for p = symbol.parent; p != null && p.kind != .OBJECT_GLOBAL; p = p.parent { name = _externalName(p) + "." + name }
+      for p = symbol.parent; p != null && p.kind != .OBJECT_GLOBAL && !p.isGlobal; p = p.parent {
+        name = _externalName(p) + "." + name
+      }
       return name
     }
 

@@ -59,6 +59,32 @@ ${native}
     assert.strictEqual(vm.runInContext('new __clapExports.Derived(8).total()', privateScope), 10);
     assert.strictEqual(vm.runInContext('new __clapExports.Derived(8) instanceof __clapBase', privateScope), true);
     assert.strictEqual(privateScope.Derived, undefined);
+    const globals = compile(target, flags, `
+@global
+@rename("globalThis")
+namespace web {
+  @import
+  @rename("hostRead")
+  def read int
+}
+@global
+namespace bindings {
+  @import
+  var hostValue int
+  @import
+  namespace hostObject { var value int }
+}
+@export
+def useGlobals int {
+  bindings.hostValue = web.read
+  return bindings.hostValue + bindings.hostObject.value
+}
+`);
+    const globalsScope = vm.createContext({});
+    vm.runInContext('const hostRead = () => 7, hostObject = {value: 5}; let hostValue = 0;\n' + globals, globalsScope);
+    assert.strictEqual(globalsScope.useGlobals(), 12);
+    assert.strictEqual(vm.runInContext('hostValue', globalsScope), 7);
+
     const live = compile(target, flags, `
 @import
 @rename("mutableImported")
