@@ -13,7 +13,9 @@ enum Target {
 const TARGET Target = .NONE
 
 def @comptime
+def @comptime(phase int)
 def @macro
+def @macro(phase int)
 
 def @alwaysinline
 def @deprecated

@@ -6,6 +6,46 @@ Visit https://evanw.github.io/skew-lang.org/ for more information and a live dem
 build functions and generate expressions. Projects can supply their own file
 loaders through the plugin or JavaScript API.
 
+With `--allow-comptime`, Skew build functions can share a global or namespaced
+`@comptime` variable. Each compilation starts with fresh state. For example,
+this stylesheet includes registrations from every input file, even when the
+compiler encounters `style.gen` first.
+
+```skew
+namespace style {
+  @comptime
+  var rules StringMap<string> = {}
+
+  namespace grid {
+    @comptime
+    def gridCols(n int) string {
+      var name = "cols-" + n.toString
+      rules["grid"] = "display:grid"
+      rules[name] = "grid-template-columns:repeat(" + n.toString + ",1fr)"
+      return "grid " + name
+    }
+  }
+
+  @comptime(1)
+  def gen string {
+    var css = ""
+    for key in rules.keys { css += "." + key + "{" + rules[key] + "}" }
+    return css
+  }
+}
+
+const css = style.gen
+const cls = style.grid.gridCols(4)
+```
+
+The optional integer in `@comptime(phase)` and `@macro(phase)` sets the earliest
+phase for a call in the target program. The default is zero. Lower phases run
+first. Calls wait for their arguments, so `minify(style.gen)` needs no extra
+annotation on a compile-time `minify` function. Calls inside a Skew build
+function run synchronously as part of that function. A macro cannot generate
+a call into a completed phase. Declaration guards need their results before
+deferred phases run.
+
 [Tagged enums](docs/tagged-enums.md) support generic payloads, `if let` destructuring,
 exhaustive `match` statements, and stable exported JavaScript values.
 

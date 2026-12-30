@@ -420,6 +420,8 @@ namespace Skew {
         _verifyHierarchy(guard.test, null)
       }
 
+      # A failed guard leaves its declarations unresolved.
+      if isResolvePassComplete && log.hasErrors && guard.contents.state != .INITIALIZED { return }
       _verifyHierarchy(guard.contents)
 
       if guard.elseGuard != null {

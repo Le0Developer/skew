@@ -112,6 +112,94 @@ try {
     assert.ok(generated.outputs.length);
   }
 
+  for (const n of [4, 6]) {
+    const registry = compile(`
+      namespace style {
+        @comptime
+        var rules StringMap<string> = {}
+        @comptime
+        def register(key string, rule string) string {
+          rules[key] = rule
+          return key
+        }
+        @comptime(1)
+        def gen string {
+          var css = ""
+          for key in rules.keys { css += "." + key + "{" + rules[key] + "}" }
+          return css
+        }
+      }
+      @comptime
+      def wrap(css string) string { return "[" + css + "]" }
+      const css = style.gen
+      const sheet = wrap(css)
+      @export
+      def result string { return sheet + cls }
+      const cls = style.grid.gridCols(${n})
+      namespace style.grid {
+        @comptime
+        def gridCols(n int) string { return register("c" + n.toString, "columns:" + n.toString) }
+      }
+    `, {allowComptime: true});
+    assert.strictEqual(registry.log.text, '');
+    const output = {};
+    Function(registry.outputs[0].contents).call(output);
+    assert.strictEqual(output.result(), `[.c${n}{columns:${n}}]c${n}`);
+    assert.doesNotMatch(registry.outputs[0].contents, /rules|register|gridCols/);
+  }
+
+  const files = [
+    {name: 'sheet.sk', contents: `
+      @comptime
+      var count = 0
+      @comptime(1)
+      def gen int { return count }
+      @comptime
+      def increment int {
+        count += 1
+        return count
+      }
+      @comptime
+      def doubleIt(n int) int { return n * 2 }
+      @macro(1)
+      def readCount int { return "gen" }
+      @export
+      def total double { return doubleIt(readCount) }
+      @export
+      def converted double { return gen }
+    `},
+    {name: 'other.sk', contents: 'const x = increment\nconst y = increment'},
+  ];
+  for (const inputs of [files, files.slice().reverse()]) {
+    const build = compile('', {inputs, allowComptime: true});
+    assert.strictEqual(build.log.text, '');
+    const output = {};
+    Function(build.outputs[0].contents).call(output);
+    assert.strictEqual(output.total(), 4);
+    assert.strictEqual(output.converted(), 2);
+  }
+
+  const events = [];
+  const phases = compile(`
+    @macro(2)
+    @import
+    def last string
+    @comptime
+    @import
+    def middle string
+    @comptime(-1)
+    @import
+    def first string
+    @export
+    def value string { return last + middle + first }
+  `, {macros: {
+    first() { events.push(-1); return 'a' },
+    middle() { events.push(0); return 'b' },
+    last() { events.push(2); return '"c"' },
+  }});
+  assert.strictEqual(phases.log.text, '');
+  assert.deepStrictEqual(events, [-1, 0, 2]);
+
   const result = compile(`
     @macro
     @import
@@ -128,6 +216,10 @@ try {
   assert.strictEqual(exports.f(), text + text);
 
   for (const [source, options, pattern] of [
+    ['@comptime(1)\ndef flag bool { return true }\nif flag { const x = 1 }', {allowComptime: true}, /later phase/],
+    ['@comptime\nvar x = 1', {}, /allow-comptime/],
+    ['@comptime\nvar x = 1\ndef f int { return x }', {allowComptime: true}, /not declared/],
+    ['@macro(1)\ndef late int { return "early" }\n@comptime\ndef early int { return 1 }\nconst x = late', {allowComptime: true}, /earlier phase/],
     ['def f string { return embed("a") }', {macros: {embed: () => text}}, /not declared/],
     ['def f bytes { return embedBytes("a") }', {}, /not declared/],
     ['@comptime\n@import\ndef embed(path string) string\ndef f string { return embed("a") }', {}, /Missing build function/],

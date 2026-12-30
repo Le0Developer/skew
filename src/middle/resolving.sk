@@ -41,7 +41,19 @@ namespace Skew.Resolving {
     const SORT_BY_ID = (a LocalVariableStatistics, b LocalVariableStatistics) => a.symbol.id <=> b.symbol.id
   }
 
+  class BuildCall {
+    # Conversions can wrap a call in a cast and move its children.
+    const callee Node
+    const scope Scope
+    const function FunctionSymbol
+    const depth int
+    var done = false
+
+    def node Node { return callee.parent }
+  }
+
   class Resolver {
+    const _pending List<BuildCall> = []
     const _global ObjectSymbol
     const _options CompilerOptions
     const _defines StringMap<Define>
@@ -589,6 +601,7 @@ namespace Skew.Resolving {
 
     def _resolveGlobal {
       _resolveObject(_global)
+      _expandPendingCalls
       _scanLocalVariables
       _convertForeachLoops
       _discardUnusedDefines
@@ -1669,6 +1682,9 @@ namespace Skew.Resolving {
           _log.semanticErrorInvalidAnnotation(value.range, value.symbol.name, symbol.name)
           return false
         }
+        if value.hasTwoChildren && value.lastChild.isInt {
+          symbol.asFunctionSymbol.macroPhase = value.lastChild.asInt
+        }
       }
       if value.symbol.fullName == "@jsclass" {
         if symbol.kind != .OBJECT_CLASS {
@@ -2357,6 +2373,77 @@ namespace Skew.Resolving {
       return false
     }
 
+    # A phase is a lower bound. Calls waiting on another expansion (including
+    # through a const initializer) become eligible when that expansion finishes.
+    def _waiting(node Node, seen IntMap<bool>) bool {
+      if node.kind == .CALL && node.symbol != null && node.symbol.kind.isFunction && node.symbol.asFunctionSymbol.macroKind != null { return true }
+      if node.symbol != null && node.symbol.kind.isVariable && node.symbol.isConst && !(node.symbol.id in seen) {
+        seen[node.symbol.id] = true
+        var value = node.symbol.asVariableSymbol.value
+        if value != null && _waiting(value, seen) { return true }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _waiting(child, seen) { return true }
+      }
+      return false
+    }
+
+    def _ready(node Node) bool {
+      for arg = node.firstChild.nextSibling; arg != null; arg = arg.nextSibling {
+        if _waiting(arg, {}) { return false }
+      }
+      return true
+    }
+
+    def _expandPendingCalls {
+      var host = _options.macros
+      while !_pending.isEmpty && !_log.hasErrors {
+        var next = 2147483647
+        var ready List<BuildCall> = []
+        for call in _pending {
+          if !_ready(call.node) { continue }
+          var earliest = Math.max(host.phase, call.function.macroPhase)
+          if earliest < next {
+            next = earliest
+            ready = []
+          }
+          if earliest == next { ready.append(call) }
+        }
+        if ready.isEmpty {
+          _log.append(_log.newError(_pending[0].node.range, "Circular build call dependency"))
+          break
+        }
+        host.phase = next
+        for call in ready {
+          call.done = true
+          host.depth = call.depth
+          _expandCall(call.node, call.scope, call.function)
+          host.depth = 0
+          if _log.hasErrors { return }
+        }
+        _pending.removeIf(call => call.done)
+      }
+    }
+
+    def _expandCall(node Node, scope Scope, function FunctionSymbol) {
+      var host = _options.macros
+      var replacement = host.expand(_log, node, function, _constantFolder, _cache)
+      if replacement != null {
+        host.depth++
+        node.become(replacement)
+        try {
+          _resolveAsParameterizedExpressionWithConversion(node, scope, function.resolvedType.returnType)
+        } catch failure GuardMergingFailure {
+          host.depth--
+          throw failure
+        }
+        host.depth--
+        if function.macroKind == "@macro" {
+          node.flags |= .IS_MACRO_EXPRESSION
+        }
+      }
+    }
+
     def _resolveFunctionCall(node Node, scope Scope, type Type) bool {
       var function = type.symbol?.asFunctionSymbol
       var expected = type.argumentTypes.count
@@ -2394,20 +2481,16 @@ namespace Skew.Resolving {
 
       if function != null && function.macroKind != null && !_log.hasErrors {
         var host = _options.macros
-        var replacement = host.expand(_log, node, function, _constantFolder, _cache)
-        if replacement != null {
-          host.depth++
-          node.become(replacement)
-          try {
-            _resolveAsParameterizedExpressionWithConversion(node, scope, type.returnType)
-          } catch failure GuardMergingFailure {
-            host.depth--
-            throw failure
+        if host.depth > 0 && function.macroPhase < host.phase {
+          _log.append(_log.newError(node.range, "Macro generated a call to an earlier phase"))
+        } else if function.macroPhase > host.phase || (!_pending.isEmpty && !_ready(node)) {
+          if _isMergingGuards {
+            _log.append(_log.newError(node.range, "Guard requires a build result from a later phase"))
+          } else {
+            _pending.append(BuildCall.new(node.callValue, scope, function, host.depth))
           }
-          host.depth--
-          if function.macroKind == "@macro" {
-            node.flags |= .IS_MACRO_EXPRESSION
-          }
+        } else {
+          _expandCall(node, scope, function)
         }
         return true
       }
