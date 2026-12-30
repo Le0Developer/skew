@@ -23,7 +23,9 @@ def add(s Style, name string, rule string) Style {
   return result as Style
 }
 
-type Style : string {
+type Style = string
+
+type Style {
   @comptime
   def grid Style { return add(self, "grid", "display:grid") }
 
@@ -52,6 +54,10 @@ Non-generic types wrapping `string`, `int`, `double`, or `bool` can declare
 constants. Skew resolves overloads before expansion and preserves the declared
 wrapper type on each result, so getters and methods can be chained. Ordinary
 class instances cannot be passed to build functions.
+
+Declare the base once with `type Style = string` or `type Style : string { ... }`.
+You can add methods in any number of `type Style { ... }` blocks in the same
+namespace, including across files in any input order.
 
 The optional integer in `@comptime(phase)` and `@macro(phase)` sets the earliest
 phase for a call in the target program. The default is zero. Lower phases run

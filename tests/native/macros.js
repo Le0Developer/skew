@@ -189,6 +189,60 @@ try {
     assert.ok(build.outputs.length);
   }
 
+  const splitStyle = [
+    {name: 'style.sk', contents: `
+      namespace ui {
+        type Style = string
+        const style = "" as Style
+      }
+      @export
+      def result string { return ui.style.grid.gridCols(4).text }
+    `},
+    {name: 'grid.sk', contents: `
+      type ui.Style {
+        @comptime
+        def grid Style { return append("grid") }
+        @comptime
+        def gridCols(n int) Style { return append(" cols-" + n.toString) }
+      }
+    `},
+    {name: 'helpers.sk', contents: `
+      namespace ui {
+        type Style {
+          @comptime
+          def append(s string) Style { return ((self as string) + s) as Style }
+          @comptime(1)
+          def text string { return self as string }
+        }
+      }
+    `},
+  ];
+  for (const inputs of [splitStyle, splitStyle.slice().reverse()]) {
+    const build = compile('', {inputs, allowComptime: true});
+    assert.strictEqual(build.log.text, '');
+    const output = {};
+    Function(build.outputs[0].contents).call(output);
+    assert.strictEqual(output.result(), 'grid cols-4');
+    assert.doesNotMatch(build.outputs[0].contents, /gridCols|append/);
+  }
+
+  const partial = compile(`
+    type Scale : int {
+      @comptime
+      def by(n int) Scale { return ((self as int) * n) as Scale }
+    }
+    type Scale {
+      @macro
+      def literal int { return (self as int).toString }
+    }
+    @export
+    def result int { return (2 as Scale).by(3).literal }
+  `, {allowComptime: true});
+  assert.strictEqual(partial.log.text, '');
+  const scale = {};
+  Function(partial.outputs[0].contents).call(scale);
+  assert.strictEqual(scale.result(), 6);
+
   const wrapped = compile(`
     type Label = string
     namespace ui {

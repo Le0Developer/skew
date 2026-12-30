@@ -48,7 +48,7 @@ namespace Skew {
         if object.kind == .OBJECT_NAMESPACE || object.kind == .OBJECT_WRAPPED {
           var start = sources.count
           _collect(log, object, sources, names, aliases)
-          if object.kind == .OBJECT_NAMESPACE && scope.kind == .OBJECT_GLOBAL && sources.count > start && !(object.name in names) {
+          if scope.kind == .OBJECT_GLOBAL && sources.count > start && !(object.name in names) {
             names[object.name] = object.range
             sources.append(Source.new(object.range.nameForMacro, "@export\nnamespace " + object.name + " {}"))
           }
@@ -93,7 +93,7 @@ namespace Skew {
             continue
           }
           function.macroKind = name.asString
-          if scope.kind == .OBJECT_WRAPPED && (scope.parameters != null || scope.extends == null) {
+          if scope.kind == .OBJECT_WRAPPED && scope.parameters != null {
             _error(log, annotation.range, "Build methods require a non-generic wrapped type")
             continue
           }
@@ -118,14 +118,16 @@ namespace Skew {
           }
         }
       }
-      if scope.kind != .OBJECT_WRAPPED || scope.parameters != null || scope.extends == null { return }
-      if methods == "" {
+      if scope.kind != .OBJECT_WRAPPED || scope.parameters != null { return }
+      # Preserve partial declarations. The build compiler merges them with the
+      # single base declaration, which may come from another input file.
+      if methods != "" {
+        var base = scope.extends == null ? "" : " : " + scope.extends.range.toString
+        _source(log, sources, scope, "type " + scope.name + base + " {\n" + methods + "}")
+      } else if scope.extends != null {
         switch scope.extends.range.toString {
           case "bool", "int", "double", "string" { aliases.append(scope) }
         }
-      } else {
-        var prefix = scope.parent.kind == .OBJECT_GLOBAL ? "@export\n" : ""
-        _source(log, sources, scope, prefix + "type " + scope.name + " : " + scope.extends.range.toString + " {\n" + methods + "}")
       }
     }
 
