@@ -77,7 +77,7 @@ namespace Skew.API {
     options.scrambleObjectLayout = dynamic.typeof(args.scrambleObjectLayout) == "undefined" ? obfuscate : !!args.scrambleObjectLayout
     options.encodeIntegers = dynamic.typeof(args.encodeIntegers) == "undefined" ? obfuscate : !!args.encodeIntegers
     options.obfuscateVirtualMethods = dynamic.typeof(args.obfuscateVirtualMethods) == "undefined" ? obfuscate : !!args.obfuscateVirtualMethods
-    options.jsMangle = !!args.jsMangle || release
+    options.jsMangle = !!args.jsMangle || (obfuscate ? dynamic.typeof(args.jsMangle) == "undefined" : release)
     options.jsArrayRecords = !!args.jsArrayRecords
     options.jsMinify = !!args.jsMinify || release
     options.jsSourceMap = !!args.jsSourceMap

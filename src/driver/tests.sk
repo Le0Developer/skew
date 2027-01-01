@@ -53,6 +53,7 @@ namespace Skew.Tests {
     }
 
     def obfuscate CompilerTest {
+      _options.jsMangle = true
       _options.jsObfuscateCalls = true
       _options.jsObfuscateStrings = true
       _options.jsObfuscateExpressions = true

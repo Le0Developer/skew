@@ -1009,6 +1009,7 @@ def publicCall(a int, b int, c int) int { return external(a, b, c) }
   };
 })(this);
 ").js.obfuscate.withOptions(options => {
+  options.jsMangle = false
   options.jsBindImports = false
   options.jsInjectDeadCode = false
   options.jsStatefulValues = false
@@ -1024,6 +1025,7 @@ var callback = (a int, b int) => a + b
   };
 })(this);
 ").js.obfuscate.withOptions(options => {
+  options.jsMangle = false
   options.jsObfuscateExpressions = false
   options.jsInjectDeadCode = false
   options.jsStatefulValues = false
@@ -1068,6 +1070,7 @@ def main { dynamic.result(combine(1, 2, 3)) }
   main();
 })();
 ").js.obfuscate.withOptions(options => {
+  options.jsMangle = false
   options.shuffleArgumentOrder = false
   options.scrambleObjectLayout = false
   options.encodeIntegers = false

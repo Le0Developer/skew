@@ -348,7 +348,7 @@ namespace Skew {
     options.scrambleObjectLayout = parser.boolForOption(.SCRAMBLE_OBJECT_LAYOUT, obfuscateFlag)
     options.encodeIntegers = parser.boolForOption(.ENCODE_INTEGERS, obfuscateFlag)
     options.obfuscateVirtualMethods = parser.boolForOption(.OBFUSCATE_VIRTUAL_METHODS, obfuscateFlag)
-    options.jsMangle = parser.boolForOption(.JS_MANGLE, releaseFlag)
+    options.jsMangle = parser.boolForOption(.JS_MANGLE, obfuscateFlag || releaseFlag)
     options.jsArrayRecords = parser.boolForOption(.JS_ARRAY_RECORDS, false)
     options.jsMinify = parser.boolForOption(.JS_MINIFY, releaseFlag)
     options.jsSourceMap = parser.boolForOption(.JS_SOURCE_MAP, false)

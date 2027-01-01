@@ -70,7 +70,9 @@ for (const release of [false, true]) {
   const code = compile({release, obfuscate: true});
   for (const pattern of Object.values(patterns)) assert(pattern.test(code), code);
   assert(!code.includes('snow'), code);
+  assert.doesNotMatch(code, /\b(step|previous|total)\b/);
 }
+assert.match(compile({obfuscate: true, jsMangle: false}), /function step\(/);
 
 const math = `
   @export
