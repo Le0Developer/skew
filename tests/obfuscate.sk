@@ -1137,18 +1137,25 @@ test("layout mixes plain objects, arrays and numeric object properties", expect 
 
 # Every possible short key must decode zero-valued ciphertext correctly.
 executionTest("
-class EncodedRange { var stored int }
+class EncodedRange {
+  var stored int
+  def read int { return stored }
+}
 @entry
 def main {
   var item = EncodedRange.new(0)
   var total = 0
+  var viaGetter = 0
   for value in 0..256 {
     item.stored = value
     total += item.stored
+    viaGetter += item.read
   }
   dynamic.result(total)
+  dynamic.result(viaGetter)
 }
 ", "
+32640
 32640
 ").encodeIntegers.release
 
