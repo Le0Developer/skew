@@ -400,6 +400,8 @@ var nullWrites = "
 class Counter { var n int = 0 }
 var c Counter = null
 var events = \"\"
+def receiver Counter { events += \"r\"
+return c }
 def rhs int { events += \"v\"
 return 3 }
 @entry
@@ -408,11 +410,13 @@ def main {
   dynamic.result(events)
   try { c.n = rhs } catch e dynamic {}
   dynamic.result(events)
+  try { receiver.n = rhs } catch e dynamic {}
+  dynamic.result(events)
 }
 "
-executionTest(nullWrites, "
-v
-").encodeIntegers
+executionTest(nullWrites, "v\nvrv").encodeIntegers
+executionTest(nullWrites, "v\nvrv").splitObjects
+executionTest(nullWrites, "v\nvrv").scrambleObjectLayout.release
 
 # Early constructor reads preserve absent integer values.
 var earlyIntegers = "

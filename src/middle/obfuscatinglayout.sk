@@ -7,6 +7,7 @@ namespace Skew.Obfuscating.Layout {
     const _slots IntMap<VariableSymbol> = {}
     const _owners IntMap<ObjectSymbol> = {}
     const _earlyConstruction IntMap<bool> = {}
+    const _temporaries List<VariableSymbol> = []
     var _nextShape = 0
 
     def run {
@@ -23,6 +24,7 @@ namespace Skew.Obfuscating.Layout {
       }
       for object in _objects { _split(object) }
       _visitObject(_context.global)
+      _context.global.variables.insert(0, _temporaries)
     }
 
     def _collect(object ObjectSymbol) {
@@ -227,15 +229,16 @@ namespace Skew.Obfuscating.Layout {
     def _visitObject(object ObjectSymbol) {
       for child in object.objects { _visitObject(child) }
       for function in object.functions {
-        if function.block != null { _visit(function.block) }
+        if function.block != null { _visit(function.block, function) }
       }
       for variable in object.variables {
-        if variable.value != null { _visit(variable.value) }
+        if variable.value != null { _visit(variable.value, null) }
       }
     }
 
-    def _visit(node Node) {
-      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child) }
+    def _visit(node Node, enclosing FunctionSymbol) {
+      if node.kind == .LAMBDA { enclosing = node.symbol.asFunctionSymbol }
+      for child = node.firstChild; child != null; child = child.nextSibling { _visit(child, enclosing) }
       if node.kind != .DOT || node.symbol == null { return }
       var slot = _slots.get(node.symbol.id, null)
       if slot == null { return }
@@ -247,6 +250,32 @@ namespace Skew.Obfuscating.Layout {
       }
       var access = Node.createMemberReference(receiver, slot)
       if type != null { access.resolvedType = _context.cache.substitute(slot.resolvedType, type.environment) }
+      # For a plain write the extra slot lookup must not throw before the RHS.
+      # Compound writes already read the field before evaluating the RHS.
+      if node.isAssignTarget && node.parent.kind == .ASSIGN &&
+          (_context.options.target is JavaScriptTarget || _context.options.target is TypeScriptTarget) &&
+          !(enclosing != null && receiver.symbol != null && receiver.symbol == enclosing.this) {
+        var test Node = null
+        if receiver.kind == .NAME && receiver.symbol != null && !receiver.symbol.isImportedOrExported {
+          test = receiver.clone
+        } else {
+          var temp VariableSymbol
+          if enclosing == null {
+            temp = VariableSymbol.new(.VARIABLE_GLOBAL, _inventory.fresh(false))
+            temp.scope = _context.global.scope
+            temp.parent = _context.global
+            _temporaries.append(temp)
+          } else {
+            temp = VariableSymbol.new(.VARIABLE_LOCAL, _inventory.local(enclosing.scope))
+            temp.scope = enclosing.scope
+            enclosing.block.prependChild(Node.createVariables.appendChild(Node.createVariable(temp)))
+          }
+          temp.initializeWithType(receiver.resolvedType)
+          receiver.replaceWith(Node.createSymbolReference(temp))
+          test = Node.createBinary(.ASSIGN, Node.createSymbolReference(temp), receiver).withType(temp.resolvedType)
+        }
+        access = Node.createBinary(.LOGICAL_AND, test, access).withType(access.resolvedType)
+      }
       node.appendChild(access)
       node.content = StringContent.new(node.symbol.name)
     }
