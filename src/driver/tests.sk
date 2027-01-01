@@ -53,6 +53,14 @@ namespace Skew.Tests {
     }
 
     def obfuscate CompilerTest {
+      _options.jsObfuscateCalls = true
+      _options.jsObfuscateStrings = true
+      _options.jsObfuscateExpressions = true
+      _options.jsFlattenControlFlow = true
+      _options.jsBindImports = true
+      _options.jsInjectDeadCode = true
+      _options.jsStatefulValues = true
+      _options.jsIntegrityTags = true
       _options.encodeEnumValues = true
       _options.splitObjects = true
       _options.encodeBooleans = true

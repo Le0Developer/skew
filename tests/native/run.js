@@ -16,7 +16,7 @@ function compile(source, flags = []) {
   return fs.readFileSync(output, 'utf8');
 }
 try {
-  for (const flags of [[], ['--release']]) {
+  for (const flags of [[], ['--release'], ['--obfuscate'], ['--release', '--obfuscate']]) {
     const code = compile(fs.readFileSync(path.join(__dirname, 'classes.sk'), 'utf8'), flags);
     let last;
     class NativeBase {
@@ -53,7 +53,7 @@ try {
     assert(new context.Legacy() instanceof context.LegacyBase);
     assert(!/Reflect\.construct/.test(code));
   }
-  for (const flags of [[], ['--release']]) {
+  for (const flags of [[], ['--release'], ['--obfuscate'], ['--release', '--obfuscate']]) {
     const code = compile(fs.readFileSync(path.join(__dirname, 'overloads.sk'), 'utf8'), flags);
     const context = {EventTarget};
     vm.runInNewContext(code, context);

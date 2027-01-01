@@ -1004,7 +1004,12 @@ def publicCall(a int, b int, c int) int { return external(a, b, c) }
     return external(a, b, c);
   };
 })(this);
-").js.obfuscate
+").js.obfuscate.withOptions(options => {
+  options.jsBindImports = false
+  options.jsInjectDeadCode = false
+  options.jsStatefulValues = false
+  options.jsIntegrityTags = false
+})
 test("
 @export
 var callback = (a int, b int) => a + b
@@ -1014,7 +1019,12 @@ var callback = (a int, b int) => a + b
     return a + b | 0;
   };
 })(this);
-").js.obfuscate
+").js.obfuscate.withOptions(options => {
+  options.jsObfuscateExpressions = false
+  options.jsInjectDeadCode = false
+  options.jsStatefulValues = false
+  options.jsIntegrityTags = false
+})
 test("
 class Item { var value int }
 @entry
@@ -1062,6 +1072,14 @@ def main { dynamic.result(combine(1, 2, 3)) }
   options.splitObjects = false
   options.encodeBooleans = false
   options.obfuscateReturnValues = false
+  options.jsObfuscateCalls = false
+  options.jsObfuscateStrings = false
+  options.jsObfuscateExpressions = false
+  options.jsFlattenControlFlow = false
+  options.jsBindImports = false
+  options.jsInjectDeadCode = false
+  options.jsStatefulValues = false
+  options.jsIntegrityTags = false
 })
 
 # Storage shapes are ordinary objects or arrays with direct field accesses.

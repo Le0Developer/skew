@@ -1,0 +1,385 @@
+namespace Skew {
+  # Allocate names after JS lowering and renaming, including locals that might
+  # otherwise shadow a closure helper. All state belongs to this emission.
+  class JavaScriptObfuscation {
+    const expressions bool
+    const calls bool
+    const strings bool
+    const flatten bool
+    const bindImports bool
+    const deadCode bool
+    const stateful bool
+    const integrity bool
+    const protectedTypes IntMap<bool> = {}
+    const reassigned IntMap<bool> = {}
+    const merged IntMap<int> = {}
+    const imports IntMap<int> = {}
+    const bindings List<string> = []
+    var inGroup = false
+    var prefix = "$"
+    def multiplex string { return prefix + "m" }
+    def state string { return prefix + "s" }
+    def constants string { return prefix + "c" }
+    def decoder string { return prefix + "d" }
+    def dispatch string { return prefix + "f" }
+    def table string { return prefix + "t" }
+    def pool string { return prefix + "p" }
+    def chars string { return prefix + "u" }
+    def iterator string { return prefix + "i" }
+    def cursor string { return prefix + "j" }
+    def clock string { return prefix + "now" }
+    def bound string { return prefix + "b" }
+    def usesConstants bool { return expressions || stateful }
+    const _arithmetic StringMap<string> = {}
+    var _usedIterator = false
+    var _key = 0
+    const _indices IntMap<int> = {}
+    const _functions List<string> = []
+    const _strings StringMap<string> = {}
+    const _units List<string> = []
+
+    def new(options CompilerOptions) {
+      expressions = options.obfuscate || options.jsObfuscateExpressions
+      calls = options.obfuscate || options.jsObfuscateCalls
+      strings = options.obfuscate || options.jsObfuscateStrings
+      flatten = options.obfuscate || options.jsFlattenControlFlow
+      bindImports = options.obfuscate || options.jsBindImports
+      deadCode = options.obfuscate || options.jsInjectDeadCode
+      stateful = options.obfuscate || options.jsStatefulValues
+      integrity = options.obfuscate || options.jsIntegrityTags
+    }
+
+    def prepare(global ObjectSymbol) {
+      if expressions || calls || strings || flatten || bindImports || deadCode || stateful || integrity {
+        _key = Math.randomInRange(1, 32768)
+        for name in Obfuscating.NameInventory.new(global).names.keys {
+          while name.startsWith(prefix) { prefix += "$" }
+        }
+      }
+    }
+
+    # Construct this outside the program closure so user symbols cannot
+    # shadow the built-ins. A copied symbol descriptor alone is insufficient:
+    # the receiver must be the same object registered at allocation.
+    def guard string { return prefix + "g" }
+
+    def guardFactory string {
+      return "(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,seen=new WeakSet(),define=Object.defineProperty;" +
+        "return function(v,init){var id=m.get(v);" +
+        "if(init&&id===void 0){id=++n;define(v,k,{value:id});m.set(v,id)}" +
+        "if(id===void 0||v[k]!==id)bad=true;" +
+        "if(bad&&!seen.has(v)){seen.add(v);var keys=Object.keys(v),count=0;" +
+        "for(var i=0;i<keys.length&&count<3;i++){var d=Object.getOwnPropertyDescriptor(v,keys[i]);" +
+        "if(d&&d.writable&&typeof d.value==='number'&&isFinite(d.value)){" +
+        "define(v,keys[i],{value:d.value===0?1:-d.value});count++}}}return v}})()"
+    }
+
+    def checked(value string) string { return integrity ? guard + "(" + value + ")" : value }
+    def tagged(value string) string { return integrity ? guard + "(" + value + ",1)" : value }
+
+    def stableLiteral(symbol Symbol) bool {
+      if symbol == null || symbol.kind != .VARIABLE_LOCAL && symbol.kind != .VARIABLE_GLOBAL ||
+          symbol.isImportedOrExported || symbol.id in reassigned { return false }
+      var value = symbol.asVariableSymbol.value
+      return value != null && (value.kind == .INITIALIZER_LIST || value.kind == .INITIALIZER_MAP)
+    }
+
+    # Use helper arguments so calls, getters and increments are never repeated.
+    # All identities below are over signed 32-bit integers.
+    def arithmetic(kind NodeKind) string {
+      var body string
+      switch kind {
+        case .ADD { body = "((x^y)+2*(x&y))|0" }
+        case .SUBTRACT { body = "((x^y)-2*(~x&y))|0" }
+        case .BITWISE_XOR { body = "((x|y)-(x&y))|0" }
+        case .BITWISE_OR { body = "(x+y-(x&y))|0" }
+        case .BITWISE_AND { body = "(x+y-(x|y))|0" }
+        default { return null }
+      }
+      var name = prefix + "a" + (kind as int).toString
+      # A field read during base construction can still be undefined.
+      # For arithmetic preserve JS addition/subtraction before coercion.
+      var setup = "x|=0;y|=0;"
+      if kind == .ADD || kind == .SUBTRACT {
+        setup = "if(typeof x!='number'||typeof y!='number'||x!==(x|0)||y!==(y|0))return x" +
+          (kind == .ADD ? "+" : "-") + "y;"
+      }
+      _arithmetic[name] = "function " + name + "(x,y){" + setup + "return " + body + "}"
+      return name
+    }
+
+    # Flipping bit zero adds or subtracts one from y. Compensate with
+    # one x after imul, retaining the low 32 bits for large products.
+    def multiply string {
+      var name = prefix + "mul"
+      _arithmetic[name] = "function " + name + "(f,x,y){x|=0;y|=0;return (f(x,y^1)+((y&1)?x:-x))|0}"
+      return name
+    }
+
+    def helpers string {
+      var text = "".join(_arithmetic.values)
+      if _usedIterator {
+        # Capture a fresh cursor per batch. If a long pause expires it, keep
+        # the original batch so program results never depend on wall time.
+        text += "function " + iterator + "(a){var i=0,d=" + clock + "()+1000;" +
+          "return function(){if(" + clock + "()>d)i=a.length;return i<a.length?a[i++]:null}}"
+        text += "function " + iterator + "v(a,b){return b[b.length-1]===null?a:b}"
+      }
+      return text + decoderSource
+    }
+
+    # All batches contain non-null values. A null final read indicates
+    # expiration, so the caller can discard the incomplete sequence.
+    def batch(name string, values List<string>) string {
+      var array = "[" + ",".join(values) + "]"
+      if !stateful { return name + "=" + tagged(array) }
+      var assign = name + "=" + array
+      _usedIterator = true
+      var reads List<string> = []
+      for value in values { reads.append(cursor + "()") }
+      return cursor + "=" + iterator + "(" + assign + ")," + name + "=" +
+        tagged(iterator + "v(" + name + ",[" + ",".join(reads) + "])")
+    }
+
+    def declaration(name string) string {
+      return "var " + name + (stateful ? "," + cursor : "") + ";"
+    }
+
+    def decoyGuard string {
+      var x = Math.randomInRange(1, 32768)
+      var temp = prefix + "z"
+      return "var " + temp + "=" + x.toString + ";if((" + temp + "*(" + temp + "+1))&1){"
+    }
+
+    def decoyFallback string {
+      var temp = prefix + "z"
+      var y = Math.randomInRange(1, 32768)
+      return temp + "=((" + temp + "^" + y.toString + ")*33)|0;"
+    }
+
+    def register(function FunctionSymbol, name string) {
+      _indices[function.id] = _functions.count
+      _functions.append(name)
+    }
+
+    def selector(value Node) int {
+      if value.kind != .NAME || value.symbol == null { return -1 }
+      var index = _indices.get(value.symbol.forwarded.id, -1)
+      return index < 0 ? -1 : (index ^ _key)
+    }
+
+    def prelude string {
+      var text = ""
+      if !bindings.isEmpty { text += declaration(bound) + batch(bound, bindings) + ";" }
+      if !_functions.isEmpty {
+        text += declaration(table) + batch(table, _functions) + ";"
+        text += "function \(dispatch)(s,a){var t=" + checked(table) +
+          ",f=t[(s^\(_key))%t.length];return f.apply(void 0,a)}"
+      }
+      return text
+    }
+
+    # The declaration is hoisted so even global initializers can decode.
+    def decoderSource string {
+      if _units.isEmpty { return "" }
+      return "var \(pool),\(chars);function \(decoder)(i,n,k){" +
+        "\(chars)=\(chars)||''.constructor.fromCharCode.bind(''.constructor);" +
+        "var a=" + checked(pool + "||(" + pool + "=" + tagged("[" + ",".join(_units) + "]") + ")") +
+        ",s='',u;while(n--){k=(25173*k+13849)&65535;u=a[i++]^k;s+=\(chars)(u);k+=u}return s}"
+    }
+
+    def stringExpression(value string) string {
+      if value in _strings { return _strings[value] }
+      var start = _units.count
+      var seed = (Math.random * 65536) as int
+      var key = seed
+      for code in Unicode.STRING_ENCODING == .UTF16 ? value.codeUnits : value.codePoints {
+        var point = code
+        if point > 65535 {
+          point -= 65536
+          key = _encodeUnit(key, 55296 + (point >> 10))
+          point = 56320 + (point & 1023)
+        }
+        key = _encodeUnit(key, point)
+      }
+      var result = "(\(decoder)(\(start),\(_units.count - start),\(seed)))"
+      _strings[value] = result
+      return result
+    }
+
+    def _encodeUnit(key int, unit int) int {
+      key = (25173 * key + 13849) & 65535
+      _units.append((unit ^ key).toString)
+      return (key + unit) & 65535
+    }
+
+  }
+
+  # A lambda owns its own array, even when the enclosing function uses
+  # some of the same literals. No per-call state is shared across scopes.
+  class JavaScriptConstants {
+    const _options JavaScriptObfuscation
+    const _integers IntMap<string> = {}
+    const _literals StringMap<string> = {}
+
+    def setup(block Node) string {
+      var values List<string> = []
+      _collect(block, values)
+      return values.isEmpty ? "" : _options.batch(_options.constants, values)
+    }
+
+    def literal(node Node) string {
+      if node.isInt { return _integers.get(node.asInt, null) }
+      if node.isString { return _literals.get(node.asString, null) }
+      return null
+    }
+
+    def _collect(node Node, values List<string>) {
+      if node.kind == .LAMBDA { return }
+      var constants = _options.checked(_options.constants)
+      if node.parent != null && node.parent.kind == .PAIR && node.parent.firstValue == node { return }
+      if node.isString && !(node.asString in _literals) {
+        var value = node.asString
+        _literals[value] = "(\(constants)[\(values.count)])"
+        values.append(_options.strings && value != "" ? _options.stringExpression(value) : quoteString(value, .SHORTEST, .OCTAL_WORKAROUND))
+      }
+      if node.isInt && !(node.asInt in _integers) {
+        var a = "\(constants)[\(values.count)]"
+        if _options.expressions {
+          var mask = Math.randomInRange(1, 65536)
+          if node.asInt < 0 { mask = -mask }
+          values.append((node.asInt - mask).toString)
+          var b = "\(constants)[\(values.count)]"
+          values.append(mask.toString)
+          _integers[node.asInt] = "(((\(a)^\(b))+2*(\(a)&\(b)))|0)"
+        } else {
+          values.append(node.asInt.toString)
+          _integers[node.asInt] = "(\(a))"
+        }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _collect(child, values) }
+    }
+  }
+
+  # Re-emit a short run of existing statements without moving the live AST.
+  # Stay within one function and avoid catch bindings, loop jumps and super.
+  class JavaScriptDecoy {
+    const _branches List<List<Node>> = []
+    const _other List<List<Node>> = []
+
+    def choose(block Node) List<Node> {
+      _scan(block, false)
+      var runs = _branches.isEmpty ? _other : _branches
+      return runs.isEmpty ? null : runs[Math.randomInRange(0, runs.count)]
+    }
+
+    def _size(node Node) int {
+      if node.kind == .LAMBDA || node.kind == .SUPER { return 65 }
+      var size = 1
+      for child = node.firstChild; child != null && size <= 64; child = child.nextSibling {
+        size += _size(child)
+      }
+      return size
+    }
+
+    def _scan(block Node, branch bool) {
+      if block == null { return }
+      var run List<Node> = null
+      var remaining = 0
+      for child = block.firstChild; child != null; child = child.nextSibling {
+        if child.kind == .EXPRESSION || child.kind == .VARIABLES || child.kind == .THROW ||
+            child.kind == .RETURN && child.returnValue != null {
+          var size = _size(child)
+          if size > 64 {
+            run = null
+            continue
+          }
+          if run == null || run.count == 4 || size > remaining {
+            run = []
+            if branch { _branches.append(run) }
+            else { _other.append(run) }
+            remaining = 64
+          }
+          run.append(child)
+          remaining -= size
+          continue
+        }
+        run = null
+        switch child.kind {
+          case .IF {
+            _scan(child.ifTrue, true)
+            _scan(child.ifFalse, true)
+          }
+          case .SWITCH {
+            for item = child.switchValue.nextSibling; item != null; item = item.nextSibling {
+              _scan(item.caseBlock, true)
+            }
+          }
+          case .WHILE { _scan(child.whileBlock, branch) }
+          case .FOR { _scan(child.forBlock, branch) }
+          case .FOREACH { _scan(child.foreachBlock, branch) }
+        }
+      }
+    }
+  }
+
+  class JavaScriptFlowStep {
+    const node Node
+    var next int
+    const alternate int
+  }
+
+  # Build backwards from each continuation. Zero means normal function exit.
+  class JavaScriptFlow {
+    const steps List<JavaScriptFlowStep> = []
+
+    def _add(node Node, next int, alternate int) int {
+      steps.append(JavaScriptFlowStep.new(node, next, alternate))
+      return steps.count
+    }
+
+    # Jumps inside protected regions or a switch must retain their native
+    # targets. Leave the enclosing loop intact in those cases.
+    def _structured(node Node) bool {
+      if node.kind == .TRY || node.kind == .SWITCH { return true }
+      if node.kind.isLoop || node.kind == .LAMBDA { return false }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _structured(child) { return true }
+      }
+      return false
+    }
+
+    def build(block Node, next int, exit int, update int) int {
+      if block == null { return next }
+      for child = block.lastChild; child != null; child = child.previousSibling {
+        switch child.kind {
+          case .IF {
+            var yes = build(child.ifTrue, next, exit, update)
+            var no = build(child.ifFalse, next, exit, update)
+            next = _add(child.ifTest, yes, no)
+          }
+          case .WHILE, .FOR {
+            var isFor = child.kind == .FOR
+            var body = isFor ? child.forBlock : child.whileBlock
+            if _structured(body) {
+              next = _add(child, next, -1)
+              continue
+            }
+            var test = isFor ? child.forTest : child.whileTest
+            var header = _add(test, 0, next)
+            var back = header
+            if isFor && !child.forUpdate.isEmptySequence { back = _add(child.forUpdate, header, -1) }
+            var start = build(body, back, next, back)
+            steps[header - 1].next = start
+            next = header
+            if isFor && !child.forSetup.isEmptySequence { next = _add(child.forSetup, next, -1) }
+          }
+          case .BREAK { next = exit }
+          case .CONTINUE { next = update }
+          default { next = _add(child, next, -1) }
+        }
+      }
+      return next
+    }
+  }
+}

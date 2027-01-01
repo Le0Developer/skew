@@ -53,6 +53,14 @@ declare module "skew" {
     splitObjects?: boolean
     encodeBooleans?: boolean
     obfuscateReturnValues?: boolean
+    jsObfuscateExpressions?: boolean
+    jsObfuscateCalls?: boolean
+    jsObfuscateStrings?: boolean
+    jsFlattenControlFlow?: boolean
+    jsBindImports?: boolean
+    jsInjectDeadCode?: boolean
+    jsStatefulValues?: boolean
+    jsIntegrityTags?: boolean
     shuffleEnumOrder?: boolean
     shuffleArgumentOrder?: boolean
     scrambleObjectLayout?: boolean

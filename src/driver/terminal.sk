@@ -21,6 +21,14 @@ namespace Skew {
     SPLIT_OBJECTS
     ENCODE_BOOLEANS
     OBFUSCATE_RETURN_VALUES
+    JS_OBFUSCATE_EXPRESSIONS
+    JS_OBFUSCATE_CALLS
+    JS_OBFUSCATE_STRINGS
+    JS_FLATTEN_CONTROL_FLOW
+    JS_BIND_IMPORTS
+    JS_INJECT_DEAD_CODE
+    JS_STATEFUL_VALUES
+    JS_INTEGRITY_TAGS
     SHUFFLE_ENUM_ORDER
     SHUFFLE_ARGUMENT_ORDER
     SCRAMBLE_OBJECT_LAYOUT
@@ -269,6 +277,14 @@ namespace Skew {
     parser.define(.BOOL, .SPLIT_OBJECTS, "--split-objects", "Partition internal object fields into randomized eager storage records.")
     parser.define(.BOOL, .ENCODE_BOOLEANS, "--encode-booleans", "Encode internal boolean fields as randomized integer pairs.")
     parser.define(.BOOL, .OBFUSCATE_RETURN_VALUES, "--obfuscate-return-values", "Return internal function results through randomized tuple slots.")
+    parser.define(.BOOL, .JS_OBFUSCATE_EXPRESSIONS, "--js-obfuscate-expressions", "Rewrite integer arithmetic, local constants, and branches in JavaScript.")
+    parser.define(.BOOL, .JS_OBFUSCATE_CALLS, "--js-obfuscate-calls", "Multiplex private JavaScript functions and dispatch calls through a table.")
+    parser.define(.BOOL, .JS_OBFUSCATE_STRINGS, "--js-obfuscate-strings", "Encode JavaScript string literals in a shared pool.")
+    parser.define(.BOOL, .JS_FLATTEN_CONTROL_FLOW, "--js-flatten-control-flow", "Shuffle JavaScript statements using a state machine.")
+    parser.define(.BOOL, .JS_BIND_IMPORTS, "--js-bind-imports", "Bind imported JavaScript functions during initialization.")
+    parser.define(.BOOL, .JS_INJECT_DEAD_CODE, "--js-inject-dead-code", "Insert unreachable JavaScript branches.")
+    parser.define(.BOOL, .JS_STATEFUL_VALUES, "--js-stateful-values", "Read JavaScript constants through per-invocation iterators.")
+    parser.define(.BOOL, .JS_INTEGRITY_TAGS, "--js-integrity-tags", "Check private JavaScript objects and arrays using symbol tags.")
     parser.define(.BOOL, .SHUFFLE_ENUM_ORDER, "--shuffle-enum-order", "Randomize internal enum declaration order while preserving numeric values.")
     parser.define(.BOOL, .SHUFFLE_ARGUMENT_ORDER, "--shuffle-argument-order", "Randomize internal function argument order, excluding arrow functions.")
     parser.define(.BOOL, .SCRAMBLE_OBJECT_LAYOUT, "--scramble-object-layout", "Redistribute internal fields into typed storage objects with short reusable property names.")
@@ -319,6 +335,14 @@ namespace Skew {
     options.splitObjects = parser.boolForOption(.SPLIT_OBJECTS, obfuscateFlag)
     options.encodeBooleans = parser.boolForOption(.ENCODE_BOOLEANS, obfuscateFlag)
     options.obfuscateReturnValues = parser.boolForOption(.OBFUSCATE_RETURN_VALUES, obfuscateFlag)
+    options.jsObfuscateExpressions = parser.boolForOption(.JS_OBFUSCATE_EXPRESSIONS, obfuscateFlag)
+    options.jsObfuscateCalls = parser.boolForOption(.JS_OBFUSCATE_CALLS, obfuscateFlag)
+    options.jsObfuscateStrings = parser.boolForOption(.JS_OBFUSCATE_STRINGS, obfuscateFlag)
+    options.jsFlattenControlFlow = parser.boolForOption(.JS_FLATTEN_CONTROL_FLOW, obfuscateFlag)
+    options.jsBindImports = parser.boolForOption(.JS_BIND_IMPORTS, obfuscateFlag)
+    options.jsInjectDeadCode = parser.boolForOption(.JS_INJECT_DEAD_CODE, obfuscateFlag)
+    options.jsStatefulValues = parser.boolForOption(.JS_STATEFUL_VALUES, obfuscateFlag)
+    options.jsIntegrityTags = parser.boolForOption(.JS_INTEGRITY_TAGS, obfuscateFlag)
     options.shuffleEnumOrder = parser.boolForOption(.SHUFFLE_ENUM_ORDER, obfuscateFlag)
     options.shuffleArgumentOrder = parser.boolForOption(.SHUFFLE_ARGUMENT_ORDER, obfuscateFlag)
     options.scrambleObjectLayout = parser.boolForOption(.SCRAMBLE_OBJECT_LAYOUT, obfuscateFlag)

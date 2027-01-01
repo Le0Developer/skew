@@ -53,6 +53,14 @@ namespace Skew {
     var splitObjects = false
     var encodeBooleans = false
     var obfuscateReturnValues = false
+    var jsObfuscateExpressions = false
+    var jsObfuscateCalls = false
+    var jsObfuscateStrings = false
+    var jsFlattenControlFlow = false
+    var jsBindImports = false
+    var jsInjectDeadCode = false
+    var jsStatefulValues = false
+    var jsIntegrityTags = false
     var shuffleEnumOrder = false
     var shuffleArgumentOrder = false
     var scrambleObjectLayout = false

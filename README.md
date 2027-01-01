@@ -116,21 +116,49 @@ JavaScript and TypeScript use `Uint8Array`, as does the WebAssembly target
 through its JavaScript host. C# uses `byte[]` and C++ uses `Skew::Bytes`
 backed by `std::vector<unsigned char>`.
 
-Use `--obfuscate` to enable all obfuscation passes, or select individual passes:
+Use `--obfuscate` or `obfuscate: true` to enable all applicable passes. You can
+also enable individual passes. Options beginning with `--js-` apply only to
+JavaScript output.
 
-- `--encode-enum-values`: permute internal enum values within 0–255 (a larger power-of-two range for enums with more than 256 cases), translating ordinal casts, comparisons, and indexing; enums exposed through public or dynamic boundaries retain their values.
-- `--split-objects`: distribute internal fields among two to four eager storage records, preserving object identity and aliases.
-- `--encode-booleans`: store internal booleans as randomized integer pairs, with inline reads and writes.
-- `--obfuscate-return-values`: return eligible internal results among distinct decoys drawn from local values, modified integers, and private counters, and rewrite callers; JavaScript/TypeScript decoy slots may mix types; occasionally update counters using available integer locals, with at most one update site per function; escaped functions and public signatures retain their conventions. This adds an array allocation per transformed return.
-- `--shuffle-enum-order`: shuffle internal enum declarations while preserving numeric values; flags and imported/exported enums stay fixed.
-- `--shuffle-argument-order`: shuffle internal function parameters and update callers; arrow signatures stay fixed.
-- `--scramble-object-layout`: split internal fields into eagerly initialized objects or arrays, with short reused properties and numeric indexes.
-- `--encode-integers`: encode internal integer fields using inline operations and 8-bit XOR keys (1–255).
-- `--obfuscate-virtual-methods`: add dummy arguments and inline integer-return encoding consistently across internal override/interface families.
+An explicit `false` overrides the global setting regardless of argument order.
+For example, `--obfuscate --js-bind-imports=false` is equivalent to
+`{ obfuscate: true, jsBindImports: false }`. Obfuscation uses fresh randomness
+and works independently of `--release`.
 
-An explicit individual `=false` overrides `--obfuscate`, independent of argument order. Imported/exported interfaces remain stable. Obfuscation uses fresh randomness and is independent of `--release`.
+| CLI option | JavaScript API option | Effect |
+| --- | --- | --- |
+| `--encode-enum-values` | `encodeEnumValues` | Permutes internal enum values within 0–255 or a larger power-of-two range for more than 256 cases. Adjusts ordinal casts, comparisons, and indexing. Enums exposed through public or dynamic interfaces keep their values. |
+| `--shuffle-enum-order` | `shuffleEnumOrder` | Shuffles internal enum declarations while preserving numeric values. Flags and imported or exported enums stay fixed. |
+| `--split-objects` | `splitObjects` | Distributes internal fields across two to four eagerly initialized records while preserving object identity and aliases. |
+| `--scramble-object-layout` | `scrambleObjectLayout` | Splits internal fields across eagerly initialized objects or arrays with short reused property names and numeric indexes. |
+| `--encode-booleans` | `encodeBooleans` | Stores internal booleans as randomized integer pairs and inlines reads and writes. |
+| `--encode-integers` | `encodeIntegers` | Encodes internal integer fields with inline operations and 8-bit XOR keys from 1 to 255. |
+| `--shuffle-argument-order` | `shuffleArgumentOrder` | Reorders internal function parameters and updates callers. Arrow signatures stay fixed. |
+| `--obfuscate-virtual-methods` | `obfuscateVirtualMethods` | Adds dummy arguments and encodes integer returns consistently across related overrides and interface implementations. |
+| `--obfuscate-return-values` | `obfuscateReturnValues` | Hides eligible results among decoys drawn from locals, modified integers, and private counters. Updates callers while preserving public signatures and functions used as values. JavaScript and TypeScript allocate a new array per transformed return and can mix decoy types. |
+| `--js-obfuscate-expressions` | `jsObfuscateExpressions` | Rewrites eligible 32-bit additions, subtractions, multiplications, AND, OR, and XOR with mixed Boolean arithmetic. Combines expressions and branches and indexes repeated integers and strings through function-local arrays initialized inline where possible. |
+| `--js-obfuscate-calls` | `jsObfuscateCalls` | Dispatches direct private global calls through a computed table. Groups eligible functions of different arities into shared bodies selected by a numeric argument. Adapters keep references and callbacks callable. |
+| `--js-obfuscate-strings` | `jsObfuscateStrings` | Decodes nonempty string expressions from a shared seeded XOR pool. Object keys, identifiers, and comments can remain visible. Anyone with the output can recover the strings. |
+| `--js-flatten-control-flow` | `jsFlattenControlFlow` | Shuffles states for statements, branches, and nested `for` and `while` loops. Preserves native exception handlers, switches, and loops whose jumps depend on those constructs. |
+| `--js-bind-imports` | `jsBindImports` | Captures imported functions and concrete prototype methods at startup. Namespace functions retain their receiver and instance methods receive the caller's object. Constructors retain native construction. |
+| `--js-inject-dead-code` | `jsInjectDeadCode` | Copies up to four statements from the same function into an unreachable branch or shuffled dispatcher case, preferring existing branch bodies. Uses a small synthetic decoy when no suitable statements exist. |
+| `--js-stateful-values` | `jsStatefulValues` | Reads local constants and enabled function and import tables through fresh sequential iterators. Reads after exhaustion or a one-second deadline return null. An expired sequence falls back to the original values. |
+| `--js-integrity-tags` | `jsIntegrityTags` | Marks eligible private instances, storage records, stable literal arrays and objects, and generated lookup tables with non-enumerable numeric symbol properties. |
 
-The JavaScript API exposes `obfuscate`, `shuffleEnumOrder`, `shuffleArgumentOrder`, `scrambleObjectLayout`, `encodeIntegers`, `obfuscateVirtualMethods`, `encodeEnumValues`, `splitObjects`, `encodeBooleans`, and `obfuscateReturnValues` boolean options. Explicit individual `false` values override `obfuscate: true`.
+Return obfuscation can update private counters using integer locals at a single
+site per function. A loop can execute that update more than once.
+
+Integrity checks require JavaScript `Symbol`, `WeakMap`, and `WeakSet`. A failed identity check latches a failure state, including when a clone copied
+the symbol descriptor. Subsequent guarded objects have up to three writable numeric
+properties changed once per object. This can corrupt results and later cause ordinary
+application errors. Ordinary field and element updates remain valid. The check
+does not authenticate contents or distinguish two already registered objects.
+Foreign inputs and public class instances are excluded. Use
+`--obfuscate --js-integrity-tags=false` to opt out.
+
+With import binding enabled, referenced imports must exist when the output loads.
+Later replacements and instance overrides of captured methods do not affect those calls.
+These passes can increase output size, allocations, and execution time.
 
 Imported JavaScript classes whose constructors require native construction can use
 `@jsclass`:

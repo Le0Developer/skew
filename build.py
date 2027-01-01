@@ -279,6 +279,7 @@ def test_js():
   run_js('tests/native/array-records.js', ['out/skewc.js'])
   run_js('tests/native/bytes.js', ['out/skewc.js'])
   skewc_js('skewc.js', 'out/skew-api.js', build='API')
+  run_js('tests/native/js-obfuscation.js', ['out/skew-api.js'])
   run_js('tests/native/macros.js', ['out/skewc.js', 'out/skew-api.js'])
   run_js('tests/native/inlining.js', ['out/skewc.js'])
 
