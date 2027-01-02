@@ -136,29 +136,108 @@ and works independently of `--release`.
 | `--shuffle-argument-order` | `shuffleArgumentOrder` | Reorders internal function parameters and updates callers. Arrow signatures stay fixed. |
 | `--obfuscate-virtual-methods` | `obfuscateVirtualMethods` | Adds dummy arguments and encodes integer returns consistently across related overrides and interface implementations. |
 | `--obfuscate-return-values` | `obfuscateReturnValues` | Hides eligible results among decoys drawn from locals, modified integers, and private counters. Updates callers while preserving public signatures and functions used as values. JavaScript and TypeScript allocate a new array per transformed return and can mix decoy types. |
-| `--js-obfuscate-expressions` | `jsObfuscateExpressions` | Rewrites eligible 32-bit additions, subtractions, multiplications, AND, OR, and XOR with mixed Boolean arithmetic. Combines expressions and branches and indexes repeated integers and strings through function-local arrays initialized inline where possible. |
-| `--js-obfuscate-calls` | `jsObfuscateCalls` | Dispatches direct private global calls through a computed table. Groups eligible functions of different arities into shared bodies selected by a numeric argument. Adapters keep references and callbacks callable. |
-| `--js-obfuscate-strings` | `jsObfuscateStrings` | Decodes nonempty string expressions from a shared seeded XOR pool. Object keys, identifiers, and comments can remain visible. Anyone with the output can recover the strings. |
-| `--js-flatten-control-flow` | `jsFlattenControlFlow` | Shuffles states for statements, branches, and nested `for` and `while` loops. Preserves native exception handlers, switches, and loops whose jumps depend on those constructs. |
-| `--js-bind-imports` | `jsBindImports` | Captures imported functions and concrete prototype methods at startup. Namespace functions retain their receiver and instance methods receive the caller's object. Constructors retain native construction. |
-| `--js-inject-dead-code` | `jsInjectDeadCode` | Copies up to four statements from the same function into an unreachable branch or shuffled dispatcher case, preferring existing branch bodies. Uses a small synthetic decoy when no suitable statements exist. |
-| `--js-stateful-values` | `jsStatefulValues` | Reads local constants and enabled function and import tables through fresh sequential iterators. Reads after exhaustion or a one-second deadline return null. An expired sequence falls back to the original values. |
+| `--js-obfuscate-expressions` | `jsObfuscateExpressions` | Rewrites eligible 32-bit additions, subtractions, multiplications, AND, OR, and XOR with mixed Boolean arithmetic. Addition, subtraction, AND, OR, and XOR choose among nine combinations of arithmetic and Boolean identities per call site, emitting only used variants. Combines expressions and branches and indexes repeated integers and strings through function-local arrays initialized inline where possible. |
+| `--js-obfuscate-calls` | `jsObfuscateCalls` | Interleaves basic blocks from eligible private global functions in a common shuffled dispatcher with shared argument/local registers and constant storage. Selector predicates constrain every bit and select an entry state. Direct calls reach shared groups through a shuffled computed table with fresh seed pairs, without named adapters. Function values and callbacks retain stable adapters and arity; pinned names and functions needing their original lexical scope retain ordinary entries invoked through a captured native primitive. |
+| `--js-obfuscate-strings` | `jsObfuscateStrings` | Decodes nonempty string expressions, ordinary object keys, dotted properties, and imported property paths from a shared seeded XOR pool, using a character constructor captured at startup. Uses ES2015 computed property names. Declaration names, root host bindings, comments, and the special dynamic `__proto__` literal syntax can remain visible. Anyone with the output can recover the strings. |
+| `--js-flatten-control-flow` | `jsFlattenControlFlow` | Shuffles states for statements, branches, and nested `for` and `while` loops. Two local state shares change on every transition; edges encode differences from the current state. Preserves native exception handlers, switches, and loops whose jumps depend on those constructs. |
+| `--js-bind-imports` | `jsBindImports` | Captures imported functions and concrete prototype methods at startup using captured native invocation operations. Fetches namespace receivers once. Instance accessors retain their captured getter and resolve it on the actual receiver before evaluating call arguments. Constructors retain native construction. |
+| `--js-inject-dead-code` | `jsInjectDeadCode` | Samples real expression, declaration, throw and return runs, preferring branch bodies. Places multiple decoys among live statements or in dispatcher cases with guarded incoming edges; multiplexed groups can sample across their members. Guards vary across six relation-check families over paired witnesses from live constant storage. A per-activation mask also encodes live integer literals and seeds dispatcher state. Uses a small synthetic decoy only when no safe real sample exists. |
+| `--js-stateful-values` | `jsStatefulValues` | Keeps constants and enabled function, multiplex, and import tables behind private readers. Each live read changes the backing layout and both position maps. Synchronized sequence tickets reject replayed and out-of-order calls. Invalid selectors, tickets, or a pause longer than one second inside a lookup permanently invalidate that reader. There is no plaintext fallback. |
 | `--js-integrity-tags` | `jsIntegrityTags` | Marks eligible private instances, storage records, stable literal arrays and objects, and generated lookup tables with non-enumerable numeric symbol properties. |
+| `--js-strip-comments` | `jsStripComments` | Removes explanatory comments independently of whitespace minification. Enabled by `--obfuscate`; explicit `false` restores the non-minified comment behavior. `--emit-comments` retains annotation lines written as `#@license ...` and other `#@...` comments. |
+
+Use `--no-globalize-functions` or `noGlobalizeFunctions: true` to preserve
+ordinary instance-method calls even with `--release` or
+`globalizeAllFunctions: true`. This optimization veto is opt-in, including
+under `--obfuscate`. It also prevents globalization just to satisfy
+`@alwaysinline`, which can reduce method inlining. Representation-required
+lowering of enum, wrapped, imported-extension and default-interface methods
+still runs. Mixins that require globalization produce a compile-time error.
+The API also respects an explicit `globalizeAllFunctions: false` in release
+mode, matching `--release --globalize-functions=false` on the CLI.
+
+Injected JavaScript bindings use temporary symbols and the compiler's short-name
+allocator, including helper parameters and locals. Name assignments vary between
+emissions and reserve source locals, imported names, and implicit dynamic host
+references. These temporaries remain mangled when `jsMangle: false` preserves
+the user's own names; there is no fixed helper prefix or role suffix.
+An explicit `jsMangle: false` is also respected when `release: true` supplies
+the other optimization defaults.
+
+Multiplexing uses its common dispatcher even when standalone control-flow
+flattening is disabled. Member activations have independent frames, so shared
+registers do not couple recursion or escaping closures across calls. Native
+exception regions and jump-sensitive loops remain structured inside cases.
+Decoy sampling excludes lambdas, `super`, protected catch bindings and jumps
+whose targets would not exist at the insertion site. Witness masks are local
+to each activation; recursive calls cannot change a caller's literal decoding.
+These are obfuscation relations, not cryptographic integrity checks.
+Dead-code insertion also varies live control flow: always-true statement
+wrappers, false writes and guarded repairs for mutable local integer literals,
+short-circuit condition combinations, and dead conditional edges. Repairs
+cache the real literal and predicate before the transient junk write, leaving
+no calls between that write and restoration. Conditions with effects execute
+once; dead copies place the false predicate first. These rewrites have a
+bounded per-activation emission budget and keep braces around modified blocks
+to preserve `else` binding in minified output.
 
 Return obfuscation can update private counters using integer locals at a single
 site per function. A loop can execute that update more than once.
 
-Integrity checks require JavaScript `Symbol`, `WeakMap`, and `WeakSet`. A failed identity check latches a failure state, including when a clone copied
-the symbol descriptor. Subsequent guarded objects have up to three writable numeric
-properties changed once per object. This can corrupt results and later cause ordinary
-application errors. Ordinary field and element updates remain valid. The check
+Integrity checks require JavaScript `Symbol` and `WeakMap`. A failed identity
+check silently latches a failure state, including when a clone copied the
+symbol descriptor. After a randomized number of protected checks, the guard
+substitutes corrupted private storage and eventually undefined references.
+Normal field, array or method operations then fail downstream; the identity
+guard itself emits no integrity exception or diagnostic. Restoring the original
+object does not clear the latch. The delay counts protected checks rather than
+wall-clock time, so failure appears when poisoned values are consumed.
+Null and undefined pass through, including reads before a global initializer
+has run. Ordinary field and element updates remain valid before a fault. The check
 does not authenticate contents or distinguish two already registered objects.
 Foreign inputs and public class instances are excluded. Use
 `--obfuscate --js-integrity-tags=false` to opt out.
 
 With import binding enabled, referenced imports must exist when the output loads.
 Later replacements and instance overrides of captured methods do not affect those calls.
+Methods with their own `call` or `bind` properties cannot redirect the capture.
+Captured instance accessors run once per call, before argument evaluation.
+Their returned method runs on the same receiver. If an accessor returns a
+non-callable value, arguments still run before JavaScript reports the error.
+Bare `eval` is excluded from import binding and function multiplexing to retain
+its lexical semantics and support strict script contexts. Dynamic code that
+depends on source local names still requires ordinary name mangling to be off.
+When direct `eval` is present and source mangling is off, named function
+bindings are retained for lexical reflection; ordinary calls still use the
+computed shared-body path.
+
+Stateful readers copy their input literals into private null-prototype storage;
+the backing values and position maps do not invoke inherited numeric accessors.
+This uses ES2015 object literal prototype semantics.
+They preserve the requested logical slot through loops, recursion,
+and independent closures while changing physical positions at runtime. They
+are random-access tables rather than a fixed-order iterator: a fixed sequence
+cannot represent arbitrary source branches and loops without changing results.
+Caller and reader counters advance together on every access. Replaying a
+previous call's arguments invalidates the reader and all subsequent reads.
+Tickets do not wrap at 32 bits; a reader permanently fails once its counter
+would exceed JavaScript's largest safe integer, preventing ticket reuse.
+The timeout uses a captured, receiver-bound `performance.now` when available,
+falling back to a captured `Date.now`. It covers an individual lookup only, so slow application code between
+lookups does not expire its constants. Non-finite or negative elapsed times
+also invalidate the reader. A failed reader throws
+`Error("Invalid stateful read")` on all subsequent reads, even if the clock is
+restored. Pausing inside a lookup can deliberately trigger this failure.
+
+These transformations target static inspection and increase the work needed to
+trace calls and values. They do not make client code or its data secret from
+someone who can execute and instrument it. Async Promise wrapping, browser fingerprinting, and BotGuard VM
+execution from the [reCAPTCHA analysis](https://github.com/elyelysiox/recaptcha)
+are not implemented by these options. Turning synchronous functions into async
+functions would change their public contract.
 These passes can increase output size, allocations, and execution time.
+Source maps remain available when explicitly requested and can expose original
+source text and names; do not distribute them as part of protected output.
 
 Imported JavaScript classes whose constructors require native construction can use
 `@jsclass`:

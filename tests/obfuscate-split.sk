@@ -47,6 +47,27 @@ def main {
   }
 
   def testAdditionalObfuscationOptions {
+    test("Direct compiler method-globalization veto", expect => {
+      var options = CompilerOptions.new
+      options.target = JavaScriptTarget.new
+      options.globalizeAllFunctions = true
+      options.noGlobalizeFunctions = true
+      options.passes = [LexingPass.new, ParsingPass.new, MergingPass.new, ResolvingPass.new, CallGraphPass.new, GlobalizingPass.new]
+      var log = Log.new
+      var result = compile(log, options, [Source.new("<stdin>", "
+class Counter {
+  var value int
+  @alwaysinline
+  def advance(n int) int { value += n
+    return value }
+}
+@export
+def run(n int) int { return Counter.new(7).advance(n) }
+")])
+      expect("", log.toString)
+      var counter = result.global.members["Counter"].asObjectSymbol
+      expect("FUNCTION_INSTANCE", counter.functions.filter(f => f.name == "advance").first.kind.toString)
+    })
     test("Additional obfuscation CLI flags and umbrella overrides", expect => {
       var flags = ["--encode-enum-values", "--split-objects", "--encode-booleans", "--obfuscate-return-values"]
       var parse = (arguments List<string>) string => {

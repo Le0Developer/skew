@@ -883,8 +883,9 @@ namespace Skew {
   }
 
   class Log {
-    def semanticErrorMixinNeedsGlobalizeFunctions(range Range) {
-      append(newError(range, "Mixins require --globalize-functions or --release to work properly"))
+    def semanticErrorMixinNeedsGlobalizeFunctions(range Range, disabled bool) {
+      append(newError(range, disabled ? "Mixins are incompatible with --no-globalize-functions" :
+        "Mixins require --globalize-functions or --release to work properly"))
     }
   }
 }

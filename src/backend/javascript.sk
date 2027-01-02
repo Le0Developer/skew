@@ -110,7 +110,13 @@ namespace Skew {
 
     # For minification
     var _obfuscation JavaScriptObfuscation = null
+    var _obfuscationReservedNames StringMap<int> = null
     const _usedImports IntMap<Symbol> = {}
+    const _multiplexedFunctions List<FunctionSymbol> = []
+    var _multiplexWidth = 0
+    var _preserveFunctionBindings = false
+    var _opaqueBudget = 0
+    var _opaqueSafety JavaScriptDecoy = null
     var _constants JavaScriptConstants = null
     var _setupNode Node = null
     var _setupText = ""
@@ -184,7 +190,20 @@ namespace Skew {
       }
       _prepareGlobal(global)
       _convertLambdasToFunctions(global)
-      _obfuscation.prepare(global)
+      _obfuscationReservedNames = _isKeyword.clone
+      for name in ["Symbol", "WeakMap", "Object", "Function", "Error", "Date", "String", "performance"] { _obfuscationReservedNames[name] = 0 }
+      for name in Obfuscating.NameInventory.new(global).names.keys { _obfuscationReservedNames[name] = 0 }
+      if _options.jsHostThis != null { _obfuscationReservedNames[_options.jsHostThis] = 0 }
+      _obfuscation.prepare(=> _obfuscationTemporary)
+      if _obfuscation.calls {
+        _planMultiplexedFunctions(global)
+        for function in global.functions {
+          if function.kind == .FUNCTION_GLOBAL && function.block != null && !function.isImportedOrExported {
+            _obfuscation.register(function, _mangleName(function))
+          }
+        }
+        _obfuscation.prepareCalls
+      }
       var objects = _sortedObjects(global)
 
       # Make sure the "__create" variable is inserted when used even if "__extends" isn't used
@@ -208,45 +227,75 @@ namespace Skew {
         closureParameters.append(_obfuscation.guard)
         closureArguments.append(_obfuscation.guardFactory)
       }
+      if !_usedImports.isEmpty {
+        closureParameters.append(_obfuscation.nativeBind)
+        closureArguments.append(_obfuscation.bindFactory)
+      }
+      if _obfuscation.hasCalls {
+        closureParameters.append(_obfuscation.nativeInvoke)
+        closureArguments.append("Function.prototype.call.bind(Function.prototype.apply)")
+      }
+      var needsStringDecoder = false
+      if _obfuscation.strings {
+        for symbol in _usedImports.values {
+          if _fullName(symbol).lastIndexOf(".") >= 0 { needsStringDecoder = true }
+        }
+        for object in objects {
+          for function in object.functions { needsStringDecoder = needsStringDecoder || _usesStringDecoder(function.block) }
+          for variable in object.variables { needsStringDecoder = needsStringDecoder || _usesStringDecoder(variable.value) }
+        }
+        # With source mangling off these helper bodies bypass the patch pass.
+        for variable in _allSpecialVariables {
+          if variable.id in _isSpecialVariableNeeded { needsStringDecoder = needsStringDecoder || _usesStringDecoder(variable.value) }
+        }
+      }
+      if needsStringDecoder {
+        closureParameters.append(_obfuscation.chars)
+        closureArguments.append("String.fromCharCode")
+      }
       if _obfuscation.stateful {
         closureParameters.append(_obfuscation.clock)
-        closureArguments.append("Date.now")
+        closureArguments.append(_obfuscation.clockFactory)
+        closureParameters.append(_obfuscation.failure)
+        closureArguments.append("Error")
       }
 
       # The entire body of code is wrapped in a closure for safety
       _emit(_indent + "(function(" + ", ".join(closureParameters) + ")" + _space + "{" + _newline + "")
       _increaseIndent
 
-      if _obfuscation.calls {
-        for function in global.functions {
-          if function.kind == .FUNCTION_GLOBAL && function.block != null && !function.isImportedOrExported {
-            _obfuscation.register(function, _mangleName(function))
-          }
-        }
-      }
       for symbol in _usedImports.values {
         var name = _fullName(symbol)
         var dot = name.lastIndexOf(".")
-        var receiver = dot < 0 ? "void 0" : name.slice(0, dot)
+        var receiver = dot < 0 ? null : name.slice(0, dot)
+        var property = dot < 0 ? null : name.slice(dot + 1)
+        if receiver != null && _obfuscation.strings {
+          receiver = _importReference(receiver)
+        }
         _obfuscation.imports[symbol.id] = _obfuscation.bindings.count
         if symbol.kind == .FUNCTION_INSTANCE {
           # Skew spells primitive types using their typeof names.
           if symbol.parent == _cache.intType.symbol || symbol.parent == _cache.doubleType.symbol {
-            name = "(0)." + _mangleName(symbol)
+            receiver = "(0)"
           } else if symbol.parent == _cache.stringType.symbol {
-            name = "''." + _mangleName(symbol)
+            receiver = "''"
           } else if symbol.parent == _cache.boolType.symbol {
-            name = "false." + _mangleName(symbol)
+            receiver = "false"
           }
-          _obfuscation.bindings.append(name + ".call.bind(" + name + ")")
-        } else {
-          _obfuscation.bindings.append(name + ".bind(" + receiver + ")")
         }
+        var capture = _obfuscation.nativeBind + "(" + (receiver != null ? receiver : name)
+        if receiver != null {
+          capture += "," + (_obfuscation.strings ? _obfuscation.stringExpression(property) : quoteString(property, .SHORTEST, .OCTAL_WORKAROUND))
+          if symbol.kind == .FUNCTION_INSTANCE { capture += ",1" }
+        }
+        _obfuscation.bindings.append(capture + ")")
       }
-      var prelude = _obfuscation.prelude
+      var prelude = _obfuscation.bindingPrelude
       if prelude != "" { _emit(_indent + prelude + _newline) }
 
       if _obfuscation.calls { _emitMultiplexedFunctions(global) }
+      prelude = _obfuscation.prelude
+      if prelude != "" { _emit(_indent + prelude + _newline) }
 
       # Emit special-cased variables that must come first
       for variable in _allSpecialVariables {
@@ -297,7 +346,10 @@ namespace Skew {
       var entryPointSymbol = _cache.entryPointSymbol
       if entryPointSymbol != null {
         var type = entryPointSymbol.resolvedType
-        var callText = _fullName(entryPointSymbol) + (type.argumentTypes.isEmpty ? "()" : "(process.argv.slice(2))")
+        var arguments = type.argumentTypes.isEmpty ? "" : "process.argv.slice(2)"
+        var selector = _obfuscation.calls ? _obfuscation.selector(Node.createSymbolReference(entryPointSymbol)) : null
+        var callText = selector != null ? _obfuscation.dispatch + "(" + selector + ",[" + arguments + "])" :
+          _fullName(entryPointSymbol) + "(" + arguments + ")"
         _emitSemicolonIfNeeded
         _emit(_newline + _indent + (type.returnType == _cache.intType ? "process.exit(" + callText + ")" : callText))
         _emitSemicolonAfterStatement
@@ -664,6 +716,7 @@ namespace Skew {
       function.kind = .FUNCTION_GLOBAL
       function.parent = variable.parent
       function.name = variable.name
+      if _obfuscation != null { _obfuscation.alias(variable, function) }
       if function.block.parent != null {
         function.block.remove
       }
@@ -736,6 +789,8 @@ namespace Skew {
       for symbol in _allSymbols {
         if !_shouldRenameSymbol(symbol) {
           reservedNames[symbol.name] = 0
+          var dot = symbol.name.indexOf(".")
+          if dot >= 0 { reservedNames[symbol.name.slice(0, dot)] = 0 }
         }
       }
 
@@ -842,6 +897,23 @@ namespace Skew {
       }
     }
 
+    # These late temporaries own their emitted declarations. Give every one
+    # a real symbol and use the same short-name allocator as ordinary IR.
+    # Conservatively reserve names across all scopes, including when source
+    # mangling is disabled, so captured helpers can never be shadowed.
+    def _obfuscationTemporary VariableSymbol {
+      var name = _generateSymbolName(_obfuscationReservedNames)
+      while name.startsWith("$") { name = _generateSymbolName(_obfuscationReservedNames) }
+      var symbol = VariableSymbol.new(.VARIABLE_GLOBAL, name)
+      symbol.scope = _global.scope
+      symbol.parent = _global
+      symbol.flags |= .IS_AUTOMATICALLY_GENERATED
+      symbol.initializeWithType(.DYNAMIC)
+      _obfuscationReservedNames[name] = 0
+      _global.scope.reserveName(name, symbol)
+      return symbol
+    }
+
     def _extractGroups(unionFind UnionFind, mode ExtractGroupsMode) List<List<Symbol>> {
       var labelToGroup IntMap<List<Symbol>> = {}
       for symbol in _allSymbols {
@@ -937,7 +1009,7 @@ namespace Skew {
 
     def _emitComments(comments List<Comment>) {
       if comments != null {
-        if !_minify {
+        if !_minify && !_options.obfuscate && !_options.jsStripComments {
           for comment in comments {
             for line in comment.lines {
               _emit(_indent + "//" + line + "\n")
@@ -1147,10 +1219,22 @@ namespace Skew {
       return _mangleName(symbol)
     }
 
+    # Keep imported namespace paths in the same string pool as leaf methods.
+    # The root remains a lexical host binding; each property is computed.
+    def _importReference(name string) string {
+      var path = name.split(".")
+      var result = path.first
+      for i in 1..path.count {
+        result += "[" + _obfuscation.stringExpression(path[i]) + "]"
+      }
+      return result
+    }
+
     def _mangleName(symbol Symbol) string {
       symbol = symbol.forwarded
       if _obfuscation != null && _obfuscation.inGroup && symbol.kind.isLocalOrArgumentVariable {
-        return _obfuscation.prefix + "v" + symbol.id.toString
+        if symbol.id in _obfuscation.sharedLocals { return _obfuscation.sharedLocals[symbol.id].name }
+        return _obfuscation.temporary("local:" + symbol.id.toString).name
       }
 
       if symbol.isPrimaryConstructor {
@@ -1178,50 +1262,92 @@ namespace Skew {
       }
     }
 
-    # Adapters retain function identity and arity. Each selected body runs
-    # in a fresh activation, with local names independent of other branches.
-    def _emitMultiplexedFunctions(global ObjectSymbol) {
-      var functions List<FunctionSymbol> = []
+    def _planMultiplexedFunctions(global ObjectSymbol) {
+      var functions = _multiplexedFunctions
       for function in global.functions {
         if function.kind == .FUNCTION_GLOBAL && !function.isImportedOrExported &&
+            !function.isRenamed && !function.shouldKeepnames && !(function.id in _obfuscation.pinnedFunctions) &&
             function.block != null && !_readsDynamicReceiver(function.block) {
           functions.append(function)
         }
       }
-      if functions.count < 2 { return }
+      if functions.isEmpty { return }
       functions.shuffle
-      var o = _obfuscation
-      var selector = o.prefix + "k"
-      var args = o.prefix + "r"
-      var width = Math.randomInRange(4, 9)
-      _emit(_indent + "var " + o.multiplex + "=" + (o.integrity ? o.guard + "(" : "") + "[")
+      _multiplexWidth = Math.randomInRange(4, 9)
+      var keys IntMap<bool> = {}
       for i in 0..functions.count {
         var function = functions[i]
-        var group = i / width
-        if i % width == 0 {
-          if i != 0 { _emit("},") }
-          _emit("function(" + selector + "," + args + "){" + _newline)
+        var key = Math.randomInRange(1, 1073741824)
+        while key in keys { key = Math.randomInRange(1, 1073741824) }
+        keys[key] = true
+        _obfuscation.merged[function.id] = i / _multiplexWidth
+        _obfuscation.mergedSelectors[function.id] = key
+      }
+    }
+
+    # Direct calls select the shared body without a named adapter. Keep
+    # adapters only where a function value needs its original identity/arity.
+    def _multiplexLocals(node Node, locals List<VariableSymbol>, seen IntMap<bool>) {
+      if node.kind == .LAMBDA { return }
+      if (node.kind == .VARIABLE || node.kind == .FOREACH || node.kind == .CATCH) && node.symbol != null &&
+          node.symbol.kind.isLocalOrArgumentVariable && !(node.symbol.id in seen) {
+        seen[node.symbol.id] = true
+        locals.append(node.symbol.asVariableSymbol)
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _multiplexLocals(child, locals, seen) }
+    }
+
+    def _emitMultiplexedFunctions(global ObjectSymbol) {
+      if _multiplexWidth == 0 { return }
+      var functions = _multiplexedFunctions
+      var o = _obfuscation
+      var selector = o.temporary("selector").name
+      var args = o.temporary("arguments").name
+      _emit(_indent + o.declaration(o.multiplex) + o.multiplex + "=" + o.openTable(o.multiplex))
+      for start = 0; start < functions.count; start += _multiplexWidth {
+        if start != 0 { _emit(",") }
+        var members = functions.slice(start, Math.min(start + _multiplexWidth, functions.count))
+        var registers List<VariableSymbol> = []
+        var flow = JavaScriptFlow.new
+        var blocks List<Node> = []
+        var sampler = JavaScriptDecoy.new
+        for function in members {
+          var locals = function.arguments.clone
+          var seen IntMap<bool> = {}
+          for argument in locals { seen[argument.id] = true }
+          _multiplexLocals(function.block, locals, seen)
+          for i in 0..locals.count {
+            if i == registers.count { registers.append(o.freshTemporary) }
+            o.sharedLocals[locals[i].id] = registers[i]
+          }
+          flow.append(function)
+          blocks.append(function.block)
+          if o.deadCode { sampler.collect(function.block, function) }
         }
-        var salt = Math.randomInRange(1, 65536)
-        var key = (salt & ~15) | (i % width)
-        o.merged[function.id] = (group << 16) | key
-        _emit("if(((" + selector + "^" + salt.toString + ")&15)==" + ((key ^ salt) & 15).toString + "){" + _newline)
-        _enclosingFunction = function
+        _emit("function(" + selector + "," + args + "){" + _newline)
+        var previous = _constants
+        if o.usesConstants { _constants = JavaScriptConstants.new(o, node => node.symbol != null ? _mangleName(node.symbol) : node.asString) }
+        var setup = _constants != null ? _constants.setupBlocks(blocks) : ""
+        if setup != "" { _emit(o.declaration(o.constants)) }
+        var previousBudget = _opaqueBudget
+        _opaqueBudget = o.deadCode ? Math.min(12, members.count * 3) : 0
         o.inGroup = true
-        for j in 0..function.arguments.count {
-          _emit("var " + _mangleName(function.arguments[j]) + "=" + args + "[" + j.toString + "];")
-        }
-        _emitFunctionBody(function.block)
+        _emitFlowDispatcher(flow, 0, setup, o.deadCode ? sampler.choose(Math.min(6, members.count * 2)) : [], members)
         o.inGroup = false
         _enclosingFunction = null
-        _emitSemicolonIfNeeded
-        _emit("return;}" + _newline)
+        _constants = previous
+        _opaqueBudget = previousBudget
+        _emit("}")
       }
-      _emit("}]" + (o.integrity ? ",1)" : "") + ";" + _newline)
+      _emit(o.closeTable(o.multiplex) + ";" + _newline)
     }
 
     def _emitFunction(symbol FunctionSymbol) {
       if symbol.block == null {
+        return
+      }
+      if symbol.id in _obfuscation.merged && !(symbol.id in _obfuscation.addressTaken) &&
+          !_options.jsSimplifyForwardingLambdas && !_preserveFunctionBindings {
         return
       }
 
@@ -1269,8 +1395,8 @@ namespace Skew {
       }
       if symbol.id in _obfuscation.merged {
         var index = _obfuscation.merged[symbol.id]
-        _emit(_indent + "return " + _obfuscation.checked(_obfuscation.multiplex) + "[" + (index >> 16).toString + "](" +
-          (index & 65535).toString + ",arguments);" + _newline)
+        _emit(_indent + "return " + _obfuscation.access(_obfuscation.multiplex, index.toString) + "(" +
+          _obfuscation.mergedSelectors[symbol.id].toString + ",arguments);" + _newline)
       } else {
         _emitFunctionBody(symbol.block)
       }
@@ -1296,16 +1422,25 @@ namespace Skew {
     }
 
     def _emitFunctionBody(block Node) {
+      var previousBudget = _opaqueBudget
+      _opaqueBudget = _obfuscation.deadCode ? Math.randomInRange(3, 6) : 0
       var o = _obfuscation
       var first = block.firstChild
       var flatten = o.flatten && first != null && (block.childCount > 1 || first.kind.isLoop || first.kind == .IF)
-      var decoy = o.deadCode ? JavaScriptDecoy.new.choose(block) : null
+      var sampler = JavaScriptDecoy.new
+      if o.deadCode { sampler.collect(block, _enclosingFunction) }
+      var decoys List<JavaScriptDecoySample> = o.deadCode ? sampler.choose(Math.max(1, Math.min(3, block.childCount))) : []
       var previous = _constants
-      if o.usesConstants { _constants = JavaScriptConstants.new(o) }
+      if o.usesConstants {
+        _constants = JavaScriptConstants.new(o, node => node.symbol != null ? _mangleName(node.symbol) : node.asString)
+      }
       var setup = _constants != null ? _constants.setup(block) : ""
       if setup != "" {
         _emit(_indent + o.declaration(o.constants) + _newline)
-        if !flatten {
+        if !flatten && o.deadCode {
+          # The decoy predicate reads this table before the first live node.
+          _emit(_indent + setup + ";" + _newline)
+        } else if !flatten {
           # Only attach initialization to an unconditional first evaluation.
           switch first.kind {
             case .EXPRESSION, .RETURN, .THROW, .IF { _setupNode = first.firstChild }
@@ -1317,18 +1452,14 @@ namespace Skew {
           else { _emit(_indent + setup + ";" + _newline) }
         }
       }
-      if flatten { _emitDispatcher(block, setup, decoy) }
+      if flatten { _emitDispatcher(block, setup, decoys) }
       else {
-        if o.deadCode {
-          _emit(_indent + o.decoyGuard + _newline)
-          if decoy == null { _emit(o.decoyFallback) }
-          else { _emitDecoy(decoy) }
-          _emit(_indent + "}" + _newline)
-        }
-        _emitStatements(block)
+        if o.deadCode { _emitStatementsWithDecoys(block, decoys) }
+        else { _emitStatements(block) }
       }
       _setupNode = null
       _constants = previous
+      _opaqueBudget = previousBudget
     }
 
     def _emitVariable(symbol VariableSymbol) {
@@ -1351,69 +1482,157 @@ namespace Skew {
       }
     }
 
-    def _emitDecoy(statements List<Node>) {
+    def _emitDecoy(sample JavaScriptDecoySample) {
       # Keep the first real expression responsible for constant setup.
       var setup = _setupNode
       _setupNode = null
       _inDecoy = true
+      var previousFunction = _enclosingFunction
+      if sample.owner != null { _enclosingFunction = sample.owner }
       _increaseIndent
-      for statement in statements {
+      if sample.statements.isEmpty { _emit(_obfuscation.decoyFallback) }
+      for statement in sample.statements {
         _emitStatement(statement)
         _emitSemicolonIfNeeded
       }
       _decreaseIndent
       _inDecoy = false
       _setupNode = setup
+      _enclosingFunction = previousFunction
     }
 
-    def _emitDispatcher(block Node, setup string, decoy List<Node>) {
+    def _emitStatementsWithDecoys(block Node, decoys List<JavaScriptDecoySample>) {
+      var order List<int> = []
+      for i in 0..Math.max(1, block.childCount) { order.append(i) }
+      order.shuffle
+      var positions IntMap<JavaScriptDecoySample> = {}
+      for i in 0..decoys.count { positions[order[i]] = decoys[i] }
+      _previousNode = null
+      var index = 0
+      var child = block.firstChild
+      while child != null || index == 0 {
+        _emitSemicolonIfNeeded
+        if index in positions {
+          _emit(_indent + _constants.decoyGuard + _newline)
+          _emitDecoy(positions[index])
+          _emit(_indent + "}" + _newline)
+          _previousNode = null
+        }
+        if child == null { break }
+        _emitNewlineBeforeStatement(child)
+        _addMapping(child.range)
+        _emitComments(child.comments)
+        _emitStatement(child)
+        _emitNewlineAfterStatement(child)
+        child = child.nextSibling
+        index++
+      }
+      _previousNode = null
+    }
+
+    def _emitDispatcher(block Node, setup string, decoys List<JavaScriptDecoySample>) {
       var flow = JavaScriptFlow.new
       var entry = flow.build(block, 0, 0, 0)
+      _emitFlowDispatcher(flow, entry, setup, decoys, null)
+    }
+
+    def _emitFlowDispatcher(flow JavaScriptFlow, entry int, setup string, decoys List<JavaScriptDecoySample>, functions List<FunctionSymbol>) {
+      var previousFunction = _enclosingFunction
       var state = _obfuscation.state
+      var mask = _obfuscation.mask
       var order List<int> = []
       var ids List<int> = []
-      var base = Math.randomInRange(1, 32768)
+      var used IntMap<bool> = {}
+      used[0] = true
       for i in 0..flow.steps.count {
         order.append(i)
-        ids.append(base + i)
+        var id = Math.randomInRange(1, 1073741824)
+        while id in used { id = Math.randomInRange(1, 1073741824) }
+        used[id] = true
+        ids.append(id)
       }
-      if _obfuscation.deadCode { order.append(-1) }
+      var decoyIds List<int> = []
+      var targets IntMap<int> = {}
+      var choices = order.clone
+      choices.shuffle
+      decoys = decoys.slice(0, Math.min(decoys.count, choices.count))
+      for i in 0..decoys.count {
+        var id = Math.randomInRange(1, 1073741824)
+        while id in used { id = Math.randomInRange(1, 1073741824) }
+        used[id] = true
+        decoyIds.append(id)
+        targets[choices[i]] = i
+        order.append(-1 - i)
+      }
       order.shuffle
       ids.shuffle
       ids.prepend(0)
-      var init = ids[entry].toString
-      if setup != "" { init = "(" + setup + "," + init + ")" }
-      if Math.random < 0.5 {
-        _emit(_indent + "for(var " + state + "=" + init + ";" + state + ";){")
-      } else {
-        _emit(_indent + "var " + state + "=" + init + ";while(" + state + "){")
+      var initialMask = Math.randomInRange(1, 65536)
+      var maskText = _obfuscation.deadCode ? "(" + _obfuscation.witness + "&65535|1)" : initialMask.toString
+      var init = "(" + ids[entry].toString + "^" + maskText + ")"
+      if functions != null {
+        var selected = "0"
+        for function in functions {
+          selected = "(" + _obfuscation.selectorTest(_obfuscation.temporary("selector").name, _obfuscation.mergedSelectors[function.id]) +
+            "?" + ids[flow.entries[function.id]].toString + ":" + selected + ")"
+        }
+        init = "(" + selected + "^" + maskText + ")"
       }
-      _emit("switch(" + state + "){" + _newline)
+      if setup != "" { init = "(" + setup + "," + init + ")" }
+      var declaration = "var " + state + "=" + init + "," + mask + "=" + maskText
+      var decoded = state + "^" + mask
+      if Math.random < 0.5 {
+        _emit(_indent + "for(" + declaration + ";" + decoded + ";){")
+      } else {
+        _emit(_indent + declaration + ";while(" + decoded + "){")
+      }
+      _emit("switch(" + decoded + "){" + _newline)
       _increaseIndent
       for i in order {
-        if i == -1 {
-          # No transition targets this label. Give the copy a real successor.
-          var unused = base + flow.steps.count + Math.randomInRange(1, 256)
+        if i < 0 {
+          var decoyIndex = -1 - i
+          var sample = decoys[decoyIndex]
+          var unused = decoyIds[decoyIndex]
           _emit(_indent + "case " + unused.toString + ":" + _newline)
-          if decoy != null { _emitDecoy(decoy) }
-          if decoy == null || !decoy.last.kind.isJump {
+          _emitDecoy(sample)
+          if sample.statements.isEmpty || !sample.statements.last.kind.isJump {
             var next = ids[Math.randomInRange(0, ids.count)]
-            _emit(_indent + state + "=" + next.toString + ";break;" + _newline)
+            _emitFlowTransition(unused, next, null, 0)
+            _emit(";break;" + _newline)
           }
           continue
         }
         var step = flow.steps[i]
         var child = step.node
+        if step.owner != null { _enclosingFunction = step.owner }
         _emit(_indent + "case " + ids[i + 1].toString + ":" + _newline)
+        if i in targets {
+          _emit(_indent + _constants.decoyGuard)
+          _emitFlowTransition(ids[i + 1], decoyIds[targets[i]], null, 0)
+          _emit(";break;}" + _newline)
+        }
+        if step.initializesArguments {
+          for j in 0..step.owner.arguments.count {
+            _emit("var " + _mangleName(step.owner.arguments[j]) + "=" + _obfuscation.temporary("arguments").name + "[" + j.toString + "];")
+          }
+          _emitFlowTransition(ids[i + 1], ids[step.next], null, 0)
+          _emit(";break;" + _newline)
+          continue
+        }
         _emitComments(child.comments)
         _addMapping(child.range)
         if step.alternate >= 0 {
-          _emit(_indent + state + "=")
-          if child.isEmptySequence { _emit(ids[step.next].toString) }
-          else {
-            _emitExpression(child, .LOGICAL_OR)
-            _emit("?" + ids[step.next].toString + ":" + ids[step.alternate].toString)
+          if _canOpaque && child.range != null && !child.isEmptySequence && _safeOpaque(child) && !decoyIds.isEmpty {
+            _opaqueBudget--
+            _emit(_indent + "if(" + _constants.predicate(false) + "&&(")
+            _inDecoy = true
+            _emitExpression(child, .LOWEST)
+            _inDecoy = false
+            _emit(")){")
+            _emitFlowTransition(ids[i + 1], decoyIds[Math.randomInRange(0, decoyIds.count)], null, 0)
+            _emit(";break;}" + _newline)
           }
+          _emitFlowTransition(ids[i + 1], ids[step.next], child.isEmptySequence ? null : child, ids[step.alternate])
         } else {
           if child.kind.isExpression {
             _emit("(")
@@ -1424,13 +1643,34 @@ namespace Skew {
             _emitSemicolonIfNeeded
           }
           if child.kind == .RETURN || child.kind == .THROW { continue }
-          _emit(_indent + state + "=" + ids[step.next].toString)
+          _emitFlowTransition(ids[i + 1], ids[step.next], null, 0)
         }
         _emit(";break;" + _newline)
       }
       _decreaseIndent
-      _emit(_indent + "default:" + state + "=0;}}" + _newline)
+      _emit(_indent + "default:" + state + "=" + mask + ";}}" + _newline)
+      _enclosingFunction = previousFunction
       _previousNode = null
+    }
+
+    # Keep the decoded state stable while evaluating user expressions, which
+    # may call back into this function. Every edge then changes both shares.
+    # XOR deltas encode transitions relative to the source state; no literal
+    # assignment exposes a successor, and no global rolling state is shared.
+    def _emitFlowTransition(from int, to int, test Node, alternate int) {
+      var s = _obfuscation.state
+      var h = _obfuscation.mask
+      _emit(_indent + s + "=(" + s + "^" + h + "^")
+      if test != null {
+        _emit("(")
+        _emitOpaqueCondition(test, .LOGICAL_OR)
+        _emit("?" + (from ^ to).toString + ":" + (from ^ alternate).toString + ")")
+      } else {
+        _emit((from ^ to).toString)
+      }
+      var delta = Math.randomInRange(1, 65536)
+      var operation = Math.random < 0.5 ? "+" : "^"
+      _emit(")^(" + h + "=(" + h + operation + delta.toString + ")&65535)")
     }
 
     def _emitStatements(node Node) {
@@ -1449,7 +1689,10 @@ namespace Skew {
     }
 
     def _emitBlock(node Node, after AfterToken, mode BracesMode) {
-      var shouldMinify = mode == .CAN_OMIT_BRACES && _minify
+      # Opaque wrappers can turn an expression statement into an if. Keep
+      # braces even when the original AST could not cause a dangling else.
+      var shouldMinify = mode == .CAN_OMIT_BRACES && _minify &&
+        !(_obfuscation.deadCode && _constants != null && !_inDecoy)
       _addMapping(node.range)
       if shouldMinify && !node.hasChildren {
         _emit(";")
@@ -1509,7 +1752,93 @@ namespace Skew {
       }
     }
 
+    def _canOpaque bool {
+      return _obfuscation.deadCode && _constants != null && !_inDecoy && _opaqueBudget > 0
+    }
+
+    def _safeOpaque(node Node) bool {
+      if _opaqueSafety == null { _opaqueSafety = JavaScriptDecoy.new }
+      return _opaqueSafety.safe(node)
+    }
+
+    def _emitOpaqueCondition(test Node, precedence Precedence) {
+      if !_canOpaque || test.range == null {
+        _emitExpression(test, precedence)
+        return
+      }
+      _opaqueBudget--
+      var shape = Math.randomInRange(0, 6)
+      _emit("(")
+      if shape == 1 { _emit(_constants.predicate(true) + "&&(") }
+      else if shape == 3 { _emit(_constants.predicate(false) + "||(") }
+      else if shape == 4 { _emit(_constants.predicate(true) + "?(") }
+      else if shape == 5 { _emit(_constants.predicate(false) + "?" + _constants.predicate(true) + ":(") }
+      else { _emit("(") }
+      _emitExpression(test, .LOWEST)
+      _emit(")")
+      if shape == 0 { _emit("&&" + _constants.predicate(true)) }
+      else if shape == 2 { _emit("||" + _constants.predicate(false)) }
+      else if shape == 4 { _emit(":" + _constants.predicate(false)) }
+      _emit(")")
+    }
+
+    def _emitOpaqueAssignment(node Node, shape int) bool {
+      var symbol VariableSymbol = null
+      var value Node = null
+      var declare = node.kind == .VARIABLES
+      if declare && node.hasOneChild {
+        symbol = node.firstChild.symbol.forwarded.asVariableSymbol
+        value = symbol.value
+      } else if node.kind == .EXPRESSION && node.expressionValue.kind == .ASSIGN {
+        var left = node.expressionValue.binaryLeft
+        if left.kind == .NAME && left.symbol != null && left.symbol.forwarded.kind == .VARIABLE_LOCAL {
+          symbol = left.symbol.forwarded.asVariableSymbol
+          value = node.expressionValue.binaryRight
+        }
+      }
+      if symbol == null || symbol.kind != .VARIABLE_LOCAL || symbol.isConst || symbol.resolvedType != _cache.intType ||
+          value == null || !value.isInt { return false }
+      var name = _mangleName(symbol)
+      var junk = Math.randomInRange(1, 1073741824)
+      while junk == value.asInt { junk = Math.randomInRange(1, 1073741824) }
+      if shape == 1 {
+        _emit(_indent + "if(" + _constants.predicate(false) + "){" + name + "=" + junk.toString + ";}" + _newline)
+        _emitStatementCore(node)
+        return true
+      }
+      # Evaluate everything that can call out before the transient junk write.
+      # Between that write and repair there are only local primitive accesses.
+      var saved = _obfuscation.freshTemporary.name
+      var gate = _obfuscation.freshTemporary.name
+      _emit(_indent + "var " + saved + "=")
+      _emitExpression(value, .COMMA)
+      _emit("," + gate + "=" + _constants.predicate(true) + ";" + _newline)
+      _emit(_indent + (declare ? "var " : "") + name + "=" + junk.toString + ";if(" + gate + "){" + name + "=" + saved + ";}" + _newline)
+      _needsSemicolon = false
+      return true
+    }
+
     def _emitStatement(node Node) {
+      if _canOpaque && (node.kind == .EXPRESSION || node.kind == .VARIABLES) && _safeOpaque(node) {
+        _opaqueBudget--
+        var shape = Math.randomInRange(0, 3)
+        if shape != 0 && _emitOpaqueAssignment(node, shape) { return }
+        _emit(_indent + "if(" + _constants.predicate(shape != 1) + "){" + _newline)
+        _increaseIndent
+        if shape == 1 { _inDecoy = true }
+        _emitStatementCore(node)
+        _emitSemicolonIfNeeded
+        _inDecoy = false
+        _decreaseIndent
+        _emit(_indent + "}" + _newline)
+        _needsSemicolon = false
+        if shape == 1 { _emitStatementCore(node) }
+        return
+      }
+      _emitStatementCore(node)
+    }
+
+    def _emitStatementCore(node Node) {
       switch node.kind {
         case .COMMENT_BLOCK {}
 
@@ -1588,7 +1917,7 @@ namespace Skew {
           _emit(";")
           if !test.isEmptySequence {
             _emit(_space)
-            _emitExpression(test, .LOWEST)
+            _emitOpaqueCondition(test, .LOWEST)
           }
           _emit(";")
           if !update.isEmptySequence {
@@ -1689,7 +2018,7 @@ namespace Skew {
           _emit(_indent)
           _emitLoopLabel(node)
           _emit("while" + _space + "(")
-          _emitExpression(node.whileTest, .LOWEST)
+          _emitOpaqueCondition(node.whileTest, .LOWEST)
           _emit(")")
           _emitBlock(node.whileBlock, .AFTER_PARENTHESIS, .CAN_OMIT_BRACES)
           _emit(_newline)
@@ -1711,8 +2040,19 @@ namespace Skew {
     def _emitIf(node Node) {
       var trueBlock = node.ifTrue
       var falseBlock = node.ifFalse
+      if _canOpaque && trueBlock.hasChildren && _safeOpaque(node) {
+        _opaqueBudget--
+        _emit("if(" + _constants.predicate(false) + "&&(")
+        _inDecoy = true
+        _emitExpression(node.ifTest, .LOWEST)
+        _emit("))")
+        _emitBlock(trueBlock, .AFTER_PARENTHESIS, .MUST_KEEP_BRACES)
+        _inDecoy = false
+        _emit(_newline + _indent)
+        _needsSemicolon = false
+      }
       _emit("if" + _space + "(")
-      _emitExpression(node.ifTest, .LOWEST)
+      _emitOpaqueCondition(node.ifTest, .LOWEST)
       _emit(")")
 
       # Make sure to always keep braces to avoid the dangling "else" case
@@ -1733,7 +2073,7 @@ namespace Skew {
       _emitBlock(node.ifTrue, .AFTER_PARENTHESIS, braces)
 
       if falseBlock != null {
-        var singleIf = _singleIf(falseBlock)
+        var singleIf Node = _obfuscation.deadCode && _constants != null && !_inDecoy ? null : _singleIf(falseBlock)
         _emitSemicolonIfNeeded
         _emit(_newline + _newline)
         _emitComments(falseBlock.comments)
@@ -1820,8 +2160,31 @@ namespace Skew {
     def _readsDynamicReceiver(node Node) bool {
       if node == null { return false }
       if node.kind == .NAME && node.symbol == null && (node.asString == "this" || node.asString == "arguments") { return true }
+      # Multiplexing renames locals even when ordinary mangling is disabled.
+      # A direct eval must retain the lexical names in its original function.
+      if node.kind == .CALL && _isDirectEval(node.callValue) { return true }
       for child = node.firstChild; child != null; child = child.nextSibling {
         if _readsDynamicReceiver(child) { return true }
+      }
+      return false
+    }
+
+    def _isDirectEval(node Node) bool {
+      while node.kind == .PARAMETERIZE || node.kind == .CAST { node = node.firstChild }
+      if node.kind != .NAME { return false }
+      return node.symbol == null ? node.asString == "eval" : _fullName(node.symbol.forwarded) == "eval"
+    }
+
+    # Plan captures from the lowered bodies that will actually be emitted.
+    # Encoded text also comes from properties, record keys and imported paths.
+    def _usesStringDecoder(node Node) bool {
+      if node == null { return false }
+      if node.isString && node.asString != "" || node.kind == .DOT ||
+          node.kind == .PAIR && node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE ||
+          node.kind == .NAME && node.symbol != null && node.symbol.forwarded.isImported &&
+            node.symbol.forwarded.parent.kind != .OBJECT_GLOBAL { return true }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if _usesStringDecoder(child) { return true }
       }
       return false
     }
@@ -1933,7 +2296,7 @@ namespace Skew {
           if _obfuscation.integrity && _obfuscation.stableLiteral(symbol) && !node.isAssignTarget {
             _emit(_obfuscation.checked(_fullName(symbol)))
           } else if symbol != null && symbol.forwarded.id in _obfuscation.imports {
-            _emit(_obfuscation.checked(_obfuscation.bound) + "[" + _obfuscation.imports[symbol.forwarded.id].toString + "]")
+            _emit(_obfuscation.access(_obfuscation.bound, _obfuscation.imports[symbol.forwarded.id].toString))
           } else {
             _emit(symbol != null ? _fullName(symbol) : node.asString)
           }
@@ -1946,7 +2309,12 @@ namespace Skew {
           } else if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE && node.symbol.asVariableSymbol.obfuscationIndex >= 0 {
             _emit("[\(node.symbol.asVariableSymbol.obfuscationIndex)]")
           } else {
-            _emit("." + (node.symbol != null ? _mangleName(node.symbol) : node.asString))
+            var name = node.symbol != null ? _mangleName(node.symbol) : node.asString
+            if _obfuscation.strings {
+              var property = _constants != null ? _constants.property(name) : null
+              _emit("[" + (property != null ? property : _obfuscation.stringExpression(name)) + "]")
+            }
+            else { _emit("." + name) }
           }
         }
 
@@ -1999,13 +2367,15 @@ namespace Skew {
             return
           }
           var value = node.callValue
-          if value.kind == .DOT && value.symbol != null && value.symbol.forwarded.id in _obfuscation.imports {
-            _emit(_obfuscation.checked(_obfuscation.bound) + "[" + _obfuscation.imports[value.symbol.forwarded.id].toString + "](")
-            _emitReceiver(value.dotTarget, .COMMA)
-            if value.nextSibling != null {
-              _emit(",")
-              _emitCommaSeparatedExpressions(value.nextSibling, null)
+          var target = value
+          while target.kind == .PARAMETERIZE || target.kind == .CAST { target = target.firstChild }
+          if target.kind == .DOT && target.symbol != null && target.symbol.forwarded.id in _obfuscation.imports {
+            _emit(_obfuscation.access(_obfuscation.bound, _obfuscation.imports[target.symbol.forwarded.id].toString) + "(")
+            if target.symbol.forwarded.kind == .FUNCTION_INSTANCE {
+              _emitReceiver(target.dotTarget, .COMMA)
+              _emit(")(")
             }
+            _emitCommaSeparatedExpressions(value.nextSibling, null)
             _emit(")")
             return
           }
@@ -2017,8 +2387,8 @@ namespace Skew {
           }
           if _obfuscation.calls {
             var selector = _obfuscation.selector(value)
-            if selector >= 0 {
-              _emit(_obfuscation.dispatch + "(" + selector.toString + ",[")
+            if selector != null {
+              _emit(_obfuscation.dispatch + "(" + selector + ",[")
               _emitCommaSeparatedExpressions(value.nextSibling, null)
               _emit("])")
               return
@@ -2136,7 +2506,23 @@ namespace Skew {
         }
 
         case .PAIR {
-          if node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE {
+          var field = node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE
+          # Dynamic literals retain JavaScript's prototype-setting syntax.
+          # The native inheritance fallback intentionally relies on it.
+          if !field && (node.firstValue.isString || node.firstValue.kind == .NAME && node.firstValue.symbol == null) &&
+              node.firstValue.asString == "__proto__" {
+            _emitExpression(node.firstValue, .LOWEST)
+          } else if _obfuscation.strings {
+            var name = field ? _mangleName(node.symbol) : node.firstValue.isString ? node.firstValue.asString : null
+            _emit("[")
+            if name != null {
+              var property = _constants != null ? _constants.property(name) : null
+              _emit(property != null ? property : _obfuscation.stringExpression(name))
+            } else {
+              _emitExpression(node.firstValue, .LOWEST)
+            }
+            _emit("]")
+          } else if field {
             var name = _mangleName(node.symbol)
             # This spelling must create an own property instead of changing
             # the prototype through JavaScript's special object-literal key.
@@ -2197,7 +2583,7 @@ namespace Skew {
             _emit("(")
           }
 
-          _emitExpression(node.hookTest, .LOGICAL_OR)
+          _emitOpaqueCondition(node.hookTest, .LOGICAL_OR)
           _emit(_space + "?")
 
           var left = node.hookTrue
@@ -2526,13 +2912,15 @@ namespace Skew {
     }
 
     def _patchUnaryArithmetic(node Node) {
-      if node.resolvedType == _cache.intType && !_alwaysConvertsOperandsToInt(node.parent) {
+      if node.resolvedType == _cache.intType {
         var value = node.unaryValue
         if value.resolvedType == _cache.intType {
+          # Fold literals even beneath a coercing bitwise parent. In
+          # particular, negating the parsed INT_MIN must not emit "--...".
           if value.isInt {
             value.content = IntContent.new(-value.asInt)
             node.become(value.remove)
-          } else {
+          } else if !_alwaysConvertsOperandsToInt(node.parent) {
             node.become(_wrapWithIntCast(node.cloneAndStealChildren))
           }
         }
@@ -2634,19 +3022,31 @@ namespace Skew {
     }
 
     def _patchNodeHelper(node Node) {
+      if _obfuscation.calls { _obfuscation.observeReference(node) }
+      if _obfuscation.calls && !_mangle && node.kind == .CALL && _isDirectEval(node.callValue) {
+        _preserveFunctionBindings = true
+      }
       if _obfuscation.integrity && node.kind == .NAME && node.symbol != null && node.isAssignTarget {
         _obfuscation.reassigned[node.symbol.id] = true
       }
-      if _obfuscation.bindImports && node.kind == .CALL && node.callValue.kind == .DOT && node.callValue.symbol != null {
-        var method = node.callValue.symbol.forwarded
-        if method.isImported && method.kind == .FUNCTION_INSTANCE &&
-            method.parent.kind == .OBJECT_CLASS && method.parent.isImported {
-          _usedImports[method.id] = method
+      if _obfuscation.bindImports && node.kind == .CALL {
+        var target = node.callValue
+        while target.kind == .PARAMETERIZE || target.kind == .CAST { target = target.firstChild }
+        if target.kind == .DOT && target.symbol != null {
+          var method = target.symbol.forwarded
+          if method.isImported && method.kind == .FUNCTION_INSTANCE &&
+              method.parent.kind == .OBJECT_CLASS && method.parent.isImported {
+            _usedImports[method.id] = method
+          }
         }
       }
       if _obfuscation.bindImports && node.kind == .NAME && node.symbol != null {
         var target = node.symbol.forwarded
-        if target.isImported && target.kind == .FUNCTION_GLOBAL { _usedImports[target.id] = target }
+        if target.isImported && target.kind == .FUNCTION_GLOBAL {
+          # Direct eval cannot be wrapped, and a captured binding named eval
+          # is illegal when the generated script runs in a strict context.
+          if !_isDirectEval(node) { _usedImports[target.id] = target }
+        }
       }
       switch node.kind {
         case .ADD, .SUBTRACT, .MULTIPLY, .DIVIDE, .REMAINDER, .UNSIGNED_SHIFT_RIGHT { _patchBinaryArithmetic(node) }
@@ -2675,7 +3075,7 @@ namespace Skew {
           case .HOOK { _peepholeMangleHook(node) }
           case .IF { _peepholeMangleIf(node) }
           case .INDEX { if !_obfuscation.strings { _peepholeMangleIndex(node) } }
-          case .PAIR { _peepholeManglePair(node) }
+          case .PAIR { if !_obfuscation.strings { _peepholeManglePair(node) } }
           case .WHILE { _peepholeMangleWhile(node) }
           default { if node.kind.isBinary { _peepholeMangleBinary(node) } }
         }

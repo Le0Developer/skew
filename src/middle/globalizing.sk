@@ -9,7 +9,7 @@ namespace Skew {
     }
 
     over run(context PassContext) {
-      var globalizeAllFunctions = context.options.globalizeAllFunctions
+      var globalizeAllFunctions = context.options.shouldGlobalizeFunctions
       var virtualLookup = globalizeAllFunctions || context.options.isAlwaysInlinePresent ? VirtualLookup.new(context.global) : null
       var motionContext = Motion.Context.new
 
@@ -23,7 +23,8 @@ namespace Skew {
             symbol.parent.kind == .OBJECT_WRAPPED ||
             symbol.parent.kind == .OBJECT_INTERFACE && symbol.block != null ||
             symbol.parent.isImported && !symbol.isImported ||
-            (globalizeAllFunctions || symbol.isInliningForced) && !symbol.isImportedOrExported && !virtualLookup.isVirtual(symbol)) {
+            !context.options.noGlobalizeFunctions && (globalizeAllFunctions || symbol.isInliningForced) &&
+              !symbol.isImportedOrExported && !virtualLookup.isVirtual(symbol)) {
 
           var function = symbol.asFunctionSymbol
           function.kind = .FUNCTION_GLOBAL

@@ -17,7 +17,14 @@ namespace Skew.Obfuscating {
       if symbol == null || symbol.id in _symbols { return }
       _symbols[symbol.id] = true
       names[symbol.name] = true
-      if symbol.rename != null { names[symbol.rename] = true }
+      # The renaming pass consumes @rename into name before JS emission.
+      var dot = symbol.name.indexOf(".")
+      if dot >= 0 { names[symbol.name.slice(0, dot)] = true }
+      if symbol.rename != null {
+        names[symbol.rename] = true
+        var renamedDot = symbol.rename.indexOf(".")
+        if renamedDot >= 0 { names[symbol.rename.slice(0, renamedDot)] = true }
+      }
       if symbol.kind.isFunction {
         var function = symbol.asFunctionSymbol
         if function.parameters != null {
@@ -72,6 +79,9 @@ namespace Skew.Obfuscating {
 
     def _node(node Node) {
       remember(node.symbol)
+      # JS lowering can turn dynamic host accesses into bare references with
+      # no symbol. Generated temporaries must not capture those names either.
+      if node.kind == .NAME && node.symbol == null { names[node.asString] = true }
       for child = node.firstChild; child != null; child = child.nextSibling { _node(child) }
     }
 

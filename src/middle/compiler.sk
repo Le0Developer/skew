@@ -44,6 +44,7 @@ namespace Skew {
     var defines StringMap<Define> = {}
     var foldAllConstants = false
     var globalizeAllFunctions = false
+    var noGlobalizeFunctions = false
     var inlineAllFunctions = false
     var isAlwaysInlinePresent = false # This is set by the resolver
     # Direct compiler users may enable the umbrella; CLI/API expand it into
@@ -71,6 +72,7 @@ namespace Skew {
     var jsMangle = false
     var jsArrayRecords = false # Experimental representation for private scalar records
     var jsMinify = false
+    var jsStripComments = false
     var jsSourceMap = false
     var outputDirectory string = null
     var outputFile string = null
@@ -93,7 +95,7 @@ namespace Skew {
         WebAssemblyReceiverPass.new.onlyRunWhen(=> _continueAfterResolve && target is WebAssemblyTarget),
         ObfuscatingPass.new.onlyRunWhen(=> _continueAfterResolve && (obfuscate || encodeEnumValues || splitObjects || encodeBooleans || obfuscateReturnValues || shuffleEnumOrder || shuffleArgumentOrder || scrambleObjectLayout || encodeIntegers || obfuscateVirtualMethods)),
         LambdaConversionPass.new.onlyRunWhen(=> _continueAfterResolve && target.needsLambdaLifting),
-        InterfaceRemovalPass.new.onlyRunWhen(=> _continueAfterResolve && target.removeSingletonInterfaces && globalizeAllFunctions),
+        InterfaceRemovalPass.new.onlyRunWhen(=> _continueAfterResolve && target.removeSingletonInterfaces && shouldGlobalizeFunctions),
 
         # The call graph is used as a shortcut so the tree only needs to be scanned once for all call-based optimizations
         CallGraphPass.new.onlyRunWhen(=> _continueAfterResolve),
@@ -114,6 +116,10 @@ namespace Skew {
 
     def _continueAfterResolve bool {
       return !stopAfterResolve && !target.stopAfterResolve
+    }
+
+    def shouldGlobalizeFunctions bool {
+      return globalizeAllFunctions && !noGlobalizeFunctions
     }
 
     def createTargetFromExtension bool {

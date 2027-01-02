@@ -47,6 +47,8 @@ declare module "skew" {
     release?: boolean
     foldAllConstants?: boolean
     globalizeAllFunctions?: boolean
+    /** Preserve ordinary instance methods even in release mode. */
+    noGlobalizeFunctions?: boolean
     inlineAllFunctions?: boolean
     obfuscate?: boolean
     encodeEnumValues?: boolean

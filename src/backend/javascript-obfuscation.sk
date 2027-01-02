@@ -1,6 +1,7 @@
 namespace Skew {
-  # Allocate names after JS lowering and renaming, including locals that might
-  # otherwise shadow a closure helper. All state belongs to this emission.
+  # Emission temporaries are real symbols, allocated by the JS name mangler
+  # after lowering. Reserve all source locals as well as globals: a local in
+  # any function must not shadow a captured helper. No role is an identifier.
   class JavaScriptObfuscation {
     const expressions bool
     const calls bool
@@ -13,30 +14,49 @@ namespace Skew {
     const protectedTypes IntMap<bool> = {}
     const reassigned IntMap<bool> = {}
     const merged IntMap<int> = {}
+    const mergedSelectors IntMap<int> = {}
+    const addressTaken IntMap<bool> = {}
+    const functionAliases IntMap<int> = {}
+    const pinnedFunctions IntMap<bool> = {}
+    const sharedLocals IntMap<VariableSymbol> = {}
     const imports IntMap<int> = {}
     const bindings List<string> = []
     var inGroup = false
-    var prefix = "$"
-    def multiplex string { return prefix + "m" }
-    def state string { return prefix + "s" }
-    def constants string { return prefix + "c" }
-    def decoder string { return prefix + "d" }
-    def dispatch string { return prefix + "f" }
-    def table string { return prefix + "t" }
-    def pool string { return prefix + "p" }
-    def chars string { return prefix + "u" }
-    def iterator string { return prefix + "i" }
-    def cursor string { return prefix + "j" }
-    def clock string { return prefix + "now" }
-    def bound string { return prefix + "b" }
-    def usesConstants bool { return expressions || stateful }
+    var _allocateTemporary fn() VariableSymbol = null
+    const _temporaries StringMap<VariableSymbol> = {}
+    const _available List<VariableSymbol> = []
+    def multiplex string { return temporary("multiplex").name }
+    def state string { return temporary("state").name }
+    def mask string { return temporary("mask").name }
+    def constants string { return temporary("constants").name }
+    def decoder string { return temporary("decoder").name }
+    def dispatch string { return temporary("dispatch").name }
+    def table string { return temporary("table").name }
+    def pool string { return temporary("pool").name }
+    def chars string { return temporary("chars").name }
+    def iterator string { return temporary("iterator").name }
+    def clock string { return temporary("clock").name }
+    def failure string { return temporary("failure").name }
+    def bound string { return temporary("bound").name }
+    def nativeBind string { return temporary("nativeBind").name }
+    def nativeInvoke string { return temporary("nativeInvoke").name }
+    def hasCalls bool { return !_functions.isEmpty }
+    def decoy string { return temporary("decoy").name }
+    def witness string { return temporary("witness").name }
+    def nonce string { return temporary("nonce").name }
+    def predicateLeft string { return temporary("predicateLeft").name }
+    def predicateRight string { return temporary("predicateRight").name }
+    def usesConstants bool { return expressions || strings || stateful || deadCode }
     const _arithmetic StringMap<string> = {}
     var _usedIterator = false
     var _key = 0
     const _indices IntMap<int> = {}
     const _functions List<string> = []
+    const _tableValues List<string> = []
+    const _groupIndices IntMap<int> = {}
     const _strings StringMap<string> = {}
     const _units List<string> = []
+    const _slotKeys StringMap<int> = {}
 
     def new(options CompilerOptions) {
       expressions = options.obfuscate || options.jsObfuscateExpressions
@@ -49,33 +69,116 @@ namespace Skew {
       integrity = options.obfuscate || options.jsIntegrityTags
     }
 
-    def prepare(global ObjectSymbol) {
+    def prepare(allocate fn() VariableSymbol) {
+      _allocateTemporary = allocate
       if expressions || calls || strings || flatten || bindImports || deadCode || stateful || integrity {
         _key = Math.randomInRange(1, 32768)
-        for name in Obfuscating.NameInventory.new(global).names.keys {
-          while name.startsWith(prefix) { prefix += "$" }
+      }
+    }
+
+    def freshTemporary VariableSymbol {
+      if _available.isEmpty {
+        for i in 0..32 { _available.append(_allocateTemporary()) }
+        # Role-to-name assignments vary without bypassing the actual mangler.
+        _available.shuffle
+      }
+      var symbol = _available.last
+      _available.removeLast
+      return symbol
+    }
+
+    def temporary(role string) VariableSymbol {
+      if !(role in _temporaries) { _temporaries[role] = freshTemporary }
+      return _temporaries[role]
+    }
+
+    def counter(name string) string { return temporary("counter:" + name).name }
+
+    def selectorTest(value string, key int) string {
+      var salt = Math.randomInRange(1, 1073741824)
+      var bits = Math.randomInRange(1, 1073741824)
+      return "((" + value + "^" + salt.toString + ")&" + bits.toString + ")==" +
+        ((key ^ salt) & bits).toString + "&&((" + value + "^" + salt.toString + ")|" + bits.toString + ")==" +
+        ((key ^ salt) | bits).toString
+    }
+
+    # These small JS templates only contain identifier bindings/references,
+    # property access, and quoted literals. Rename their local bindings with
+    # temporary symbols too. @roles refer to captured emission temporaries.
+    def _template(source string, locals List<string>) string {
+      var names StringMap<VariableSymbol> = {}
+      for name in locals { names[name] = freshTemporary }
+      var result = StringBuilder.new
+      var i = 0
+      var afterDot = false
+      while i < source.count {
+        var start = i
+        var c = source[i++]
+        if c == '\'' || c == '"' {
+          while i < source.count {
+            var next = source[i++]
+            if next == '\\' && i < source.count { i++ }
+            else if next == c { break }
+          }
+          result.append(source.slice(start, i))
+          afterDot = false
+        } else if c == '@' || Renaming.isAlpha(c) || c == '$' {
+          while i < source.count && (Renaming.isAlpha(source[i]) || Renaming.isNumber(source[i]) || source[i] == '$') { i++ }
+          var word = source.slice(start + (c == '@' ? 1 : 0), i)
+          result.append(c == '@' ? temporary(word).name : !afterDot && word in names ? names[word].name : word)
+          afterDot = false
+        } else {
+          result.append(source.slice(start, i))
+          if c != ' ' && c != '\n' && c != '\t' { afterDot = c == '.' }
         }
       }
+      return result.toString
     }
 
     # Construct this outside the program closure so user symbols cannot
     # shadow the built-ins. A copied symbol descriptor alone is insufficient:
     # the receiver must be the same object registered at allocation.
-    def guard string { return prefix + "g" }
+    def guard string { return temporary("guard").name }
 
     def guardFactory string {
-      return "(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,seen=new WeakSet(),define=Object.defineProperty;" +
-        "return function(v,init){var id=m.get(v);" +
-        "if(init&&id===void 0){id=++n;define(v,k,{value:id});m.set(v,id)}" +
-        "if(id===void 0||v[k]!==id)bad=true;" +
-        "if(bad&&!seen.has(v)){seen.add(v);var keys=Object.keys(v),count=0;" +
-        "for(var i=0;i<keys.length&&count<3;i++){var d=Object.getOwnPropertyDescriptor(v,keys[i]);" +
-        "if(d&&d.writable&&typeof d.value==='number'&&isFinite(d.value)){" +
-        "define(v,keys[i],{value:d.value===0?1:-d.value});count++}}}return v}})()"
+      var delay = Math.randomInRange(16, 33)
+      var tail = Math.randomInRange(4, 13)
+      var word = Math.randomInRange(1, 1073741824)
+      var step = Math.randomInRange(1, 1073741824) | 1
+      return _template("(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,define=Object.defineProperty," +
+        "get=Function.prototype.call.bind(WeakMap.prototype.get)," +
+        "set=Function.prototype.call.bind(WeakMap.prototype.set),junk={__proto__:null},wait=" + delay.toString +
+        ",tail=" + tail.toString + ",word=" + word.toString + ";" +
+        "return function(v,init){if(v==null)return v;if(!bad){try{var id=get(m,v);" +
+        "if(init&&id===void 0){id=++n;define(v,k,{__proto__:null,value:id});set(m,v,id)}" +
+        "if(id===void 0||v[k]!==id)bad=true}catch(caught){bad=true}}" +
+        "if(!bad)return v;if(wait>0){wait--;return v}if(tail>0){tail--;word=(word+" + step.toString +
+        ")|0;junk[(word>>>27)&3]=word;return junk}return void 0}})()",
+        ["k", "m", "n", "bad", "define", "get", "set", "junk", "wait", "tail", "word", "v", "init", "id", "caught"])
+    }
+
+    # Capture pristine invocation operations outside user lexical scopes.
+    # Fetch a namespace method and its receiver together. Instance accessors
+    # are captured as getters and resolved on the actual receiver before args.
+    def bindFactory string {
+      return _template("(function(){var bind=Function.prototype.call.bind(Function.prototype.bind)," +
+        "invoke=Function.prototype.call.bind(Function.prototype.apply)," +
+        "descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,object=Object;" +
+        "return function(o,k,i){if(i){var base=object(o),d;while(base!=null){d=descriptor(base,k);if(d)break;base=prototype(base)}" +
+        "var getter=d&&d.get,f=getter?void 0:o[k];return function(receiver){if(receiver==null)return receiver[k];" +
+        "var method=getter?invoke(getter,receiver,[]):f;" +
+        "return function(){return invoke(method,receiver,arguments)}}}" +
+        "var f=k===void 0?o:o[k];return bind(f,k===void 0?void 0:o)}})()",
+        ["bind", "invoke", "descriptor", "prototype", "object", "o", "k", "i", "base", "d", "getter", "f", "receiver", "method"])
     }
 
     def checked(value string) string { return integrity ? guard + "(" + value + ")" : value }
     def tagged(value string) string { return integrity ? guard + "(" + value + ",1)" : value }
+
+    def clockFactory string {
+      return _template("(function(p){var now=p&&p.now;return typeof now=='function'?" +
+        "Function.prototype.call.bind(now,p):Date.now})(typeof performance=='undefined'?null:performance)", ["p", "now"])
+    }
 
     def stableLiteral(symbol Symbol) bool {
       if symbol == null || symbol.kind != .VARIABLE_LOCAL && symbol.kind != .VARIABLE_GLOBAL ||
@@ -86,17 +189,53 @@ namespace Skew {
 
     # Use helper arguments so calls, getters and increments are never repeated.
     # All identities below are over signed 32-bit integers.
+    def _logic(kind NodeKind, x string, y string, form int) string {
+      switch kind {
+        case .BITWISE_AND {
+          if form == 1 { return "~(~(" + x + ")|~(" + y + "))" }
+          if form == 2 { return "(((" + x + ")|(" + y + "))^((" + x + ")^(" + y + ")))" }
+          return "(" + x + "&" + y + ")"
+        }
+        case .BITWISE_OR {
+          if form == 1 { return "~(~(" + x + ")&~(" + y + "))" }
+          if form == 2 { return "(((" + x + ")^(" + y + "))+((" + x + ")&(" + y + ")))" }
+          return "(" + x + "|" + y + ")"
+        }
+        case .BITWISE_XOR {
+          if form == 1 { return "(((" + x + ")|(" + y + "))&~((" + x + ")&(" + y + ")))" }
+          if form == 2 { return "(((" + x + ")&~(" + y + "))|(~(" + x + ")&(" + y + ")))" }
+          return "(" + x + "^" + y + ")"
+        }
+      }
+      assert(false)
+      return null
+    }
+
     def arithmetic(kind NodeKind) string {
+      if kind != .ADD && kind != .SUBTRACT && kind != .BITWISE_XOR && kind != .BITWISE_OR && kind != .BITWISE_AND { return null }
+      var variant = Math.randomInRange(0, 9)
+      var role = "arithmetic" + (kind as int).toString + "v" + variant.toString
+      var name = temporary(role).name
+      if name in _arithmetic { return name }
+      var form = variant % 3
+      var logic = variant / 3
+      var and = _logic(.BITWISE_AND, "x", "y", logic)
+      var or = _logic(.BITWISE_OR, "x", "y", logic)
+      var xor = _logic(.BITWISE_XOR, "x", "y", logic)
       var body string
       switch kind {
-        case .ADD { body = "((x^y)+2*(x&y))|0" }
-        case .SUBTRACT { body = "((x^y)-2*(~x&y))|0" }
-        case .BITWISE_XOR { body = "((x|y)-(x&y))|0" }
-        case .BITWISE_OR { body = "(x+y-(x&y))|0" }
-        case .BITWISE_AND { body = "(x+y-(x|y))|0" }
+        case .ADD { body = form == 0 ? xor + "+2*(" + and + ")" : form == 1 ? or + "+" + and : "2*(" + or + ")-" + xor }
+        case .SUBTRACT {
+          var left = _logic(.BITWISE_AND, "x", "~y", logic)
+          var right = _logic(.BITWISE_AND, "~x", "y", logic)
+          body = form == 0 ? xor + "-2*(" + right + ")" : form == 1 ? "2*(" + left + ")-" + xor : left + "-" + right
+        }
+        case .BITWISE_XOR { body = form == 0 ? or + "-" + and : form == 1 ? "x+y-2*(" + and + ")" : "2*(" + or + ")-(x+y)" }
+        case .BITWISE_OR { body = form == 0 ? "x+y-" + and : form == 1 ? xor + "+" + and : "((x+y)+" + xor + ")/2" }
+        case .BITWISE_AND { body = form == 0 ? "x+y-" + or : form == 1 ? "((x+y)-" + xor + ")/2" : or + "-" + xor }
         default { return null }
       }
-      var name = prefix + "a" + (kind as int).toString
+      body = "(" + body + ")|0"
       # A field read during base construction can still be undefined.
       # For arithmetic preserve JS addition/subtraction before coercion.
       var setup = "x|=0;y|=0;"
@@ -104,77 +243,164 @@ namespace Skew {
         setup = "if(typeof x!='number'||typeof y!='number'||x!==(x|0)||y!==(y|0))return x" +
           (kind == .ADD ? "+" : "-") + "y;"
       }
-      _arithmetic[name] = "function " + name + "(x,y){" + setup + "return " + body + "}"
+      _arithmetic[name] = _template("function @" + role + "(x,y){" + setup + "return " + body + "}", ["x", "y"])
       return name
     }
 
     # Flipping bit zero adds or subtracts one from y. Compensate with
     # one x after imul, retaining the low 32 bits for large products.
     def multiply string {
-      var name = prefix + "mul"
-      _arithmetic[name] = "function " + name + "(f,x,y){x|=0;y|=0;return (f(x,y^1)+((y&1)?x:-x))|0}"
+      var name = temporary("multiply").name
+      if name in _arithmetic { return name }
+      _arithmetic[name] = _template("function @multiply(f,x,y){x|=0;y|=0;return (f(x,y^1)+((y&1)?x:-x))|0}", ["f", "x", "y"])
       return name
     }
 
     def helpers string {
       var text = "".join(_arithmetic.values)
       if _usedIterator {
-        # Capture a fresh cursor per batch. If a long pause expires it, keep
-        # the original batch so program results never depend on wall time.
-        text += "function " + iterator + "(a){var i=0,d=" + clock + "()+1000;" +
-          "return function(){if(" + clock + "()>d)i=a.length;return i<a.length?a[i++]:null}}"
-        text += "function " + iterator + "v(a,b){return b[b.length-1]===null?a:b}"
+        # Neither private storage nor its position maps escape this closure.
+        # A logical slot moves after every live read. The clock only covers
+        # that transaction, never time spent running application code.
+        text += _template("function @iterator(a,k){var limit=a.length,n=limit+2,p={__proto__:null},q={__proto__:null}," +
+          "copy={__proto__:null},bad=false,turn=0,c=@clock()>>>0;" +
+          "for(var x=0;x<limit;x++)copy[x]=a[x];a=copy;a[limit]=k;a[limit+1]=~k;" +
+          "for(var x=0;x<n;x++)p[x]=q[x]=x;" +
+          "function move(x,y){var v=a[x];a[x]=a[y];a[y]=v;" +
+          "var id=q[x];p[q[y]]=x;p[id]=y;q[x]=q[y];q[y]=id}" +
+          "for(var x=0;x<n;x++)move(x,(c+x)%n);" +
+          "return function(s,r,ticket){if(bad||turn>=9007199254740991||ticket!==++turn){bad=true;throw new @failure('Invalid stateful read')}" +
+          "var start=@clock(),id=(s^r^k)>>>0;" +
+          "if(id>=limit){bad=true;throw new @failure('Invalid stateful read')}" +
+          "var x=p[id],v=a[x],y=(c+x+1)%n;if(y===x)y=(y+1)%n;move(x,y);c=(c+1)>>>0;" +
+          "var elapsed=@clock()-start;if(!(elapsed>=0&&elapsed<=1000)){bad=true;throw new @failure('Invalid stateful read')}return v}}",
+          ["a", "k", "limit", "n", "p", "q", "copy", "bad", "turn", "c", "x", "move", "y", "v", "id", "s", "r", "ticket", "start", "elapsed"])
       }
       return text + decoderSource
     }
 
-    # All batches contain non-null values. A null final read indicates
-    # expiration, so the caller can discard the incomplete sequence.
     def batch(name string, values List<string>) string {
-      var array = "[" + ",".join(values) + "]"
-      if !stateful { return name + "=" + tagged(array) }
-      var assign = name + "=" + array
-      _usedIterator = true
-      var reads List<string> = []
-      for value in values { reads.append(cursor + "()") }
-      return cursor + "=" + iterator + "(" + assign + ")," + name + "=" +
-        tagged(iterator + "v(" + name + ",[" + ",".join(reads) + "])")
+      return name + "=" + openTable(name) + ",".join(values) + closeTable(name)
+    }
+
+    def _slotKey(name string) int {
+      if !(name in _slotKeys) { _slotKeys[name] = Math.randomInRange(1, 1073741824) }
+      return _slotKeys[name]
+    }
+
+    def openTable(name string) string {
+      if stateful { _usedIterator = true }
+      return (integrity ? guard + "(" : "") + (stateful ? iterator + "(" : "") + "["
+    }
+
+    def closeTable(name string) string {
+      return "]" + (stateful ? "," + _slotKey(name).toString + ")" : "") + (integrity ? ",1)" : "")
+    }
+
+    def access(name string, index string) string {
+      var value = checked(name)
+      if !stateful { return value + "[" + index + "]" }
+      var salt = Math.randomInRange(1, 1073741824)
+      var ticketName = counter(name)
+      return value + "(((" + index + ")^" + (_slotKey(name) ^ salt).toString + ")," + salt.toString +
+        ",++" + ticketName + ")"
     }
 
     def declaration(name string) string {
-      return "var " + name + (stateful ? "," + cursor : "") + ";"
-    }
-
-    def decoyGuard string {
-      var x = Math.randomInRange(1, 32768)
-      var temp = prefix + "z"
-      return "var " + temp + "=" + x.toString + ";if((" + temp + "*(" + temp + "+1))&1){"
+      return "var " + name + (stateful ? "," + counter(name) + "=0" : "") +
+        (deadCode && name == constants ? "," + witness + "," + predicateLeft + "," + predicateRight : "") + ";"
     }
 
     def decoyFallback string {
-      var temp = prefix + "z"
+      var temp = decoy
       var y = Math.randomInRange(1, 32768)
-      return temp + "=((" + temp + "^" + y.toString + ")*33)|0;"
+      return "var " + temp + "=" + witness + ";" + temp + "=((" + temp + "^" + y.toString + ")*33)|0;"
     }
 
     def register(function FunctionSymbol, name string) {
+      var group = merged.get(function.id, -1)
+      if group >= 0 {
+        var index = _groupIndices.get(group, -1)
+        if index < 0 {
+          index = _functions.count
+          _groupIndices[group] = index
+          _functions.append(access(multiplex, group.toString))
+        }
+        _indices[function.id] = index
+        return
+      }
       _indices[function.id] = _functions.count
       _functions.append(name)
     }
 
-    def selector(value Node) int {
-      if value.kind != .NAME || value.symbol == null { return -1 }
-      var index = _indices.get(value.symbol.forwarded.id, -1)
-      return index < 0 ? -1 : (index ^ _key)
+    def alias(variable VariableSymbol, function FunctionSymbol) {
+      functionAliases[variable.id] = function.id
+      if variable.id in addressTaken { addressTaken[function.id] = true }
+      if variable.isRenamed || variable.shouldKeepnames { pinnedFunctions[function.id] = true }
+    }
+
+    def observeReference(node Node) {
+      if node.kind != .NAME || node.symbol == null { return }
+      var symbol = node.symbol.forwarded
+      if symbol.isImportedOrExported || symbol.kind != .FUNCTION_GLOBAL && symbol.kind != .VARIABLE_GLOBAL { return }
+      var value = node
+      var parent = value.parent
+      while parent != null && (parent.kind == .PARAMETERIZE || parent.kind == .CAST) && parent.firstChild == value {
+        value = parent
+        parent = value.parent
+      }
+      if parent == null || parent.kind != .CALL || parent.callValue != value { addressTaken[symbol.id] = true }
+    }
+
+    # Freeze the permutation before emitting any bodies: recursive and forward
+    # calls inside a shared body must use exactly the same table as callers.
+    def prepareCalls {
+      var order List<int> = []
+      var slots IntMap<int> = {}
+      for i in 0.._functions.count { order.append(i) }
+      order.shuffle
+      for i in order {
+        slots[i] = _tableValues.count
+        _tableValues.append(_functions[i])
+      }
+      for id in _indices.keys { _indices[id] = slots[_indices[id]] }
+    }
+
+    def selector(value Node) string {
+      while value.kind == .PARAMETERIZE || value.kind == .CAST { value = value.firstChild }
+      if value.kind != .NAME || value.symbol == null { return null }
+      var id = value.symbol.forwarded.id
+      id = functionAliases.get(id, id)
+      var index = _indices.get(id, -1)
+      if index < 0 { return null }
+      # Each call site has its own pair of seeds. The table position depends
+      # on both, rather than a reusable function ID disguised by one XOR.
+      var r = Math.randomInRange(1, 1073741824)
+      var mix = r ^ (r >> 7)
+      var n = _functions.count
+      var slot = ((index - mix % n) + n) % n
+      var copies = Math.max(1, 1073741823 / n)
+      var s = (slot + Math.randomInRange(0, copies) * n) ^ _key
+      return s.toString + "," + r.toString + "," + mergedSelectors.get(id, 0).toString
+    }
+
+    def bindingPrelude string {
+      return (deadCode ? "var " + nonce + "=" + Math.randomInRange(1, 1073741824).toString + ";" : "") +
+        (bindings.isEmpty ? "" : declaration(bound) + batch(bound, bindings) + ";")
     }
 
     def prelude string {
       var text = ""
-      if !bindings.isEmpty { text += declaration(bound) + batch(bound, bindings) + ";" }
       if !_functions.isEmpty {
-        text += declaration(table) + batch(table, _functions) + ";"
-        text += "function \(dispatch)(s,a){var t=" + checked(table) +
-          ",f=t[(s^\(_key))%t.length];return f.apply(void 0,a)}"
+        text += declaration(table) + batch(table, _tableValues) + ";"
+        var s = freshTemporary.name
+        var r = freshTemporary.name
+        var k = freshTemporary.name
+        var a = freshTemporary.name
+        var f = freshTemporary.name
+        text += "function \(dispatch)(\(s),\(r),\(k),\(a)){var \(f)=" +
+          access(table, "((\(s)^\(_key))+(\(r)^(\(r)>>>7)))%" + _functions.count.toString) +
+          ";return \(k)?\(f)(\(k),\(a)):\(nativeInvoke)(\(f),void 0,\(a))}"
       }
       return text
     }
@@ -182,10 +408,13 @@ namespace Skew {
     # The declaration is hoisted so even global initializers can decode.
     def decoderSource string {
       if _units.isEmpty { return "" }
-      return "var \(pool),\(chars);function \(decoder)(i,n,k){" +
-        "\(chars)=\(chars)||''.constructor.fromCharCode.bind(''.constructor);" +
-        "var a=" + checked(pool + "||(" + pool + "=" + tagged("[" + ",".join(_units) + "]") + ")") +
-        ",s='',u;while(n--){k=(25173*k+13849)&65535;u=a[i++]^k;s+=\(chars)(u);k+=u}return s}"
+      var array = "[" + ",".join(_units) + "]"
+      if integrity { array = "@guard(" + array + ",1)" }
+      var value = "@pool||(@pool=" + array + ")"
+      if integrity { value = "@guard(" + value + ")" }
+      return _template("var @pool;function @decoder(i,n,k){" +
+        "var a=" + value +
+        ",s='',u;while(n--){k=(25173*k+13849)&65535;u=a[i++]^k;s+=@chars(u);k+=u}return s}", ["i", "n", "k", "a", "s", "u"])
     }
 
     def stringExpression(value string) string {
@@ -219,13 +448,71 @@ namespace Skew {
   # some of the same literals. No per-call state is shared across scopes.
   class JavaScriptConstants {
     const _options JavaScriptObfuscation
+    const _propertyName fn(Node) string
     const _integers IntMap<string> = {}
     const _literals StringMap<string> = {}
+    var _witnessA = -1
+    var _witnessB = -1
+    var _saltA = 0
+    var _saltB = 0
+
+    def _predicateTest(a string, b string, truth bool) string {
+      var left = "(" + a + "^" + _saltA.toString + ")"
+      var right = "(" + b + "^" + _saltB.toString + ")"
+      var key = (_saltA ^ _saltB).toString
+      var compare = truth ? "===" : "!=="
+      var test string
+      switch Math.randomInRange(0, 6) {
+        case 0 { test = "(" + a + "^" + b + ")" + compare + key }
+        case 1 { test = "((" + a + "|" + b + ")&~(" + a + "&" + b + "))" + compare + key }
+        case 2 { test = "((" + a + "&~" + b + ")|(~" + a + "&" + b + "))" + compare + key }
+        case 3 { test = "(" + left + "^" + right + ")" + compare + "0" }
+        case 4 {
+          var delta = Math.randomInRange(1, 1073741824).toString
+          test = "(" + left + "+" + delta + "|0)" + compare + "(" + right + "+" + delta + "|0)"
+        }
+        default {
+          var mask = Math.randomInRange(1, 1073741824).toString
+          test = "(" + left + "&" + mask + ")" + compare + "(" + right + "&" + mask + ")" +
+            (truth ? "&&" : "||") + "(" + left + "|" + mask + ")" + compare + "(" + right + "|" + mask + ")"
+        }
+      }
+      return test
+    }
+
+    def predicate(truth bool) string {
+      var a = _options.predicateLeft
+      var b = _options.predicateRight
+      return "(" + a + "=" + _options.access(_options.constants, _witnessA.toString) + "," +
+        b + "=" + _options.access(_options.constants, _witnessB.toString) + "," + _predicateTest(a, b, truth) + ")"
+    }
+
+    def decoyGuard string {
+      var a = _options.freshTemporary.name
+      var b = _options.freshTemporary.name
+      return "var " + a + "=" + _options.access(_options.constants, _witnessA.toString) + "," + b + "=" +
+        _options.access(_options.constants, _witnessB.toString) + ";if(" + _predicateTest(a, b, false) + "){"
+    }
 
     def setup(block Node) string {
+      return setupBlocks([block])
+    }
+
+    def setupBlocks(blocks List<Node>) string {
       var values List<string> = []
-      _collect(block, values)
-      return values.isEmpty ? "" : _options.batch(_options.constants, values)
+      for block in blocks { _collect(block, values) }
+      var init = ""
+      if _options.deadCode {
+        var step = Math.randomInRange(1, 1073741824) | 1
+        init = _options.witness + "=(" + _options.nonce + "=(" + _options.nonce + "+" + step.toString + ")|0),"
+        _saltA = Math.randomInRange(1, 1073741824)
+        _saltB = Math.randomInRange(1, 1073741824)
+        _witnessA = values.count
+        values.append("(" + _options.witness + "^" + _saltA.toString + ")")
+        _witnessB = values.count
+        values.append("(" + _options.witness + "^" + _saltB.toString + ")")
+      }
+      return values.isEmpty ? "" : init + _options.batch(_options.constants, values)
     }
 
     def literal(node Node) string {
@@ -234,27 +521,38 @@ namespace Skew {
       return null
     }
 
+    def property(name string) string { return _literals.get(name, null) }
+
+    def _string(value string, values List<string>) {
+      if value in _literals { return }
+      _literals[value] = "(" + _options.access(_options.constants, values.count.toString) + ")"
+      values.append(_options.strings && value != "" ? _options.stringExpression(value) : quoteString(value, .SHORTEST, .OCTAL_WORKAROUND))
+    }
+
+    def _number(value int, values List<string>) string {
+      var access = _options.access(_options.constants, values.count.toString)
+      values.append(_options.deadCode ? "(" + value.toString + "^" + _options.witness + ")" : value.toString)
+      return _options.deadCode ? "(" + access + "^" + _options.witness + ")" : access
+    }
+
     def _collect(node Node, values List<string>) {
       if node.kind == .LAMBDA { return }
-      var constants = _options.checked(_options.constants)
-      if node.parent != null && node.parent.kind == .PAIR && node.parent.firstValue == node { return }
-      if node.isString && !(node.asString in _literals) {
-        var value = node.asString
-        _literals[value] = "(\(constants)[\(values.count)])"
-        values.append(_options.strings && value != "" ? _options.stringExpression(value) : quoteString(value, .SHORTEST, .OCTAL_WORKAROUND))
+      if node.parent != null && node.parent.kind == .PAIR && node.parent.firstValue == node &&
+          (!_options.strings || node.isString && node.asString == "__proto__" ||
+            node.parent.symbol != null && node.parent.symbol.kind == .VARIABLE_INSTANCE) { return }
+      if node.isString { _string(node.asString, values) }
+      if _options.strings && (node.kind == .DOT || node.kind == .PAIR && node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE) {
+        _string(_propertyName(node), values)
       }
-      if node.isInt && !(node.asInt in _integers) {
-        var a = "\(constants)[\(values.count)]"
+      if node.isInt && (_options.expressions || _options.stateful || _options.deadCode) && !(node.asInt in _integers) {
         if _options.expressions {
           var mask = Math.randomInRange(1, 65536)
           if node.asInt < 0 { mask = -mask }
-          values.append((node.asInt - mask).toString)
-          var b = "\(constants)[\(values.count)]"
-          values.append(mask.toString)
+          var a = _number(node.asInt - mask, values)
+          var b = _number(mask, values)
           _integers[node.asInt] = "(((\(a)^\(b))+2*(\(a)&\(b)))|0)"
         } else {
-          values.append(node.asInt.toString)
-          _integers[node.asInt] = "(\(a))"
+          _integers[node.asInt] = "(" + _number(node.asInt, values) + ")"
         }
       }
       for child = node.firstChild; child != null; child = child.nextSibling { _collect(child, values) }
@@ -263,20 +561,38 @@ namespace Skew {
 
   # Re-emit a short run of existing statements without moving the live AST.
   # Stay within one function and avoid catch bindings, loop jumps and super.
-  class JavaScriptDecoy {
-    const _branches List<List<Node>> = []
-    const _other List<List<Node>> = []
+  class JavaScriptDecoySample {
+    const owner FunctionSymbol
+    const statements List<Node> = []
+  }
 
-    def choose(block Node) List<Node> {
+  class JavaScriptDecoy {
+    const _branches List<JavaScriptDecoySample> = []
+    const _other List<JavaScriptDecoySample> = []
+    var _owner FunctionSymbol = null
+
+    def safe(node Node) bool { return _size(node) <= 96 }
+
+    def collect(block Node, owner FunctionSymbol) {
+      _owner = owner
       _scan(block, false)
-      var runs = _branches.isEmpty ? _other : _branches
-      return runs.isEmpty ? null : runs[Math.randomInRange(0, runs.count)]
+    }
+
+    def choose(count int) List<JavaScriptDecoySample> {
+      var runs = _branches.clone
+      runs.shuffle
+      var other = _other.clone
+      other.shuffle
+      for sample in other { runs.append(sample) }
+      if runs.isEmpty { runs.append(JavaScriptDecoySample.new(_owner)) }
+      return runs.slice(0, Math.min(count, runs.count))
     }
 
     def _size(node Node) int {
-      if node.kind == .LAMBDA || node.kind == .SUPER { return 65 }
+      if node.kind == .LAMBDA || node.kind == .SUPER || node.kind == .TRY || node.kind == .CATCH ||
+          node.kind == .BREAK || node.kind == .CONTINUE { return 97 }
       var size = 1
-      for child = node.firstChild; child != null && size <= 64; child = child.nextSibling {
+      for child = node.firstChild; child != null && size <= 96; child = child.nextSibling {
         size += _size(child)
       }
       return size
@@ -284,23 +600,23 @@ namespace Skew {
 
     def _scan(block Node, branch bool) {
       if block == null { return }
-      var run List<Node> = null
+      var run JavaScriptDecoySample = null
       var remaining = 0
       for child = block.firstChild; child != null; child = child.nextSibling {
         if child.kind == .EXPRESSION || child.kind == .VARIABLES || child.kind == .THROW ||
             child.kind == .RETURN && child.returnValue != null {
           var size = _size(child)
-          if size > 64 {
+          if size > 96 {
             run = null
             continue
           }
-          if run == null || run.count == 4 || size > remaining {
-            run = []
+          if run == null || run.statements.count == 3 || size > remaining {
+            run = JavaScriptDecoySample.new(_owner)
             if branch { _branches.append(run) }
             else { _other.append(run) }
-            remaining = 64
+            remaining = 96
           }
-          run.append(child)
+          run.statements.append(child)
           remaining -= size
           continue
         }
@@ -327,11 +643,23 @@ namespace Skew {
     const node Node
     var next int
     const alternate int
+    var owner FunctionSymbol = null
+    var initializesArguments = false
   }
 
   # Build backwards from each continuation. Zero means normal function exit.
   class JavaScriptFlow {
     const steps List<JavaScriptFlowStep> = []
+    const entries IntMap<int> = {}
+
+    def append(function FunctionSymbol) {
+      var start = steps.count
+      var entry = build(function.block, 0, 0, 0)
+      var initialize = _add(null, entry, -1)
+      steps[initialize - 1].initializesArguments = true
+      for i in start..steps.count { steps[i].owner = function }
+      entries[function.id] = initialize
+    }
 
     def _add(node Node, next int, alternate int) int {
       steps.append(JavaScriptFlowStep.new(node, next, alternate))

@@ -57,9 +57,11 @@ namespace Skew.API {
     options.macros.configure(args)
     var release = !!args.release
     options.foldAllConstants = !!args.foldAllConstants || release
-    options.globalizeAllFunctions = !!args.globalizeAllFunctions || release
+    options.noGlobalizeFunctions = !!args.noGlobalizeFunctions
+    options.globalizeAllFunctions = (dynamic.typeof(args.globalizeAllFunctions) == "undefined" ? release : !!args.globalizeAllFunctions) && !options.noGlobalizeFunctions
     options.inlineAllFunctions = !!args.inlineAllFunctions || release
     var obfuscate = !!args.obfuscate
+    options.jsStripComments = dynamic.typeof(args.jsStripComments) == "undefined" ? obfuscate : !!args.jsStripComments
     options.encodeEnumValues = dynamic.typeof(args.encodeEnumValues) == "undefined" ? obfuscate : !!args.encodeEnumValues
     options.splitObjects = dynamic.typeof(args.splitObjects) == "undefined" ? obfuscate : !!args.splitObjects
     options.encodeBooleans = dynamic.typeof(args.encodeBooleans) == "undefined" ? obfuscate : !!args.encodeBooleans
@@ -77,7 +79,7 @@ namespace Skew.API {
     options.scrambleObjectLayout = dynamic.typeof(args.scrambleObjectLayout) == "undefined" ? obfuscate : !!args.scrambleObjectLayout
     options.encodeIntegers = dynamic.typeof(args.encodeIntegers) == "undefined" ? obfuscate : !!args.encodeIntegers
     options.obfuscateVirtualMethods = dynamic.typeof(args.obfuscateVirtualMethods) == "undefined" ? obfuscate : !!args.obfuscateVirtualMethods
-    options.jsMangle = !!args.jsMangle || (obfuscate ? dynamic.typeof(args.jsMangle) == "undefined" : release)
+    options.jsMangle = dynamic.typeof(args.jsMangle) == "undefined" ? obfuscate || release : !!args.jsMangle
     options.jsArrayRecords = !!args.jsArrayRecords
     options.jsMinify = !!args.jsMinify || release
     options.jsSourceMap = !!args.jsSourceMap

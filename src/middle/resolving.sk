@@ -329,8 +329,8 @@ namespace Skew.Resolving {
 
       # Add all mixins to the class
       if mixins != null {
-        if !_options.globalizeAllFunctions {
-          _log.semanticErrorMixinNeedsGlobalizeFunctions(mixins[0].range)
+        if !_options.shouldGlobalizeFunctions {
+          _log.semanticErrorMixinNeedsGlobalizeFunctions(mixins[0].range, _options.noGlobalizeFunctions)
         }
 
         for type in mixins {
