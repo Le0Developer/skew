@@ -1,0 +1,165 @@
+namespace Skew {
+  # Identify immutable lexical bindings before changing any function. A
+  # captured binding remains in its defining frame; each closure invocation
+  # can promote its reads into a fresh reader without consuming another
+  # invocation's cursor. Reassigned and loop-bound bindings stay ordinary.
+  class JavaScriptValues {
+    const _options JavaScriptObfuscation
+    const _cache TypeCache
+    const _directEval fn(Node) bool
+    const _functions List<FunctionSymbol> = []
+    const _seen IntMap<bool> = {}
+    const owners IntMap<int> = {}
+    const written IntMap<bool> = {}
+    const captured IntMap<bool> = {}
+    const _references IntMap<List<int>> = {}
+    var _eval = false
+
+    def run(global ObjectSymbol) {
+      _object(global)
+      if _eval { return }
+      for id in _references.keys {
+        if !(id in owners) { continue }
+        for owner in _references[id] {
+          if owner != owners[id] { captured[id] = true }
+        }
+      }
+      for function in _functions {
+        JavaScriptValuePlan.new(self, _options, _cache, function).run
+      }
+    }
+
+    def _object(object ObjectSymbol) {
+      for function in object.functions { _function(function) }
+      for variable in object.variables {
+        if variable.value != null { _scan(variable.value, null, false) }
+      }
+      for child in object.objects { _object(child) }
+    }
+
+    def _function(function FunctionSymbol) {
+      if function.id in _seen || function.block == null { return }
+      _seen[function.id] = true
+      _functions.append(function)
+      for argument in function.arguments { owners[argument.id] = function.id }
+      if function.this != null { written[function.this.id] = true }
+      _scan(function.block, function, false)
+    }
+
+    def _scan(node Node, function FunctionSymbol, repeated bool) {
+      if node.kind == .LAMBDA { _function(node.symbol.asFunctionSymbol)
+        return }
+      if node.kind.isLoop { repeated = true }
+      var symbol = node.symbol
+      if symbol != null && symbol.kind.isLocalOrArgumentVariable {
+        if node.kind == .VARIABLE || node.kind == .FOREACH || node.kind == .CATCH {
+          if function != null { owners[symbol.id] = function.id }
+          if repeated || node.kind != .VARIABLE { written[symbol.id] = true }
+        }
+        if node.kind == .NAME {
+          if node.isAssignTarget { written[symbol.id] = true }
+          if function != null {
+            if !(symbol.id in _references) { _references[symbol.id] = [] }
+            _references[symbol.id].append(function.id)
+          }
+        }
+      }
+      if node.kind == .CALL {
+        if _directEval(node.callValue) {
+          # Direct eval can observe bindings without explicit symbol reads.
+          _eval = true
+        }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling { _scan(child, function, repeated) }
+    }
+  }
+
+  # Only unconditional, finite reads enter a schedule. Symbols also read in
+  # branches, loops, handlers or short-circuit arms are excluded as a whole;
+  # otherwise skipping one such read could shift every later value. A
+  # return/throw may end a schedule early, but cannot skip into its middle.
+  class JavaScriptValuePlan {
+    const _inventory JavaScriptValues
+    const _options JavaScriptObfuscation
+    const _cache TypeCache
+    const _function FunctionSymbol
+    const _reads List<Node> = []
+    const _blocked IntMap<bool> = {}
+    const _declarations IntMap<Node> = {}
+    const _slots IntMap<int> = {}
+    const _symbols List<VariableSymbol> = []
+
+    def _collect(node Node, conditional bool) {
+      if node.kind == .LAMBDA { return }
+      var kind = node.kind
+      if kind.isLoop || kind == .TRY || kind == .SWITCH { conditional = true }
+      if kind == .VARIABLE && node.symbol != null {
+        var symbol = node.symbol.asVariableSymbol
+        if conditional || symbol.value == null { _blocked[symbol.id] = true }
+        else { _declarations[symbol.id] = node }
+      }
+      if kind == .NAME && node.symbol != null && node.symbol.kind.isLocalOrArgumentVariable {
+        if conditional || node.isAssignTarget { _blocked[node.symbol.id] = true }
+        else { _reads.append(node) }
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        var skipped = (kind == .IF || kind == .HOOK || kind == .LOGICAL_AND || kind == .LOGICAL_OR || kind == .NULL_JOIN) && child != node.firstChild
+        _collect(child, conditional || skipped)
+      }
+    }
+
+    def _temporary VariableSymbol {
+      var symbol = _options.freshTemporary
+      symbol.kind = .VARIABLE_LOCAL
+      symbol.scope = _function.scope
+      symbol.parent = null
+      return symbol
+    }
+
+    def run {
+      _collect(_function.block, false)
+      for node in _reads {
+        var symbol = node.symbol.asVariableSymbol
+        if symbol.id in _blocked || symbol.id in _inventory.written || !(symbol.id in _inventory.owners) { continue }
+        var own = _inventory.owners[symbol.id] == _function.id
+        if own && (symbol.id in _inventory.captured || symbol.kind != .VARIABLE_ARGUMENT && !(symbol.id in _declarations)) { continue }
+        if !(symbol.id in _slots) { _slots[symbol.id] = 0
+          _symbols.append(symbol) }
+      }
+      if _symbols.isEmpty { return }
+      _symbols.shuffle
+      for i in 0.._symbols.count { _slots[_symbols[i].id] = i }
+      var key = Math.randomInRange(1, 256)
+      var reader = _temporary
+      var schedule = Node.new(.INITIALIZER_LIST).withType(.DYNAMIC)
+      for node in _reads {
+        var id = node.symbol.id
+        if !(id in _slots) { continue }
+        schedule.appendChild(_cache.createInt(_slots[id] ^ key))
+        node.become(Node.createCall(Node.createSymbolReference(reader)).withType(node.resolvedType))
+      }
+      reader.value = Node.createCall(Node.createSymbolReference(_options.valueReader))
+        .appendChild(schedule).appendChild(_cache.createInt(key)).withType(.DYNAMIC)
+      var prologue List<Node> = [Node.createVariables.appendChild(Node.createVariable(reader))]
+      for symbol in _symbols {
+        var register = Node.createCall(Node.createSymbolReference(reader))
+          .appendChild(_cache.createInt(_slots[symbol.id] ^ key)).withType(.DYNAMIC)
+        if _inventory.owners[symbol.id] == _function.id && symbol.kind != .VARIABLE_ARGUMENT {
+          # Replace the binding itself. Its initializer still executes once,
+          # at exactly its original declaration point, into private storage.
+          var declaration = _declarations[symbol.id]
+          register.appendChild(symbol.value.remove)
+          var discard = _temporary
+          discard.value = register
+          declaration.become(Node.createVariable(discard))
+        } else {
+          # Arguments and immutable upvalues are sampled per activation.
+          register.appendChild(Node.createSymbolReference(symbol))
+          prologue.append(Node.createExpression(register))
+        }
+      }
+      var i = prologue.count
+      while i > 0 { _function.block.prependChild(prologue[--i]) }
+    }
+  }
+}

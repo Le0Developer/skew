@@ -34,9 +34,7 @@ namespace Skew {
     def table string { return temporary("table").name }
     def pool string { return temporary("pool").name }
     def chars string { return temporary("chars").name }
-    def iterator string { return temporary("iterator").name }
     def clock string { return temporary("clock").name }
-    def failure string { return temporary("failure").name }
     def bound string { return temporary("bound").name }
     def nativeBind string { return temporary("nativeBind").name }
     def nativeInvoke string { return temporary("nativeInvoke").name }
@@ -46,9 +44,13 @@ namespace Skew {
     def nonce string { return temporary("nonce").name }
     def predicateLeft string { return temporary("predicateLeft").name }
     def predicateRight string { return temporary("predicateRight").name }
-    def usesConstants bool { return expressions || strings || stateful || deadCode }
+    def usesConstants bool { return expressions || strings || deadCode }
     const _arithmetic StringMap<string> = {}
     var _usedIterator = false
+    def valueReader VariableSymbol {
+      _usedIterator = true
+      return temporary("iterator")
+    }
     var _key = 0
     const _indices IntMap<int> = {}
     const _functions List<string> = []
@@ -56,7 +58,6 @@ namespace Skew {
     const _groupIndices IntMap<int> = {}
     const _strings StringMap<string> = {}
     const _units List<string> = []
-    const _slotKeys StringMap<int> = {}
 
     def new(options CompilerOptions) {
       expressions = options.obfuscate || options.jsObfuscateExpressions
@@ -72,7 +73,7 @@ namespace Skew {
     def prepare(allocate fn() VariableSymbol) {
       _allocateTemporary = allocate
       if expressions || calls || strings || flatten || bindImports || deadCode || stateful || integrity {
-        _key = Math.randomInRange(1, 32768)
+        _key = Math.randomInRange(1, 256)
       }
     }
 
@@ -87,16 +88,22 @@ namespace Skew {
       return symbol
     }
 
+    # Small dispatchers need only byte-sized labels. Grow the domain for
+    # larger programs, keeping it sparse enough for unique random choices.
+    def compactKeyLimit(count int) int {
+      var limit = 256
+      while limit / 4 < count && limit < 1073741824 { limit *= 2 }
+      return limit
+    }
+
     def temporary(role string) VariableSymbol {
       if !(role in _temporaries) { _temporaries[role] = freshTemporary }
       return _temporaries[role]
     }
 
-    def counter(name string) string { return temporary("counter:" + name).name }
-
     def selectorTest(value string, key int) string {
-      var salt = Math.randomInRange(1, 1073741824)
-      var bits = Math.randomInRange(1, 1073741824)
+      var salt = Math.randomInRange(1, 256)
+      var bits = Math.randomInRange(1, 256)
       return "((" + value + "^" + salt.toString + ")&" + bits.toString + ")==" +
         ((key ^ salt) & bits).toString + "&&((" + value + "^" + salt.toString + ")|" + bits.toString + ")==" +
         ((key ^ salt) | bits).toString
@@ -143,8 +150,8 @@ namespace Skew {
     def guardFactory string {
       var delay = Math.randomInRange(16, 33)
       var tail = Math.randomInRange(4, 13)
-      var word = Math.randomInRange(1, 1073741824)
-      var step = Math.randomInRange(1, 1073741824) | 1
+      var word = Math.randomInRange(1, 256)
+      var step = Math.randomInRange(1, 256) | 1
       return _template("(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,define=Object.defineProperty," +
         "get=Function.prototype.call.bind(WeakMap.prototype.get)," +
         "set=Function.prototype.call.bind(WeakMap.prototype.set),junk={__proto__:null},wait=" + delay.toString +
@@ -259,22 +266,18 @@ namespace Skew {
     def helpers string {
       var text = "".join(_arithmetic.values)
       if _usedIterator {
-        # Neither private storage nor its position maps escape this closure.
-        # A logical slot moves after every live read. The clock only covers
-        # that transaction, never time spent running application code.
-        text += _template("function @iterator(a,k){var limit=a.length,n=limit+2,p={__proto__:null},q={__proto__:null}," +
-          "copy={__proto__:null},bad=false,turn=0,c=@clock()>>>0;" +
-          "for(var x=0;x<limit;x++)copy[x]=a[x];a=copy;a[limit]=k;a[limit+1]=~k;" +
-          "for(var x=0;x<n;x++)p[x]=q[x]=x;" +
-          "function move(x,y){var v=a[x];a[x]=a[y];a[y]=v;" +
-          "var id=q[x];p[q[y]]=x;p[id]=y;q[x]=q[y];q[y]=id}" +
-          "for(var x=0;x<n;x++)move(x,(c+x)%n);" +
-          "return function(s,r,ticket){if(bad||turn>=9007199254740991||ticket!==++turn){bad=true;throw new @failure('Invalid stateful read')}" +
-          "var start=@clock(),id=(s^r^k)>>>0;" +
-          "if(id>=limit){bad=true;throw new @failure('Invalid stateful read')}" +
-          "var x=p[id],v=a[x],y=(c+x+1)%n;if(y===x)y=(y+1)%n;move(x,y);c=(c+1)>>>0;" +
-          "var elapsed=@clock()-start;if(!(elapsed>=0&&elapsed<=1000)){bad=true;throw new @failure('Invalid stateful read')}return v}}",
-          ["a", "k", "limit", "n", "p", "q", "copy", "bad", "turn", "c", "x", "move", "y", "v", "id", "s", "r", "ticket", "start", "elapsed"])
+        # A finite read schedule belongs to one activation, not an array in
+        # the source program. Registration preserves initializer evaluation
+        # points; zero-argument calls simply consume the next runtime value.
+        text += _template("function @iterator(p,k){var n=p.length,s={__proto__:null},v={__proto__:null}," +
+          "seen={__proto__:null},left={__proto__:null},c=0,bad=false,start=@clock();" +
+          "for(var i=0;i<n;i++){var id=p[i]^k;s[i]=id;left[id]=(left[id]||0)+1}p=null;" +
+          "return function(i,x){if(arguments.length){i^=k;if(bad||seen[i]||!left[i]){bad=true;v={__proto__:null};return null}" +
+          "seen[i]=true;v[i]=x;return null}var elapsed=@clock()-start;" +
+          "if(bad||c>=n||!(elapsed>=0&&elapsed<=1000)){bad=true;v={__proto__:null};return null}" +
+          "var id=s[c++];if(!seen[id]){bad=true;v={__proto__:null};return null}" +
+          "var x=v[id];delete s[c-1];if(!--left[id])delete v[id];return x}}",
+          ["p", "k", "n", "s", "v", "seen", "left", "c", "bad", "start", "i", "id", "x", "elapsed"])
       }
       return text + decoderSource
     }
@@ -283,37 +286,26 @@ namespace Skew {
       return name + "=" + openTable(name) + ",".join(values) + closeTable(name)
     }
 
-    def _slotKey(name string) int {
-      if !(name in _slotKeys) { _slotKeys[name] = Math.randomInRange(1, 1073741824) }
-      return _slotKeys[name]
-    }
-
     def openTable(name string) string {
-      if stateful { _usedIterator = true }
-      return (integrity ? guard + "(" : "") + (stateful ? iterator + "(" : "") + "["
+      return (integrity ? guard + "(" : "") + "["
     }
 
     def closeTable(name string) string {
-      return "]" + (stateful ? "," + _slotKey(name).toString + ")" : "") + (integrity ? ",1)" : "")
+      return "]" + (integrity ? ",1)" : "")
     }
 
     def access(name string, index string) string {
-      var value = checked(name)
-      if !stateful { return value + "[" + index + "]" }
-      var salt = Math.randomInRange(1, 1073741824)
-      var ticketName = counter(name)
-      return value + "(((" + index + ")^" + (_slotKey(name) ^ salt).toString + ")," + salt.toString +
-        ",++" + ticketName + ")"
+      return checked(name) + "[" + index + "]"
     }
 
     def declaration(name string) string {
-      return "var " + name + (stateful ? "," + counter(name) + "=0" : "") +
+      return "var " + name +
         (deadCode && name == constants ? "," + witness + "," + predicateLeft + "," + predicateRight : "") + ";"
     }
 
     def decoyFallback string {
       var temp = decoy
-      var y = Math.randomInRange(1, 32768)
+      var y = Math.randomInRange(1, 256)
       return "var " + temp + "=" + witness + ";" + temp + "=((" + temp + "^" + y.toString + ")*33)|0;"
     }
 
@@ -375,17 +367,17 @@ namespace Skew {
       if index < 0 { return null }
       # Each call site has its own pair of seeds. The table position depends
       # on both, rather than a reusable function ID disguised by one XOR.
-      var r = Math.randomInRange(1, 1073741824)
+      var r = Math.randomInRange(1, 256)
       var mix = r ^ (r >> 7)
       var n = _functions.count
       var slot = ((index - mix % n) + n) % n
-      var copies = Math.max(1, 1073741823 / n)
+      var copies = Math.max(1, (compactKeyLimit(n) - 1) / n)
       var s = (slot + Math.randomInRange(0, copies) * n) ^ _key
       return s.toString + "," + r.toString + "," + mergedSelectors.get(id, 0).toString
     }
 
     def bindingPrelude string {
-      return (deadCode ? "var " + nonce + "=" + Math.randomInRange(1, 1073741824).toString + ";" : "") +
+      return (deadCode ? "var " + nonce + "=" + Math.randomInRange(1, 256).toString + ";" : "") +
         (bindings.isEmpty ? "" : declaration(bound) + batch(bound, bindings) + ";")
     }
 
@@ -468,11 +460,11 @@ namespace Skew {
         case 2 { test = "((" + a + "&~" + b + ")|(~" + a + "&" + b + "))" + compare + key }
         case 3 { test = "(" + left + "^" + right + ")" + compare + "0" }
         case 4 {
-          var delta = Math.randomInRange(1, 1073741824).toString
+          var delta = Math.randomInRange(1, 256).toString
           test = "(" + left + "+" + delta + "|0)" + compare + "(" + right + "+" + delta + "|0)"
         }
         default {
-          var mask = Math.randomInRange(1, 1073741824).toString
+          var mask = Math.randomInRange(1, 256).toString
           test = "(" + left + "&" + mask + ")" + compare + "(" + right + "&" + mask + ")" +
             (truth ? "&&" : "||") + "(" + left + "|" + mask + ")" + compare + "(" + right + "|" + mask + ")"
         }
@@ -503,10 +495,10 @@ namespace Skew {
       for block in blocks { _collect(block, values) }
       var init = ""
       if _options.deadCode {
-        var step = Math.randomInRange(1, 1073741824) | 1
+        var step = Math.randomInRange(1, 256) | 1
         init = _options.witness + "=(" + _options.nonce + "=(" + _options.nonce + "+" + step.toString + ")|0),"
-        _saltA = Math.randomInRange(1, 1073741824)
-        _saltB = Math.randomInRange(1, 1073741824)
+        _saltA = Math.randomInRange(1, 256)
+        _saltB = Math.randomInRange(1, 256)
         _witnessA = values.count
         values.append("(" + _options.witness + "^" + _saltA.toString + ")")
         _witnessB = values.count
@@ -544,9 +536,9 @@ namespace Skew {
       if _options.strings && (node.kind == .DOT || node.kind == .PAIR && node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE) {
         _string(_propertyName(node), values)
       }
-      if node.isInt && (_options.expressions || _options.stateful || _options.deadCode) && !(node.asInt in _integers) {
+      if node.isInt && (_options.expressions || _options.deadCode) && !(node.asInt in _integers) {
         if _options.expressions {
-          var mask = Math.randomInRange(1, 65536)
+          var mask = Math.randomInRange(1, 256)
           if node.asInt < 0 { mask = -mask }
           var a = _number(node.asInt - mask, values)
           var b = _number(mask, values)

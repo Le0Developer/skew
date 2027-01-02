@@ -142,9 +142,8 @@ and works independently of `--release`.
 | `--js-flatten-control-flow` | `jsFlattenControlFlow` | Shuffles states for statements, branches, and nested `for` and `while` loops. Two local state shares change on every transition; edges encode differences from the current state. Preserves native exception handlers, switches, and loops whose jumps depend on those constructs. |
 | `--js-bind-imports` | `jsBindImports` | Captures imported functions and concrete prototype methods at startup using captured native invocation operations. Fetches namespace receivers once. Instance accessors retain their captured getter and resolve it on the actual receiver before evaluating call arguments. Constructors retain native construction. |
 | `--js-inject-dead-code` | `jsInjectDeadCode` | Samples real expression, declaration, throw and return runs, preferring branch bodies. Places multiple decoys among live statements or in dispatcher cases with guarded incoming edges; multiplexed groups can sample across their members. Guards vary across six relation-check families over paired witnesses from live constant storage. A per-activation mask also encodes live integer literals and seeds dispatcher state. Uses a small synthetic decoy only when no safe real sample exists. |
-| `--js-stateful-values` | `jsStatefulValues` | Keeps constants and enabled function, multiplex, and import tables behind private readers. Each live read changes the backing layout and both position maps. Synchronized sequence tickets reject replayed and out-of-order calls. Invalid selectors, tickets, or a pause longer than one second inside a lookup permanently invalidate that reader. There is no plaintext fallback. |
+| `--js-stateful-values` | `jsStatefulValues` | Promotes eligible immutable locals, arguments, and upvalue reads into private, finite sequential readers. Each zero-argument call consumes the next runtime value; extra calls shift subsequent reads. Existing arrays and generated lookup tables keep their ordinary indexing. Exhaustion or expiry returns `null`, without an out-of-order exception. |
 | `--js-integrity-tags` | `jsIntegrityTags` | Marks eligible private instances, storage records, stable literal arrays and objects, and generated lookup tables with non-enumerable numeric symbol properties. |
-| `--js-strip-comments` | `jsStripComments` | Removes explanatory comments independently of whitespace minification. Enabled by `--obfuscate`; explicit `false` restores the non-minified comment behavior. `--emit-comments` retains annotation lines written as `#@license ...` and other `#@...` comments. |
 
 Use `--no-globalize-functions` or `noGlobalizeFunctions: true` to preserve
 ordinary instance-method calls even with `--release` or
@@ -211,23 +210,37 @@ When direct `eval` is present and source mangling is off, named function
 bindings are retained for lexical reflection; ordinary calls still use the
 computed shared-body path.
 
-Stateful readers copy their input literals into private null-prototype storage;
-the backing values and position maps do not invoke inherited numeric accessors.
-This uses ES2015 object literal prototype semantics.
-They preserve the requested logical slot through loops, recursion,
-and independent closures while changing physical positions at runtime. They
-are random-access tables rather than a fixed-order iterator: a fixed sequence
-cannot represent arbitrary source branches and loops without changing results.
-Caller and reader counters advance together on every access. Replaying a
-previous call's arguments invalidates the reader and all subsequent reads.
-Tickets do not wrap at 32 bits; a reader permanently fails once its counter
-would exceed JavaScript's largest safe integer, preventing ticket reuse.
-The timeout uses a captured, receiver-bound `performance.now` when available,
-falling back to a captured `Date.now`. It covers an individual lookup only, so slow application code between
-lookups does not expire its constants. Non-finite or negative elapsed times
-also invalidate the reader. A failed reader throws
-`Error("Invalid stateful read")` on all subsequent reads, even if the clock is
-restored. Pausing inside a lookup can deliberately trigger this failure.
+Generated CFF labels use a compact power-of-two domain, starting at 256 and
+growing with the number of live and decoy states. Masks and transition increments
+use byte-sized values. Multiplex selectors likewise use a domain sized to the
+function count; call seeds, reader XOR keys, and opaque-predicate salts use small
+integers. These are obfuscation parameters, not cryptographic keys. String-pool
+encoding retains 16-bit code units to preserve Unicode.
+
+Stateful value promotion targets lexical bindings, not existing arrays. Eligible
+local initializers execute once at their original declaration points, registering
+their results in private storage instead of retaining the original local binding.
+Arguments and immutable upvalues are sampled per function activation. Reads become
+zero-argument reader calls in a fixed sequence, which may contain different
+objects, scalar values, and repeated references. Each invocation, including an
+escaping closure or recursive call, owns an independent reader. An extra call
+consumes the next value and shifts subsequent reads; there are no read indexes,
+caller tickets, or out-of-order errors.
+
+Reassigned bindings and bindings read in loops, branches, exception handlers,
+or conditional expression arms are conservatively excluded from a function's
+schedule. Captured locals remain in their defining frame; eligible upvalue reads
+can be promoted inside each closure invocation. Direct eval disables promotion
+because it can observe lexical bindings without explicit symbol references.
+Source arrays and compiler-generated constant, function, and import tables keep
+ordinary indexing. Private reader storage and schedules use null-prototype
+objects and require ES2015 object literal prototype semantics.
+
+Readers expire one second after creation, including time between calls. The clock
+is a captured, receiver-bound `performance.now` when available, falling back to
+a captured `Date.now`. Exhaustion, invalid elapsed time, and expiration latch the
+reader into returning `null`, even if the clock is restored. Long synchronous
+application work can therefore deliberately or accidentally expire a reader.
 
 These transformations target static inspection and increase the work needed to
 trace calls and values. They do not make client code or its data secret from

@@ -681,7 +681,7 @@
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_FLATTEN_CONTROL_FLOW, '--js-flatten-control-flow', 'Shuffle JavaScript statements using a state machine.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_BIND_IMPORTS, '--js-bind-imports', 'Bind imported JavaScript functions during initialization.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_INJECT_DEAD_CODE, '--js-inject-dead-code', 'Insert unreachable JavaScript branches.');
-    parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_STATEFUL_VALUES, '--js-stateful-values', 'Read JavaScript tables through changing private layouts and synchronized sequence tickets.');
+    parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_STATEFUL_VALUES, '--js-stateful-values', 'Promote eligible JavaScript locals and upvalues into finite sequential readers.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_INTEGRITY_TAGS, '--js-integrity-tags', 'Check private JavaScript objects and arrays using symbol tags.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.SHUFFLE_ENUM_ORDER, '--shuffle-enum-order', 'Randomize internal enum declaration order while preserving numeric values.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.SHUFFLE_ARGUMENT_ORDER, '--shuffle-argument-order', 'Randomize internal function argument order, excluding arrow functions.');
@@ -691,7 +691,6 @@
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_MANGLE, '--js-mangle', 'Transforms emitted JavaScript to be as small as possible. The "@export" annotation prevents renaming a symbol.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_ARRAY_RECORDS, '--js-array-records', 'Experimentally represent private scalar records as arrays. May reduce size at the cost of runtime performance.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_MINIFY, '--js-minify', 'Remove whitespace when compiling to JavaScript.');
-    parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_STRIP_COMMENTS, '--js-strip-comments', 'Remove explanatory JavaScript comments. --emit-comments retains annotation comments.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.JS_SOURCE_MAP, '--js-source-map', 'Generates a source map when targeting JavaScript. ' + 'The source map is saved with the ".map" extension in the same directory as the main output file.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.FOLD_CONSTANTS, '--fold-constants', 'Evaluates constants at compile time and removes dead code inside functions.');
     parser.define(Skew.Options.Type.BOOL, Skew.Option.INLINE_FUNCTIONS, '--inline-functions', 'Uses heuristics to automatically inline simple global functions.');
@@ -731,7 +730,6 @@
     options.globalizeAllFunctions = parser.boolForOption(Skew.Option.GLOBALIZE_FUNCTIONS, releaseFlag) && !options.noGlobalizeFunctions;
     options.inlineAllFunctions = parser.boolForOption(Skew.Option.INLINE_FUNCTIONS, releaseFlag);
     var obfuscateFlag = parser.boolForOption(Skew.Option.OBFUSCATE, false);
-    options.jsStripComments = parser.boolForOption(Skew.Option.JS_STRIP_COMMENTS, obfuscateFlag);
     options.encodeEnumValues = parser.boolForOption(Skew.Option.ENCODE_ENUM_VALUES, obfuscateFlag);
     options.splitObjects = parser.boolForOption(Skew.Option.SPLIT_OBJECTS, obfuscateFlag);
     options.encodeBooleans = parser.boolForOption(Skew.Option.ENCODE_BOOLEANS, obfuscateFlag);
@@ -1473,7 +1471,6 @@
     this._groupIndices = new Map();
     this._strings = new Map();
     this._units = [];
-    this._slotKeys = new Map();
     this.expressions = options.obfuscate || options.jsObfuscateExpressions;
     this.calls = options.obfuscate || options.jsObfuscateCalls;
     this.strings = options.obfuscate || options.jsObfuscateStrings;
@@ -1516,16 +1513,8 @@
     return this.temporary('chars').name;
   };
 
-  Skew.JavaScriptObfuscation.prototype.iterator = function() {
-    return this.temporary('iterator').name;
-  };
-
   Skew.JavaScriptObfuscation.prototype.clock = function() {
     return this.temporary('clock').name;
-  };
-
-  Skew.JavaScriptObfuscation.prototype.failure = function() {
-    return this.temporary('failure').name;
   };
 
   Skew.JavaScriptObfuscation.prototype.bound = function() {
@@ -1565,14 +1554,19 @@
   };
 
   Skew.JavaScriptObfuscation.prototype.usesConstants = function() {
-    return this.expressions || this.strings || this.stateful || this.deadCode;
+    return this.expressions || this.strings || this.deadCode;
+  };
+
+  Skew.JavaScriptObfuscation.prototype.valueReader = function() {
+    this._usedIterator = true;
+    return this.temporary('iterator');
   };
 
   Skew.JavaScriptObfuscation.prototype.prepare = function(allocate) {
     this._allocateTemporary = allocate;
 
     if (this.expressions || this.calls || this.strings || this.flatten || this.bindImports || this.deadCode || this.stateful || this.integrity) {
-      this._key = in_Math.randomInRange2(1, 32768);
+      this._key = in_Math.randomInRange2(1, 256);
     }
   };
 
@@ -1591,6 +1585,18 @@
     return symbol;
   };
 
+  // Small dispatchers need only byte-sized labels. Grow the domain for
+  // larger programs, keeping it sparse enough for unique random choices.
+  Skew.JavaScriptObfuscation.prototype.compactKeyLimit = function(count) {
+    var limit = 256;
+
+    while ((limit / 4 | 0) < count && limit < 1073741824) {
+      limit = __imul(limit, 2);
+    }
+
+    return limit;
+  };
+
   Skew.JavaScriptObfuscation.prototype.temporary = function(role) {
     if (!this._temporaries.has(role)) {
       in_StringMap.set(this._temporaries, role, this.freshTemporary());
@@ -1599,13 +1605,9 @@
     return in_StringMap.get1(this._temporaries, role);
   };
 
-  Skew.JavaScriptObfuscation.prototype.counter = function(name) {
-    return this.temporary('counter:' + name).name;
-  };
-
   Skew.JavaScriptObfuscation.prototype.selectorTest = function(value, key) {
-    var salt = in_Math.randomInRange2(1, 1073741824);
-    var bits = in_Math.randomInRange2(1, 1073741824);
+    var salt = in_Math.randomInRange2(1, 256);
+    var bits = in_Math.randomInRange2(1, 256);
     return '((' + value + '^' + salt.toString() + ')&' + bits.toString() + ')==' + ((key ^ salt) & bits).toString() + '&&((' + value + '^' + salt.toString() + ')|' + bits.toString() + ')==' + (key ^ salt | bits).toString();
   };
 
@@ -1679,8 +1681,8 @@
   Skew.JavaScriptObfuscation.prototype.guardFactory = function() {
     var delay = in_Math.randomInRange2(16, 33);
     var tail = in_Math.randomInRange2(4, 13);
-    var word = in_Math.randomInRange2(1, 1073741824);
-    var step = in_Math.randomInRange2(1, 1073741824) | 1;
+    var word = in_Math.randomInRange2(1, 256);
+    var step = in_Math.randomInRange2(1, 256) | 1;
     return this._template('(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,define=Object.defineProperty,' + 'get=Function.prototype.call.bind(WeakMap.prototype.get),' + 'set=Function.prototype.call.bind(WeakMap.prototype.set),junk={__proto__:null},wait=' + delay.toString() + ',tail=' + tail.toString() + ',word=' + word.toString() + ';' + 'return function(v,init){if(v==null)return v;if(!bad){try{var id=get(m,v);' + 'if(init&&id===void 0){id=++n;define(v,k,{__proto__:null,value:id});set(m,v,id)}' + 'if(id===void 0||v[k]!==id)bad=true}catch(caught){bad=true}}' + 'if(!bad)return v;if(wait>0){wait--;return v}if(tail>0){tail--;word=(word+' + step.toString() + ')|0;junk[(word>>>27)&3]=word;return junk}return void 0}})()', ['k', 'm', 'n', 'bad', 'define', 'get', 'set', 'junk', 'wait', 'tail', 'word', 'v', 'init', 'id', 'caught']);
   };
 
@@ -1841,10 +1843,10 @@
     var text = Array.from(this._arithmetic.values()).join('');
 
     if (this._usedIterator) {
-      // Neither private storage nor its position maps escape this closure.
-      // A logical slot moves after every live read. The clock only covers
-      // that transaction, never time spent running application code.
-      text += this._template('function @iterator(a,k){var limit=a.length,n=limit+2,p={__proto__:null},q={__proto__:null},' + 'copy={__proto__:null},bad=false,turn=0,c=@clock()>>>0;' + 'for(var x=0;x<limit;x++)copy[x]=a[x];a=copy;a[limit]=k;a[limit+1]=~k;' + 'for(var x=0;x<n;x++)p[x]=q[x]=x;' + 'function move(x,y){var v=a[x];a[x]=a[y];a[y]=v;' + 'var id=q[x];p[q[y]]=x;p[id]=y;q[x]=q[y];q[y]=id}' + 'for(var x=0;x<n;x++)move(x,(c+x)%n);' + "return function(s,r,ticket){if(bad||turn>=9007199254740991||ticket!==++turn){bad=true;throw new @failure('Invalid stateful read')}" + 'var start=@clock(),id=(s^r^k)>>>0;' + "if(id>=limit){bad=true;throw new @failure('Invalid stateful read')}" + 'var x=p[id],v=a[x],y=(c+x+1)%n;if(y===x)y=(y+1)%n;move(x,y);c=(c+1)>>>0;' + "var elapsed=@clock()-start;if(!(elapsed>=0&&elapsed<=1000)){bad=true;throw new @failure('Invalid stateful read')}return v}}", ['a', 'k', 'limit', 'n', 'p', 'q', 'copy', 'bad', 'turn', 'c', 'x', 'move', 'y', 'v', 'id', 's', 'r', 'ticket', 'start', 'elapsed']);
+      // A finite read schedule belongs to one activation, not an array in
+      // the source program. Registration preserves initializer evaluation
+      // points; zero-argument calls simply consume the next runtime value.
+      text += this._template('function @iterator(p,k){var n=p.length,s={__proto__:null},v={__proto__:null},' + 'seen={__proto__:null},left={__proto__:null},c=0,bad=false,start=@clock();' + 'for(var i=0;i<n;i++){var id=p[i]^k;s[i]=id;left[id]=(left[id]||0)+1}p=null;' + 'return function(i,x){if(arguments.length){i^=k;if(bad||seen[i]||!left[i]){bad=true;v={__proto__:null};return null}' + 'seen[i]=true;v[i]=x;return null}var elapsed=@clock()-start;' + 'if(bad||c>=n||!(elapsed>=0&&elapsed<=1000)){bad=true;v={__proto__:null};return null}' + 'var id=s[c++];if(!seen[id]){bad=true;v={__proto__:null};return null}' + 'var x=v[id];delete s[c-1];if(!--left[id])delete v[id];return x}}', ['p', 'k', 'n', 's', 'v', 'seen', 'left', 'c', 'bad', 'start', 'i', 'id', 'x', 'elapsed']);
     }
 
     return text + this.decoderSource();
@@ -1854,45 +1856,25 @@
     return name + '=' + this.openTable(name) + values.join(',') + this.closeTable(name);
   };
 
-  Skew.JavaScriptObfuscation.prototype._slotKey = function(name) {
-    if (!this._slotKeys.has(name)) {
-      in_StringMap.set(this._slotKeys, name, in_Math.randomInRange2(1, 1073741824));
-    }
-
-    return in_StringMap.get1(this._slotKeys, name);
-  };
-
   Skew.JavaScriptObfuscation.prototype.openTable = function(name) {
-    if (this.stateful) {
-      this._usedIterator = true;
-    }
-
-    return (this.integrity ? this.guard() + '(' : '') + (this.stateful ? this.iterator() + '(' : '') + '[';
+    return (this.integrity ? this.guard() + '(' : '') + '[';
   };
 
   Skew.JavaScriptObfuscation.prototype.closeTable = function(name) {
-    return ']' + (this.stateful ? ',' + this._slotKey(name).toString() + ')' : '') + (this.integrity ? ',1)' : '');
+    return ']' + (this.integrity ? ',1)' : '');
   };
 
   Skew.JavaScriptObfuscation.prototype.access = function(name, index) {
-    var value = this.checked(name);
-
-    if (!this.stateful) {
-      return value + '[' + index + ']';
-    }
-
-    var salt = in_Math.randomInRange2(1, 1073741824);
-    var ticketName = this.counter(name);
-    return value + '(((' + index + ')^' + (this._slotKey(name) ^ salt).toString() + '),' + salt.toString() + ',++' + ticketName + ')';
+    return this.checked(name) + '[' + index + ']';
   };
 
   Skew.JavaScriptObfuscation.prototype.declaration = function(name) {
-    return 'var ' + name + (this.stateful ? ',' + this.counter(name) + '=0' : '') + (this.deadCode && name == this.constants() ? ',' + this.witness() + ',' + this.predicateLeft() + ',' + this.predicateRight() : '') + ';';
+    return 'var ' + name + (this.deadCode && name == this.constants() ? ',' + this.witness() + ',' + this.predicateLeft() + ',' + this.predicateRight() : '') + ';';
   };
 
   Skew.JavaScriptObfuscation.prototype.decoyFallback = function() {
     var temp = this.decoy();
-    var y = in_Math.randomInRange2(1, 32768);
+    var y = in_Math.randomInRange2(1, 256);
     return 'var ' + temp + '=' + this.witness() + ';' + temp + '=((' + temp + '^' + y.toString() + ')*33)|0;';
   };
 
@@ -1997,17 +1979,17 @@
 
     // Each call site has its own pair of seeds. The table position depends
     // on both, rather than a reusable function ID disguised by one XOR.
-    var r = in_Math.randomInRange2(1, 1073741824);
+    var r = in_Math.randomInRange2(1, 256);
     var mix = r ^ r >> 7;
     var n = this._functions.length;
     var slot = ((index - (mix % n | 0) | 0) + n | 0) % n | 0;
-    var copies = Math.max(1, 1073741823 / n | 0);
+    var copies = Math.max(1, (this.compactKeyLimit(n) - 1 | 0) / n | 0);
     var s = slot + __imul(in_Math.randomInRange2(0, copies), n) ^ this._key;
     return s.toString() + ',' + r.toString() + ',' + (inlineArgument = this.mergedSelectors.get(id), inlineArgument !== void 0 ? inlineArgument : 0).toString();
   };
 
   Skew.JavaScriptObfuscation.prototype.bindingPrelude = function() {
-    return (this.deadCode ? 'var ' + this.nonce() + '=' + in_Math.randomInRange2(1, 1073741824).toString() + ';' : '') + (this.bindings.length == 0 ? '' : this.declaration(this.bound()) + this.batch(this.bound(), this.bindings) + ';');
+    return (this.deadCode ? 'var ' + this.nonce() + '=' + in_Math.randomInRange2(1, 256).toString() + ';' : '') + (this.bindings.length == 0 ? '' : this.declaration(this.bound()) + this.batch(this.bound(), this.bindings) + ';');
   };
 
   Skew.JavaScriptObfuscation.prototype.prelude = function() {
@@ -2122,13 +2104,13 @@
       }
 
       case 4: {
-        var delta = in_Math.randomInRange2(1, 1073741824).toString();
+        var delta = in_Math.randomInRange2(1, 256).toString();
         test = '(' + left + '+' + delta + '|0)' + compare + '(' + right + '+' + delta + '|0)';
         break;
       }
 
       default: {
-        var mask = in_Math.randomInRange2(1, 1073741824).toString();
+        var mask = in_Math.randomInRange2(1, 256).toString();
         test = '(' + left + '&' + mask + ')' + compare + '(' + right + '&' + mask + ')' + (truth ? '&&' : '||') + '(' + left + '|' + mask + ')' + compare + '(' + right + '|' + mask + ')';
         break;
       }
@@ -2164,10 +2146,10 @@
     var init = '';
 
     if (this._options.deadCode) {
-      var step = in_Math.randomInRange2(1, 1073741824) | 1;
+      var step = in_Math.randomInRange2(1, 256) | 1;
       init = this._options.witness() + '=(' + this._options.nonce() + '=(' + this._options.nonce() + '+' + step.toString() + ')|0),';
-      this._saltA = in_Math.randomInRange2(1, 1073741824);
-      this._saltB = in_Math.randomInRange2(1, 1073741824);
+      this._saltA = in_Math.randomInRange2(1, 256);
+      this._saltB = in_Math.randomInRange2(1, 256);
       this._witnessA = values.length;
       values.push('(' + this._options.witness() + '^' + this._saltA.toString() + ')');
       this._witnessB = values.length;
@@ -2225,9 +2207,9 @@
       this._string(this._propertyName(node), values);
     }
 
-    if (node.isInt() && (this._options.expressions || this._options.stateful || this._options.deadCode) && !this._integers.has(node.asInt())) {
+    if (node.isInt() && (this._options.expressions || this._options.deadCode) && !this._integers.has(node.asInt())) {
       if (this._options.expressions) {
-        var mask = in_Math.randomInRange2(1, 65536);
+        var mask = in_Math.randomInRange2(1, 256);
 
         if (node.asInt() < 0) {
           mask = -mask | 0;
@@ -5767,7 +5749,6 @@
     options.outputFile = this._context.options.outputDirectory != null ? this._context.options.outputDirectory + '/compiled.wasm.js' : this._context.options.outputFile;
     options.jsMangle = this._context.options.jsMangle;
     options.jsMinify = this._context.options.jsMinify;
-    options.jsStripComments = this._context.options.obfuscate || this._context.options.jsStripComments;
     options.foldAllConstants = this._context.options.foldAllConstants;
     options.inlineAllFunctions = this._context.options.inlineAllFunctions;
     options.globalizeAllFunctions = this._context.options.globalizeAllFunctions;
@@ -9834,6 +9815,12 @@
       return self._obfuscationTemporary();
     });
 
+    if (self._obfuscation.stateful) {
+      new Skew.JavaScriptValues(self._obfuscation, self._cache, function(node) {
+        return self._isDirectEval(node);
+      }).run(global);
+    }
+
     if (self._obfuscation.calls) {
       self._planMultiplexedFunctions(global);
 
@@ -9928,8 +9915,6 @@
     if (self._obfuscation.stateful) {
       closureParameters.push(self._obfuscation.clock());
       closureArguments.push(self._obfuscation.clockFactory());
-      closureParameters.push(self._obfuscation.failure());
-      closureArguments.push('Error');
     }
 
     // The entire body of code is wrapped in a closure for safety
@@ -10890,7 +10875,7 @@
 
   Skew.JavaScriptEmitter.prototype._emitComments = function(comments) {
     if (comments != null) {
-      if (!this._minify && !this._options.obfuscate && !this._options.jsStripComments) {
+      if (!this._minify) {
         for (var i1 = 0, list1 = comments, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
           var comment = in_List.get(list1, i1);
 
@@ -11241,13 +11226,14 @@
     in_List.shuffle(functions);
     this._multiplexWidth = in_Math.randomInRange2(4, 9);
     var keys = new Map();
+    var keyLimit = this._obfuscation.compactKeyLimit(functions.length);
 
     for (var i = 0, count1 = functions.length; i < count1; i = i + 1 | 0) {
       var function1 = in_List.get(functions, i);
-      var key = in_Math.randomInRange2(1, 1073741824);
+      var key = in_Math.randomInRange2(1, keyLimit);
 
       while (keys.has(key)) {
-        key = in_Math.randomInRange2(1, 1073741824);
+        key = in_Math.randomInRange2(1, keyLimit);
       }
 
       in_IntMap.set(keys, key, true);
@@ -11632,13 +11618,14 @@
     var ids = [];
     var used = new Map();
     in_IntMap.set(used, 0, true);
+    var keyLimit = this._obfuscation.compactKeyLimit(flow.steps.length + Math.min(decoys.length, flow.steps.length) | 0);
 
     for (var i = 0, count = flow.steps.length; i < count; i = i + 1 | 0) {
       order.push(i);
-      var id = in_Math.randomInRange2(1, 1073741824);
+      var id = in_Math.randomInRange2(1, keyLimit);
 
       while (used.has(id)) {
-        id = in_Math.randomInRange2(1, 1073741824);
+        id = in_Math.randomInRange2(1, keyLimit);
       }
 
       in_IntMap.set(used, id, true);
@@ -11652,10 +11639,10 @@
     decoys = in_List.slice2(decoys, 0, Math.min(decoys.length, choices.length));
 
     for (var i1 = 0, count1 = decoys.length; i1 < count1; i1 = i1 + 1 | 0) {
-      var id1 = in_Math.randomInRange2(1, 1073741824);
+      var id1 = in_Math.randomInRange2(1, keyLimit);
 
       while (used.has(id1)) {
-        id1 = in_Math.randomInRange2(1, 1073741824);
+        id1 = in_Math.randomInRange2(1, keyLimit);
       }
 
       in_IntMap.set(used, id1, true);
@@ -11667,8 +11654,8 @@
     in_List.shuffle(order);
     in_List.shuffle(ids);
     ids.unshift(0);
-    var initialMask = in_Math.randomInRange2(1, 65536);
-    var maskText = this._obfuscation.deadCode ? '(' + this._obfuscation.witness() + '&65535|1)' : initialMask.toString();
+    var initialMask = in_Math.randomInRange2(1, 256);
+    var maskText = this._obfuscation.deadCode ? '(' + this._obfuscation.witness() + '&255|1)' : initialMask.toString();
     var init = '(' + in_List.get(ids, entry).toString() + '^' + maskText + ')';
 
     if (functions != null) {
@@ -11809,9 +11796,9 @@
       this._emit((from ^ to).toString());
     }
 
-    var delta = in_Math.randomInRange2(1, 65536);
+    var delta = in_Math.randomInRange2(1, 256);
     var operation = Math.random() < 0.5 ? '+' : '^';
-    this._emit(')^(' + h + '=(' + h + operation + delta.toString() + ')&65535)');
+    this._emit(')^(' + h + '=(' + h + operation + delta.toString() + ')&255)');
   };
 
   Skew.JavaScriptEmitter.prototype._emitStatements = function(node) {
@@ -11996,10 +11983,10 @@
     }
 
     var name = this._mangleName(symbol);
-    var junk = in_Math.randomInRange2(1, 1073741824);
+    var junk = in_Math.randomInRange2(1, 256);
 
     while (junk == value.asInt()) {
-      junk = in_Math.randomInRange2(1, 1073741824);
+      junk = in_Math.randomInRange2(1, 256);
     }
 
     if (shape == 1) {
@@ -16478,6 +16465,286 @@
     return builder.buffer.join('');
   };
 
+  // Identify immutable lexical bindings before changing any function. A
+  // captured binding remains in its defining frame; each closure invocation
+  // can promote its reads into a fresh reader without consuming another
+  // invocation's cursor. Reassigned and loop-bound bindings stay ordinary.
+  Skew.JavaScriptValues = function(_options, _cache, _directEval) {
+    this._options = _options;
+    this._cache = _cache;
+    this._directEval = _directEval;
+    this._functions = [];
+    this._seen = new Map();
+    this.owners = new Map();
+    this.written = new Map();
+    this.captured = new Map();
+    this._references = new Map();
+    this._eval = false;
+  };
+
+  Skew.JavaScriptValues.prototype.run = function(global) {
+    this._object(global);
+
+    if (this._eval) {
+      return;
+    }
+
+    for (var i1 = 0, list1 = Array.from(this._references.keys()), count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var id = in_List.get(list1, i1);
+
+      if (!this.owners.has(id)) {
+        continue;
+      }
+
+      for (var i = 0, list = in_IntMap.get1(this._references, id), count = list.length; i < count; i = i + 1 | 0) {
+        var owner = in_List.get(list, i);
+
+        if (owner != in_IntMap.get1(this.owners, id)) {
+          in_IntMap.set(this.captured, id, true);
+        }
+      }
+    }
+
+    for (var i2 = 0, list2 = this._functions, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+      var $function = in_List.get(list2, i2);
+      new Skew.JavaScriptValuePlan(this, this._options, this._cache, $function).run();
+    }
+  };
+
+  Skew.JavaScriptValues.prototype._object = function(object) {
+    for (var i = 0, list = object.functions, count = list.length; i < count; i = i + 1 | 0) {
+      var $function = in_List.get(list, i);
+      this._function($function);
+    }
+
+    for (var i1 = 0, list1 = object.variables, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var variable = in_List.get(list1, i1);
+
+      if (variable.value != null) {
+        this._scan(variable.value, null, false);
+      }
+    }
+
+    for (var i2 = 0, list2 = object.objects, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+      var child = in_List.get(list2, i2);
+      this._object(child);
+    }
+  };
+
+  Skew.JavaScriptValues.prototype._function = function($function) {
+    if (this._seen.has($function.id) || $function.block == null) {
+      return;
+    }
+
+    in_IntMap.set(this._seen, $function.id, true);
+    this._functions.push($function);
+
+    for (var i = 0, list = $function.$arguments, count = list.length; i < count; i = i + 1 | 0) {
+      var argument = in_List.get(list, i);
+      in_IntMap.set(this.owners, argument.id, $function.id);
+    }
+
+    if ($function.$this != null) {
+      in_IntMap.set(this.written, $function.$this.id, true);
+    }
+
+    this._scan($function.block, $function, false);
+  };
+
+  Skew.JavaScriptValues.prototype._scan = function(node, $function, repeated) {
+    if (node.kind == Skew.NodeKind.LAMBDA) {
+      this._function(node.symbol.asFunctionSymbol());
+      return;
+    }
+
+    if (node.kind == Skew.NodeKind.FOR || node.kind == Skew.NodeKind.FOREACH || node.kind == Skew.NodeKind.WHILE) {
+      repeated = true;
+    }
+
+    var symbol = node.symbol;
+
+    if (symbol != null && (symbol.kind == Skew.SymbolKind.VARIABLE_ARGUMENT || symbol.kind == Skew.SymbolKind.VARIABLE_LOCAL)) {
+      if (node.kind == Skew.NodeKind.VARIABLE || node.kind == Skew.NodeKind.FOREACH || node.kind == Skew.NodeKind.CATCH) {
+        if ($function != null) {
+          in_IntMap.set(this.owners, symbol.id, $function.id);
+        }
+
+        if (repeated || node.kind != Skew.NodeKind.VARIABLE) {
+          in_IntMap.set(this.written, symbol.id, true);
+        }
+      }
+
+      if (node.kind == Skew.NodeKind.NAME) {
+        if (node.isAssignTarget()) {
+          in_IntMap.set(this.written, symbol.id, true);
+        }
+
+        if ($function != null) {
+          if (!this._references.has(symbol.id)) {
+            in_IntMap.set(this._references, symbol.id, []);
+          }
+
+          in_IntMap.get1(this._references, symbol.id).push($function.id);
+        }
+      }
+    }
+
+    if (node.kind == Skew.NodeKind.CALL) {
+      if (this._directEval(node.callValue())) {
+        // Direct eval can observe bindings without explicit symbol reads.
+        this._eval = true;
+      }
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._scan(child, $function, repeated);
+    }
+  };
+
+  // Only unconditional, finite reads enter a schedule. Symbols also read in
+  // branches, loops, handlers or short-circuit arms are excluded as a whole;
+  // otherwise skipping one such read could shift every later value. A
+  // return/throw may end a schedule early, but cannot skip into its middle.
+  Skew.JavaScriptValuePlan = function(_inventory, _options, _cache, _function) {
+    this._inventory = _inventory;
+    this._options = _options;
+    this._cache = _cache;
+    this._function = _function;
+    this._reads = [];
+    this._blocked = new Map();
+    this._declarations = new Map();
+    this._slots = new Map();
+    this._symbols = [];
+  };
+
+  Skew.JavaScriptValuePlan.prototype._collect = function(node, conditional) {
+    if (node.kind == Skew.NodeKind.LAMBDA) {
+      return;
+    }
+
+    var kind = node.kind;
+
+    if (kind == Skew.NodeKind.FOR || kind == Skew.NodeKind.FOREACH || kind == Skew.NodeKind.WHILE || kind == Skew.NodeKind.TRY || kind == Skew.NodeKind.SWITCH) {
+      conditional = true;
+    }
+
+    if (kind == Skew.NodeKind.VARIABLE && node.symbol != null) {
+      var symbol = node.symbol.asVariableSymbol();
+
+      if (conditional || symbol.value == null) {
+        in_IntMap.set(this._blocked, symbol.id, true);
+      }
+
+      else {
+        in_IntMap.set(this._declarations, symbol.id, node);
+      }
+    }
+
+    if (kind == Skew.NodeKind.NAME && node.symbol != null && (node.symbol.kind == Skew.SymbolKind.VARIABLE_ARGUMENT || node.symbol.kind == Skew.SymbolKind.VARIABLE_LOCAL)) {
+      if (conditional || node.isAssignTarget()) {
+        in_IntMap.set(this._blocked, node.symbol.id, true);
+      }
+
+      else {
+        this._reads.push(node);
+      }
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      var skipped = (kind == Skew.NodeKind.IF || kind == Skew.NodeKind.HOOK || kind == Skew.NodeKind.LOGICAL_AND || kind == Skew.NodeKind.LOGICAL_OR || kind == Skew.NodeKind.NULL_JOIN) && child != node.firstChild();
+      this._collect(child, conditional || skipped);
+    }
+  };
+
+  Skew.JavaScriptValuePlan.prototype._temporary = function() {
+    var symbol = this._options.freshTemporary();
+    symbol.kind = Skew.SymbolKind.VARIABLE_LOCAL;
+    symbol.scope = this._function.scope;
+    symbol.parent = null;
+    return symbol;
+  };
+
+  Skew.JavaScriptValuePlan.prototype.run = function() {
+    var inlineArgument;
+    this._collect(this._function.block, false);
+
+    for (var i2 = 0, list = this._reads, count = list.length; i2 < count; i2 = i2 + 1 | 0) {
+      var node = in_List.get(list, i2);
+      var symbol = node.symbol.asVariableSymbol();
+
+      if (this._blocked.has(symbol.id) || this._inventory.written.has(symbol.id) || !this._inventory.owners.has(symbol.id)) {
+        continue;
+      }
+
+      var own = in_IntMap.get1(this._inventory.owners, symbol.id) == this._function.id;
+
+      if (own && (this._inventory.captured.has(symbol.id) || symbol.kind != Skew.SymbolKind.VARIABLE_ARGUMENT && !this._declarations.has(symbol.id))) {
+        continue;
+      }
+
+      if (!this._slots.has(symbol.id)) {
+        in_IntMap.set(this._slots, symbol.id, 0);
+        this._symbols.push(symbol);
+      }
+    }
+
+    if (this._symbols.length == 0) {
+      return;
+    }
+
+    in_List.shuffle(this._symbols);
+
+    for (var i = 0, count1 = this._symbols.length; i < count1; i = i + 1 | 0) {
+      in_IntMap.set(this._slots, in_List.get(this._symbols, i).id, i);
+    }
+
+    var key = in_Math.randomInRange2(1, 256);
+    var reader = this._temporary();
+    var schedule = new Skew.Node(Skew.NodeKind.INITIALIZER_LIST).withType(Skew.Type.DYNAMIC);
+
+    for (var i3 = 0, list1 = this._reads, count2 = list1.length; i3 < count2; i3 = i3 + 1 | 0) {
+      var node1 = in_List.get(list1, i3);
+      var id = node1.symbol.id;
+
+      if (!this._slots.has(id)) {
+        continue;
+      }
+
+      schedule.appendChild(this._cache.createInt(in_IntMap.get1(this._slots, id) ^ key));
+      node1.become(Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).withType(node1.resolvedType));
+    }
+
+    reader.value = Skew.Node.createCall((inlineArgument = this._options.valueReader(), Skew.Node.createName(inlineArgument.name).withSymbol(inlineArgument).withType(inlineArgument.resolvedType))).appendChild(schedule).appendChild(this._cache.createInt(key)).withType(Skew.Type.DYNAMIC);
+    var prologue = [new Skew.Node(Skew.NodeKind.VARIABLES).appendChild(Skew.Node.createVariable(reader))];
+
+    for (var i4 = 0, list2 = this._symbols, count3 = list2.length; i4 < count3; i4 = i4 + 1 | 0) {
+      var symbol1 = in_List.get(list2, i4);
+      var register = Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).appendChild(this._cache.createInt(in_IntMap.get1(this._slots, symbol1.id) ^ key)).withType(Skew.Type.DYNAMIC);
+
+      if (in_IntMap.get1(this._inventory.owners, symbol1.id) == this._function.id && symbol1.kind != Skew.SymbolKind.VARIABLE_ARGUMENT) {
+        // Replace the binding itself. Its initializer still executes once,
+        // at exactly its original declaration point, into private storage.
+        var declaration = in_IntMap.get1(this._declarations, symbol1.id);
+        register.appendChild(symbol1.value.remove());
+        var discard = this._temporary();
+        discard.value = register;
+        declaration.become(Skew.Node.createVariable(discard));
+      }
+
+      else {
+        // Arguments and immutable upvalues are sampled per activation.
+        register.appendChild(Skew.Node.createSymbolReference(symbol1));
+        prologue.push(Skew.Node.createExpression(register));
+      }
+    }
+
+    var i1 = prologue.length;
+
+    while (i1 > 0) {
+      this._function.block.prependChild(in_List.get(prologue, i1 = i1 - 1 | 0));
+    }
+  };
+
   Skew.UnionFind = function() {
     this.parents = [];
   };
@@ -19814,36 +20081,35 @@
     JS_MANGLE: 11,
     JS_ARRAY_RECORDS: 12,
     JS_MINIFY: 13,
-    JS_STRIP_COMMENTS: 14,
-    JS_SOURCE_MAP: 15,
-    MESSAGE_LIMIT: 16,
-    NO_OUTPUT: 17,
-    OBFUSCATE: 18,
-    ENCODE_ENUM_VALUES: 19,
-    SPLIT_OBJECTS: 20,
-    ENCODE_BOOLEANS: 21,
-    OBFUSCATE_RETURN_VALUES: 22,
-    JS_OBFUSCATE_EXPRESSIONS: 23,
-    JS_OBFUSCATE_CALLS: 24,
-    JS_OBFUSCATE_STRINGS: 25,
-    JS_FLATTEN_CONTROL_FLOW: 26,
-    JS_BIND_IMPORTS: 27,
-    JS_INJECT_DEAD_CODE: 28,
-    JS_STATEFUL_VALUES: 29,
-    JS_INTEGRITY_TAGS: 30,
-    SHUFFLE_ENUM_ORDER: 31,
-    SHUFFLE_ARGUMENT_ORDER: 32,
-    SCRAMBLE_OBJECT_LAYOUT: 33,
-    ENCODE_INTEGERS: 34,
-    OBFUSCATE_VIRTUAL_METHODS: 35,
-    OUTPUT_DIRECTORY: 36,
-    OUTPUT_FILE: 37,
-    RELEASE: 38,
-    TARGET: 39,
-    VERBOSE: 40,
-    VERSION: 41,
-    WARNINGS_ARE_ERRORS: 42,
-    EMIT_COMMENTS: 43
+    JS_SOURCE_MAP: 14,
+    MESSAGE_LIMIT: 15,
+    NO_OUTPUT: 16,
+    OBFUSCATE: 17,
+    ENCODE_ENUM_VALUES: 18,
+    SPLIT_OBJECTS: 19,
+    ENCODE_BOOLEANS: 20,
+    OBFUSCATE_RETURN_VALUES: 21,
+    JS_OBFUSCATE_EXPRESSIONS: 22,
+    JS_OBFUSCATE_CALLS: 23,
+    JS_OBFUSCATE_STRINGS: 24,
+    JS_FLATTEN_CONTROL_FLOW: 25,
+    JS_BIND_IMPORTS: 26,
+    JS_INJECT_DEAD_CODE: 27,
+    JS_STATEFUL_VALUES: 28,
+    JS_INTEGRITY_TAGS: 29,
+    SHUFFLE_ENUM_ORDER: 30,
+    SHUFFLE_ARGUMENT_ORDER: 31,
+    SCRAMBLE_OBJECT_LAYOUT: 32,
+    ENCODE_INTEGERS: 33,
+    OBFUSCATE_VIRTUAL_METHODS: 34,
+    OUTPUT_DIRECTORY: 35,
+    OUTPUT_FILE: 36,
+    RELEASE: 37,
+    TARGET: 38,
+    VERBOSE: 39,
+    VERSION: 40,
+    WARNINGS_ARE_ERRORS: 41,
+    EMIT_COMMENTS: 42
   };
 
   Skew.DiagnosticKind = {
@@ -32717,90 +32983,6 @@
     return null;
   };
 
-  // Resolved types determine the WASM ABI: doubles use f64; integers, booleans,
-  // heap addresses, and foreign handles use i32.
-  Skew.WebAssemblyTarget = function() {
-    Skew.CompilerTarget.call(this);
-  };
-
-  __extends(Skew.WebAssemblyTarget, Skew.CompilerTarget);
-
-  Skew.WebAssemblyTarget.prototype.stopAfterResolve = function() {
-    return false;
-  };
-
-  Skew.WebAssemblyTarget.prototype.supportsNestedTypes = function() {
-    return true;
-  };
-
-  Skew.WebAssemblyTarget.prototype.needsLambdaLifting = function() {
-    return true;
-  };
-
-  Skew.WebAssemblyTarget.prototype.copyLoopCaptures = function() {
-    return false;
-  };
-
-  Skew.WebAssemblyTarget.prototype.stringEncoding = function() {
-    return Unicode.Encoding.UTF16;
-  };
-
-  Skew.WebAssemblyTarget.prototype.editOptions = function(options) {
-    options.define('TARGET', 'JAVASCRIPT');
-  };
-
-  Skew.WebAssemblyTarget.prototype.includeSources = function(sources) {
-    var start = Skew.NATIVE_LIBRARY_JS.indexOf('class string {');
-    var end = Skew.NATIVE_LIBRARY_JS.indexOf('class StringBuilder {');
-    sources.unshift(new Skew.Source('<native-js>', in_string.slice2(Skew.NATIVE_LIBRARY_JS, 0, start) + Skew.WASM_STRING_LIBRARY + in_string.slice1(Skew.NATIVE_LIBRARY_JS, end)));
-  };
-
-  Skew.WebAssemblyTarget.prototype.createEmitter = function(context) {
-    return new Skew.WebAssemblyEmitter(context);
-  };
-
-  Skew.TypeScriptTarget = function() {
-    Skew.CompilerTarget.call(this);
-  };
-
-  __extends(Skew.TypeScriptTarget, Skew.CompilerTarget);
-
-  Skew.TypeScriptTarget.prototype.stopAfterResolve = function() {
-    return false;
-  };
-
-  Skew.TypeScriptTarget.prototype.requiresIntegerSwitchStatements = function() {
-    return true;
-  };
-
-  Skew.TypeScriptTarget.prototype.supportsListForeach = function() {
-    return true;
-  };
-
-  Skew.TypeScriptTarget.prototype.supportsNestedTypes = function() {
-    return true;
-  };
-
-  Skew.TypeScriptTarget.prototype.removeSingletonInterfaces = function() {
-    return true;
-  };
-
-  Skew.TypeScriptTarget.prototype.stringEncoding = function() {
-    return Unicode.Encoding.UTF16;
-  };
-
-  Skew.TypeScriptTarget.prototype.editOptions = function(options) {
-    options.define('TARGET', 'JAVASCRIPT');
-  };
-
-  Skew.TypeScriptTarget.prototype.includeSources = function(sources) {
-    sources.unshift(new Skew.Source('<native-js>', Skew.NATIVE_LIBRARY_JS));
-  };
-
-  Skew.TypeScriptTarget.prototype.createEmitter = function(context) {
-    return new Skew.TypeScriptEmitter(context.log, context.options, context.cache);
-  };
-
   Skew.CPlusPlusTarget = function() {
     Skew.CompilerTarget.call(this);
   };
@@ -32925,6 +33107,90 @@
     return new Skew.LispTreeEmitter(context.options);
   };
 
+  // Resolved types determine the WASM ABI: doubles use f64; integers, booleans,
+  // heap addresses, and foreign handles use i32.
+  Skew.WebAssemblyTarget = function() {
+    Skew.CompilerTarget.call(this);
+  };
+
+  __extends(Skew.WebAssemblyTarget, Skew.CompilerTarget);
+
+  Skew.WebAssemblyTarget.prototype.stopAfterResolve = function() {
+    return false;
+  };
+
+  Skew.WebAssemblyTarget.prototype.supportsNestedTypes = function() {
+    return true;
+  };
+
+  Skew.WebAssemblyTarget.prototype.needsLambdaLifting = function() {
+    return true;
+  };
+
+  Skew.WebAssemblyTarget.prototype.copyLoopCaptures = function() {
+    return false;
+  };
+
+  Skew.WebAssemblyTarget.prototype.stringEncoding = function() {
+    return Unicode.Encoding.UTF16;
+  };
+
+  Skew.WebAssemblyTarget.prototype.editOptions = function(options) {
+    options.define('TARGET', 'JAVASCRIPT');
+  };
+
+  Skew.WebAssemblyTarget.prototype.includeSources = function(sources) {
+    var start = Skew.NATIVE_LIBRARY_JS.indexOf('class string {');
+    var end = Skew.NATIVE_LIBRARY_JS.indexOf('class StringBuilder {');
+    sources.unshift(new Skew.Source('<native-js>', in_string.slice2(Skew.NATIVE_LIBRARY_JS, 0, start) + Skew.WASM_STRING_LIBRARY + in_string.slice1(Skew.NATIVE_LIBRARY_JS, end)));
+  };
+
+  Skew.WebAssemblyTarget.prototype.createEmitter = function(context) {
+    return new Skew.WebAssemblyEmitter(context);
+  };
+
+  Skew.TypeScriptTarget = function() {
+    Skew.CompilerTarget.call(this);
+  };
+
+  __extends(Skew.TypeScriptTarget, Skew.CompilerTarget);
+
+  Skew.TypeScriptTarget.prototype.stopAfterResolve = function() {
+    return false;
+  };
+
+  Skew.TypeScriptTarget.prototype.requiresIntegerSwitchStatements = function() {
+    return true;
+  };
+
+  Skew.TypeScriptTarget.prototype.supportsListForeach = function() {
+    return true;
+  };
+
+  Skew.TypeScriptTarget.prototype.supportsNestedTypes = function() {
+    return true;
+  };
+
+  Skew.TypeScriptTarget.prototype.removeSingletonInterfaces = function() {
+    return true;
+  };
+
+  Skew.TypeScriptTarget.prototype.stringEncoding = function() {
+    return Unicode.Encoding.UTF16;
+  };
+
+  Skew.TypeScriptTarget.prototype.editOptions = function(options) {
+    options.define('TARGET', 'JAVASCRIPT');
+  };
+
+  Skew.TypeScriptTarget.prototype.includeSources = function(sources) {
+    sources.unshift(new Skew.Source('<native-js>', Skew.NATIVE_LIBRARY_JS));
+  };
+
+  Skew.TypeScriptTarget.prototype.createEmitter = function(context) {
+    return new Skew.TypeScriptEmitter(context.log, context.options, context.cache);
+  };
+
   Skew.Define = function(name, value) {
     this.name = name;
     this.value = value;
@@ -32963,7 +33229,6 @@
     self.jsMangle = false;
     self.jsArrayRecords = false;
     self.jsMinify = false;
-    self.jsStripComments = false;
     self.jsSourceMap = false;
     self.outputDirectory = null;
     self.outputFile = null;
@@ -33296,51 +33561,20 @@
     return this;
   };
 
-  Skew.WebAssemblyReceiverPass = function() {
+  Skew.LambdaConversionPass = function() {
     Skew.Pass.call(this);
   };
 
-  __extends(Skew.WebAssemblyReceiverPass, Skew.Pass);
+  __extends(Skew.LambdaConversionPass, Skew.Pass);
 
-  Skew.WebAssemblyReceiverPass.prototype.kind = function() {
-    return Skew.PassKind.WASM_RECEIVERS;
+  Skew.LambdaConversionPass.prototype.kind = function() {
+    return Skew.PassKind.LAMBDA_CONVERSION;
   };
 
-  Skew.WebAssemblyReceiverPass.prototype.run = function(context) {
-    this._object(context.global);
-  };
-
-  Skew.WebAssemblyReceiverPass.prototype._object = function(object) {
-    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
-      var child = in_List.get(list, i);
-      this._object(child);
-    }
-
-    for (var i1 = 0, list1 = object.functions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
-      var $function = in_List.get(list1, i1);
-
-      if ($function.$this != null) {
-        this._node($function.block, $function.$this);
-      }
-    }
-  };
-
-  Skew.WebAssemblyReceiverPass.prototype._node = function(node, receiver) {
-    if (node == null || node.kind == Skew.NodeKind.LAMBDA) {
-      return;
-    }
-
-    if (node.kind == Skew.NodeKind.NAME && node.symbol == null && node.asString() == 'this') {
-      // Bind the dynamic receiver before globalization and inlining can move
-      // this body. Native objects are recovered from the same heap pointer as
-      // typed self, preserving their identity through intermediate classes.
-      node.become(Skew.Node.createCast(Skew.Node.createSymbolReference(receiver), Skew.Node.createType(Skew.Type.DYNAMIC)).withType(Skew.Type.DYNAMIC).withRange(node.range));
-      return;
-    }
-
-    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
-      this._node(child, receiver);
-    }
+  Skew.LambdaConversionPass.prototype.run = function(context) {
+    var converter = new Skew.LambdaConversion.Converter(context.global, context.cache);
+    converter.copyLoopCaptures = context.options.target.copyLoopCaptures();
+    converter.run();
   };
 
   Skew.ParsingPass = function() {
@@ -33379,118 +33613,6 @@
     }
   };
 
-  // Identity crossing a host boundary does not expose a struct's members. Record
-  // source-level shape requests before obfuscation introduces opaque JS boxes.
-  Skew.WebAssemblyShapePass = function() {
-    Skew.Pass.call(this);
-    this._cache = null;
-  };
-
-  __extends(Skew.WebAssemblyShapePass, Skew.Pass);
-
-  Skew.WebAssemblyShapePass.prototype.kind = function() {
-    return Skew.PassKind.WASM_JS_SHAPES;
-  };
-
-  Skew.WebAssemblyShapePass.prototype.run = function(context) {
-    this._cache = context.cache;
-    this._object(context.global);
-  };
-
-  Skew.WebAssemblyShapePass.prototype._surface = function(type) {
-    if (type == null) {
-      return;
-    }
-
-    type = this._cache.unwrappedType(type);
-
-    if (type.kind == Skew.TypeKind.LAMBDA) {
-      this._surface(type.returnType);
-
-      for (var i = 0, list = type.argumentTypes, count = list.length; i < count; i = i + 1 | 0) {
-        var argument = in_List.get(list, i);
-        this._surface(argument);
-      }
-    }
-
-    if (type.substitutions != null) {
-      for (var i1 = 0, list1 = type.substitutions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
-        var substitution = in_List.get(list1, i1);
-        this._surface(substitution);
-      }
-    }
-
-    if (type.isClass() && !type.symbol.isImported()) {
-      type.symbol.asObjectSymbol().hasWasmJSShape = true;
-    }
-  };
-
-  Skew.WebAssemblyShapePass.prototype._object = function(object) {
-    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
-      var child = in_List.get(list, i);
-      this._object(child);
-    }
-
-    for (var i1 = 0, list1 = object.variables, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
-      var variable = in_List.get(list1, i1);
-
-      if (variable.isExported()) {
-        this._surface(variable.resolvedType);
-      }
-
-      this._node(variable.value);
-    }
-
-    for (var i3 = 0, list3 = object.functions, count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
-      var $function = in_List.get(list3, i3);
-
-      if ($function.isExported() || $function.isImported()) {
-        this._surface($function.resolvedType.returnType);
-
-        for (var i2 = 0, list2 = $function.$arguments, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
-          var argument = in_List.get(list2, i2);
-          this._surface(argument.resolvedType);
-        }
-      }
-
-      this._node($function.block);
-    }
-  };
-
-  Skew.WebAssemblyShapePass.prototype._node = function(node) {
-    if (node == null) {
-      return;
-    }
-
-    if (node.kind == Skew.NodeKind.CAST && node.resolvedType == Skew.Type.DYNAMIC) {
-      this._surface(node.castValue().resolvedType);
-    }
-
-    if (node.kind == Skew.NodeKind.THROW) {
-      this._surface(node.throwValue().resolvedType);
-    }
-
-    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
-      this._node(child);
-    }
-  };
-
-  Skew.LambdaConversionPass = function() {
-    Skew.Pass.call(this);
-  };
-
-  __extends(Skew.LambdaConversionPass, Skew.Pass);
-
-  Skew.LambdaConversionPass.prototype.kind = function() {
-    return Skew.PassKind.LAMBDA_CONVERSION;
-  };
-
-  Skew.LambdaConversionPass.prototype.run = function(context) {
-    var converter = new Skew.LambdaConversion.Converter(context.global, context.cache);
-    converter.copyLoopCaptures = context.options.target.copyLoopCaptures();
-    converter.run();
-  };
-
   Skew.EmittingPass = function() {
     Skew.Pass.call(this);
   };
@@ -33507,26 +33629,6 @@
     if (emitter != null) {
       emitter.visit(context.global);
       context.outputs = emitter.sources();
-    }
-  };
-
-  Skew.ResolvingPass = function() {
-    Skew.Pass.call(this);
-  };
-
-  __extends(Skew.ResolvingPass, Skew.Pass);
-
-  Skew.ResolvingPass.prototype.kind = function() {
-    return Skew.PassKind.RESOLVING;
-  };
-
-  Skew.ResolvingPass.prototype.run = function(context) {
-    context.cache.loadGlobals(context.log, context.global);
-    new Skew.Resolving.Resolver(context.global, context.options, new Map(context.options.defines), context.cache, context.log).resolve();
-
-    // The tree isn't fully resolved for speed reasons if code completion is requested
-    if (context.options.completionContext == null) {
-      context.isResolvePassComplete = true;
     }
   };
 
@@ -33733,6 +33835,169 @@
     }
 
     node.become(call.withRange(node.range));
+  };
+
+  Skew.WebAssemblyReceiverPass = function() {
+    Skew.Pass.call(this);
+  };
+
+  __extends(Skew.WebAssemblyReceiverPass, Skew.Pass);
+
+  Skew.WebAssemblyReceiverPass.prototype.kind = function() {
+    return Skew.PassKind.WASM_RECEIVERS;
+  };
+
+  Skew.WebAssemblyReceiverPass.prototype.run = function(context) {
+    this._object(context.global);
+  };
+
+  Skew.WebAssemblyReceiverPass.prototype._object = function(object) {
+    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
+      var child = in_List.get(list, i);
+      this._object(child);
+    }
+
+    for (var i1 = 0, list1 = object.functions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var $function = in_List.get(list1, i1);
+
+      if ($function.$this != null) {
+        this._node($function.block, $function.$this);
+      }
+    }
+  };
+
+  Skew.WebAssemblyReceiverPass.prototype._node = function(node, receiver) {
+    if (node == null || node.kind == Skew.NodeKind.LAMBDA) {
+      return;
+    }
+
+    if (node.kind == Skew.NodeKind.NAME && node.symbol == null && node.asString() == 'this') {
+      // Bind the dynamic receiver before globalization and inlining can move
+      // this body. Native objects are recovered from the same heap pointer as
+      // typed self, preserving their identity through intermediate classes.
+      node.become(Skew.Node.createCast(Skew.Node.createSymbolReference(receiver), Skew.Node.createType(Skew.Type.DYNAMIC)).withType(Skew.Type.DYNAMIC).withRange(node.range));
+      return;
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._node(child, receiver);
+    }
+  };
+
+  Skew.ResolvingPass = function() {
+    Skew.Pass.call(this);
+  };
+
+  __extends(Skew.ResolvingPass, Skew.Pass);
+
+  Skew.ResolvingPass.prototype.kind = function() {
+    return Skew.PassKind.RESOLVING;
+  };
+
+  Skew.ResolvingPass.prototype.run = function(context) {
+    context.cache.loadGlobals(context.log, context.global);
+    new Skew.Resolving.Resolver(context.global, context.options, new Map(context.options.defines), context.cache, context.log).resolve();
+
+    // The tree isn't fully resolved for speed reasons if code completion is requested
+    if (context.options.completionContext == null) {
+      context.isResolvePassComplete = true;
+    }
+  };
+
+  // Identity crossing a host boundary does not expose a struct's members. Record
+  // source-level shape requests before obfuscation introduces opaque JS boxes.
+  Skew.WebAssemblyShapePass = function() {
+    Skew.Pass.call(this);
+    this._cache = null;
+  };
+
+  __extends(Skew.WebAssemblyShapePass, Skew.Pass);
+
+  Skew.WebAssemblyShapePass.prototype.kind = function() {
+    return Skew.PassKind.WASM_JS_SHAPES;
+  };
+
+  Skew.WebAssemblyShapePass.prototype.run = function(context) {
+    this._cache = context.cache;
+    this._object(context.global);
+  };
+
+  Skew.WebAssemblyShapePass.prototype._surface = function(type) {
+    if (type == null) {
+      return;
+    }
+
+    type = this._cache.unwrappedType(type);
+
+    if (type.kind == Skew.TypeKind.LAMBDA) {
+      this._surface(type.returnType);
+
+      for (var i = 0, list = type.argumentTypes, count = list.length; i < count; i = i + 1 | 0) {
+        var argument = in_List.get(list, i);
+        this._surface(argument);
+      }
+    }
+
+    if (type.substitutions != null) {
+      for (var i1 = 0, list1 = type.substitutions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+        var substitution = in_List.get(list1, i1);
+        this._surface(substitution);
+      }
+    }
+
+    if (type.isClass() && !type.symbol.isImported()) {
+      type.symbol.asObjectSymbol().hasWasmJSShape = true;
+    }
+  };
+
+  Skew.WebAssemblyShapePass.prototype._object = function(object) {
+    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
+      var child = in_List.get(list, i);
+      this._object(child);
+    }
+
+    for (var i1 = 0, list1 = object.variables, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var variable = in_List.get(list1, i1);
+
+      if (variable.isExported()) {
+        this._surface(variable.resolvedType);
+      }
+
+      this._node(variable.value);
+    }
+
+    for (var i3 = 0, list3 = object.functions, count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+      var $function = in_List.get(list3, i3);
+
+      if ($function.isExported() || $function.isImported()) {
+        this._surface($function.resolvedType.returnType);
+
+        for (var i2 = 0, list2 = $function.$arguments, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+          var argument = in_List.get(list2, i2);
+          this._surface(argument.resolvedType);
+        }
+      }
+
+      this._node($function.block);
+    }
+  };
+
+  Skew.WebAssemblyShapePass.prototype._node = function(node) {
+    if (node == null) {
+      return;
+    }
+
+    if (node.kind == Skew.NodeKind.CAST && node.resolvedType == Skew.Type.DYNAMIC) {
+      this._surface(node.castValue().resolvedType);
+    }
+
+    if (node.kind == Skew.NodeKind.THROW) {
+      this._surface(node.throwValue().resolvedType);
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._node(child);
+    }
   };
 
   Skew.PassTimer = function(kind) {

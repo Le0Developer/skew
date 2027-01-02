@@ -1074,7 +1074,6 @@ namespace Skew {
       options.outputFile = _context.options.outputDirectory != null ? _context.options.outputDirectory + "/compiled.wasm.js" : _context.options.outputFile
       options.jsMangle = _context.options.jsMangle
       options.jsMinify = _context.options.jsMinify
-      options.jsStripComments = _context.options.obfuscate || _context.options.jsStripComments
       options.foldAllConstants = _context.options.foldAllConstants
       options.inlineAllFunctions = _context.options.inlineAllFunctions
       options.globalizeAllFunctions = _context.options.globalizeAllFunctions

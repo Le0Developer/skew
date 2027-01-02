@@ -58,7 +58,7 @@ const patterns = {
   jsFlattenControlFlow: /switch\(/,
   jsBindImports: /Function\.prototype\.bind/,
   jsInjectDeadCode: /[\w$]+=\([\w$]+=\([\w$]+\+\d+\)\|0\),/,
-  jsStatefulValues: /Invalid stateful read/,
+  jsStatefulValues: /\.length,[\w$]+=\{__proto__:null\}/,
 };
 for (const name of Object.keys(patterns)) {
   const code = compile({[name]: true});

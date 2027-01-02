@@ -282,6 +282,8 @@ def test_js():
   run_js('tests/native/js-obfuscation.js', ['out/skew-api.js'])
   run_js('tests/native/js-obfuscation-arithmetic.js', ['out/skew-api.js'])
   run_js('tests/native/js-obfuscation-stateful.js', ['out/skew-api.js'])
+  run_js('tests/native/js-obfuscation-stateful-bindings.js', ['out/skew-api.js'])
+  run_js('tests/native/js-obfuscation-small-keys.js', ['out/skew-api.js'])
   run_js('tests/native/js-obfuscation-imports.js', ['out/skew-api.js'])
   run_js('tests/native/js-obfuscation-strings.js', ['out/skew-api.js'])
   run_js('tests/native/js-obfuscation-names.js', ['out/skew-api.js'])

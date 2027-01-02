@@ -59,29 +59,25 @@ for (const options of [{jsObfuscateStrings: true}, {release: true, obfuscate: tr
 }
 
 
-// Full obfuscation must not ship explanatory source comments by default.
-// Explicitly retained annotation comments follow the existing minifier rule.
+// Comment removal follows minification, including the release preset.
+// Obfuscation alone does not introduce a separate comment-stripping option.
+for (const options of [{}, {obfuscate: true}, {jsMinify: true}, {release: true}]) {
 for (const emitComments of [false, true]) {
   const r = api.compile({inputs: [{name: 'comments.sk', contents: `
     # ImplementationDetailLeak
     #@license KeepNotice
     @export
     def run int { return 7 }
-  `}], target: 'js', obfuscate: true, jsMinify: false, emitComments});
+  `}], target: 'js', ...options, emitComments});
   assert.strictEqual(r.log.text, '');
   const code = r.outputs[0].contents;
-  assert(!code.includes('ImplementationDetailLeak'), code);
-  assert.strictEqual(code.includes('@license KeepNotice'), emitComments);
+  const minified = !!(options.release || options.jsMinify);
+  assert.strictEqual(code.includes('ImplementationDetailLeak'), !minified);
+  assert.strictEqual(code.includes('@license KeepNotice'), !minified || emitComments);
   const ctx = {};
   vm.runInNewContext(code, ctx);
   assert.strictEqual(ctx.run(), 7);
 }
-
-
-for (const options of [{jsStripComments: true}, {obfuscate: true, jsStripComments: false}]) {
-  const r = api.compile({inputs: [{name: 'override.sk', contents: '# ImplementationDetailLeak\n@export\ndef run int { return 7 }'}], target: 'js', jsMinify: false, ...options});
-  assert.strictEqual(r.log.text, '');
-  assert.strictEqual(r.outputs[0].contents.includes('ImplementationDetailLeak'), !options.jsStripComments);
 }
 // Capture the decoder primitive before application code or later hooks run,
 // even when the first encrypted string is not read until an exported call.

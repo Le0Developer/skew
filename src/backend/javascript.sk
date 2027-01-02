@@ -195,6 +195,7 @@ namespace Skew {
       for name in Obfuscating.NameInventory.new(global).names.keys { _obfuscationReservedNames[name] = 0 }
       if _options.jsHostThis != null { _obfuscationReservedNames[_options.jsHostThis] = 0 }
       _obfuscation.prepare(=> _obfuscationTemporary)
+      if _obfuscation.stateful { JavaScriptValues.new(_obfuscation, _cache, node => _isDirectEval(node)).run(global) }
       if _obfuscation.calls {
         _planMultiplexedFunctions(global)
         for function in global.functions {
@@ -256,8 +257,6 @@ namespace Skew {
       if _obfuscation.stateful {
         closureParameters.append(_obfuscation.clock)
         closureArguments.append(_obfuscation.clockFactory)
-        closureParameters.append(_obfuscation.failure)
-        closureArguments.append("Error")
       }
 
       # The entire body of code is wrapped in a closure for safety
@@ -1009,7 +1008,7 @@ namespace Skew {
 
     def _emitComments(comments List<Comment>) {
       if comments != null {
-        if !_minify && !_options.obfuscate && !_options.jsStripComments {
+        if !_minify {
           for comment in comments {
             for line in comment.lines {
               _emit(_indent + "//" + line + "\n")
@@ -1275,10 +1274,11 @@ namespace Skew {
       functions.shuffle
       _multiplexWidth = Math.randomInRange(4, 9)
       var keys IntMap<bool> = {}
+      var keyLimit = _obfuscation.compactKeyLimit(functions.count)
       for i in 0..functions.count {
         var function = functions[i]
-        var key = Math.randomInRange(1, 1073741824)
-        while key in keys { key = Math.randomInRange(1, 1073741824) }
+        var key = Math.randomInRange(1, keyLimit)
+        while key in keys { key = Math.randomInRange(1, keyLimit) }
         keys[key] = true
         _obfuscation.merged[function.id] = i / _multiplexWidth
         _obfuscation.mergedSelectors[function.id] = key
@@ -1544,10 +1544,11 @@ namespace Skew {
       var ids List<int> = []
       var used IntMap<bool> = {}
       used[0] = true
+      var keyLimit = _obfuscation.compactKeyLimit(flow.steps.count + Math.min(decoys.count, flow.steps.count))
       for i in 0..flow.steps.count {
         order.append(i)
-        var id = Math.randomInRange(1, 1073741824)
-        while id in used { id = Math.randomInRange(1, 1073741824) }
+        var id = Math.randomInRange(1, keyLimit)
+        while id in used { id = Math.randomInRange(1, keyLimit) }
         used[id] = true
         ids.append(id)
       }
@@ -1557,8 +1558,8 @@ namespace Skew {
       choices.shuffle
       decoys = decoys.slice(0, Math.min(decoys.count, choices.count))
       for i in 0..decoys.count {
-        var id = Math.randomInRange(1, 1073741824)
-        while id in used { id = Math.randomInRange(1, 1073741824) }
+        var id = Math.randomInRange(1, keyLimit)
+        while id in used { id = Math.randomInRange(1, keyLimit) }
         used[id] = true
         decoyIds.append(id)
         targets[choices[i]] = i
@@ -1567,8 +1568,8 @@ namespace Skew {
       order.shuffle
       ids.shuffle
       ids.prepend(0)
-      var initialMask = Math.randomInRange(1, 65536)
-      var maskText = _obfuscation.deadCode ? "(" + _obfuscation.witness + "&65535|1)" : initialMask.toString
+      var initialMask = Math.randomInRange(1, 256)
+      var maskText = _obfuscation.deadCode ? "(" + _obfuscation.witness + "&255|1)" : initialMask.toString
       var init = "(" + ids[entry].toString + "^" + maskText + ")"
       if functions != null {
         var selected = "0"
@@ -1668,9 +1669,9 @@ namespace Skew {
       } else {
         _emit((from ^ to).toString)
       }
-      var delta = Math.randomInRange(1, 65536)
+      var delta = Math.randomInRange(1, 256)
       var operation = Math.random < 0.5 ? "+" : "^"
-      _emit(")^(" + h + "=(" + h + operation + delta.toString + ")&65535)")
+      _emit(")^(" + h + "=(" + h + operation + delta.toString + ")&255)")
     }
 
     def _emitStatements(node Node) {
@@ -1799,8 +1800,8 @@ namespace Skew {
       if symbol == null || symbol.kind != .VARIABLE_LOCAL || symbol.isConst || symbol.resolvedType != _cache.intType ||
           value == null || !value.isInt { return false }
       var name = _mangleName(symbol)
-      var junk = Math.randomInRange(1, 1073741824)
-      while junk == value.asInt { junk = Math.randomInRange(1, 1073741824) }
+      var junk = Math.randomInRange(1, 256)
+      while junk == value.asInt { junk = Math.randomInRange(1, 256) }
       if shape == 1 {
         _emit(_indent + "if(" + _constants.predicate(false) + "){" + name + "=" + junk.toString + ";}" + _newline)
         _emitStatementCore(node)
