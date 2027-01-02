@@ -9,6 +9,8 @@ const source = `
   def offset(n int) int
   @export
   def shifted(n int) int { return offset(n) }
+  @export
+  def snapshot(a int, b int) int { return a + b + a }
   const step = (n int) => n + 1
   @neverinline
   def previous(n int) int { return n - 1 }
@@ -67,7 +69,7 @@ for (const name of Object.keys(patterns)) {
   }
   if (name === 'jsObfuscateCalls') assert.match(code, /&&\(\([\w$]+\^\d+\)\|\d+\)==/);
   if (name === 'jsObfuscateStrings') assert(!code.includes('snow'), code);
-  if (name === 'jsObfuscateExpressions') assert(code.includes('&&'), code);
+  if (name === 'jsObfuscateExpressions') assert(code.includes("!='number'"), code);
   // Multiplexed groups retain their common dispatcher when standalone CFF is off.
   if (name !== 'jsFlattenControlFlow') assert(!patterns[name].test(compile({obfuscate: true, [name]: false})));
 }
@@ -152,16 +154,16 @@ const flow = `
     return sum
   }
   @neverinline
-  def initial int { return 7 }
+  def initial(a int, b int) int { return a + b + a }
   @export
-  def total(n int) int { return recurse(n, initial) + loop(n) }
+  def total(n int) int { return recurse(n, initial(3, 1)) + loop(n) }
 `;
 for (const release of [false, true]) {
   let now = 0;
   const ctx = {Date: {now() { return now += 1; }}};
   const code = emit(flow, {release, jsObfuscateCalls: true, jsFlattenControlFlow: true,
     jsStatefulValues: true, jsInjectDeadCode: true});
-  assert.strictEqual((code.match(/&&\(\([\w$]+\^\d+\)\|\d+\)==\d/g) || []).length, 3);
+  assert.strictEqual((code.match(/&&\(\([\w$]+\^\d+\)\|\d+\)==\d/g) || []).length, 2);
   assert(!code.includes('continue'), code);
   assert(readerName(code));
   vm.runInNewContext(code + ';answer=total(6)', ctx, {timeout: 2000});
@@ -483,6 +485,9 @@ for (const release of [false, true]) {
   assert(adapter, code);
   const multiplex = adapter[1], group = +adapter[2], key = +adapter[3];
   const valid = new Set([...code.matchAll(new RegExp('return ' + escapeRegExp(multiplex) + '\\[\\d+\\]\\((\\d+),arguments\\);', 'g'))].map(m => +m[1]));
+  // Direct-only members have no adapter; their selectors still appear at
+  // computed call sites and can coincide with a flipped low byte bit.
+  for (const match of code.matchAll(/[\w$]+\(\d+,\d+,(\d+),\[/g)) valid.add(+match[1]);
   const ctx = {offset: n => n + 4};
   vm.runInNewContext(code.replace('})(this', `
     exports.testSelector = $testSelectorKey => ${multiplex}[${group}]($testSelectorKey, [4]);

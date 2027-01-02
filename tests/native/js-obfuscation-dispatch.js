@@ -28,8 +28,8 @@ for (const options of [{}, {release: true}, {jsStatefulValues: true}, {obfuscate
   const r = api.compile({inputs: [{name: 'dispatch.sk', contents: source}], target: 'js', jsObfuscateCalls: true, jsMangle: false, ...options});
   assert.strictEqual(r.log.text, '');
   const code = r.outputs[0].contents;
-  // Direct-only functions should not leave named bridges to selectors.
-  assert.doesNotMatch(code, /function (?:twice|descend)\s*\(/);
+  // Only a bounded subset is merged; other functions retain ordinary calls.
+  assert.match(code, /switch\(/);
   assert.match(code, /function direct\s*\(/);
   const ctx = {};
   vm.runInNewContext(code, ctx, {timeout: 2000});
@@ -67,7 +67,8 @@ for (const options of [{}, {release: true}, {jsStatefulValues: true}, {obfuscate
   const r = api.compile({inputs: [{name: 'groups.sk', contents: many}], target: 'js', jsObfuscateCalls: true, jsMangle: false, ...options});
   assert.strictEqual(r.log.text, '');
   const code = r.outputs[0].contents;
-  assert.doesNotMatch(code, /function stage\d+\s*\(/);
+  const ordinary = (code.match(/function stage\d+\s*\(/g) || []).length;
+  assert(ordinary >= 20 && ordinary < 30, ordinary);
   assert.match(code, /function preserved\s*\(/);
   const ctx = {};
   vm.runInNewContext(code, ctx, {timeout: 2000});
@@ -95,8 +96,7 @@ for (const options of [{}, {release: true}, {obfuscate: true}]) {
 }
 
 
-// A single private function still belongs in the shared-body table; it must
-// not fall back to a named function plus an index-only wrapper.
+// A singleton stays ordinary: a shared dispatcher would only add overhead.
 {
   const r = api.compile({inputs: [{name: 'single.sk', contents: `
     @neverinline
@@ -106,7 +106,8 @@ for (const options of [{}, {release: true}, {obfuscate: true}]) {
   `}], target: 'js', jsObfuscateCalls: true, jsMangle: false});
   assert.strictEqual(r.log.text, '');
   const code = r.outputs[0].contents;
-  assert.doesNotMatch(code, /function lonely\s*\(/);
+  assert.match(code, /function lonely\s*\(/);
+  assert.doesNotMatch(code, /switch\(/);
   const ctx = {};
   vm.runInNewContext(code, ctx, {timeout: 2000});
   assert.strictEqual(ctx.call(3), 6);

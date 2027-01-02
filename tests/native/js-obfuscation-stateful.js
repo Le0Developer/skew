@@ -6,7 +6,7 @@ const api = require(path.resolve(process.argv[2] || 'out/skew-api.js')).create()
 function fixture(options = {}) {
   const result = api.compile({inputs: [{name: 'stateful.sk', contents: `
     @export
-    def read(n int) int { return n + 7 }
+    def read(n int, m int) int { return n + m + n - m - n + 7 }
   `}], target: 'js', jsStatefulValues: true, ...options});
   assert.strictEqual(result.log.text, '');
   const code = result.outputs[0].contents;
@@ -50,7 +50,7 @@ for (const release of [false, true]) {
   assert.strictEqual(expired(), null);
   now = 0;
   assert.strictEqual(expired(), null);
-  assert.strictEqual(ctx.read(2), 9);
+  assert.strictEqual(ctx.read(2, 3), 9);
   ctx.Date.now = () => { throw Error('replacement clock used'); };
   assert.strictEqual(reader(ctx, [7], [0])(), 7);
 }
@@ -91,8 +91,8 @@ for (const options of [{}, {release: true}, {obfuscate: true}]) {
         get() { throw Error('private storage read intercepted'); },
         set() { throw Error('private storage write intercepted'); }
       })`, ctx);
-      assert.strictEqual(ctx.read(2), 9);
-      assert.strictEqual(ctx.read(-3), 4);
+      assert.strictEqual(ctx.read(2, 3), 9);
+      assert.strictEqual(ctx.read(-3, 3), 4);
     }
   }
 }

@@ -136,14 +136,14 @@ and works independently of `--release`.
 | `--shuffle-argument-order` | `shuffleArgumentOrder` | Reorders internal function parameters and updates callers. Arrow signatures stay fixed. |
 | `--obfuscate-virtual-methods` | `obfuscateVirtualMethods` | Adds dummy arguments and encodes integer returns consistently across related overrides and interface implementations. |
 | `--obfuscate-return-values` | `obfuscateReturnValues` | Hides eligible results among decoys drawn from locals, modified integers, and private counters. Updates callers while preserving public signatures and functions used as values. JavaScript and TypeScript allocate a new array per transformed return and can mix decoy types. |
-| `--js-obfuscate-expressions` | `jsObfuscateExpressions` | Rewrites eligible 32-bit additions, subtractions, multiplications, AND, OR, and XOR with mixed Boolean arithmetic. Addition, subtraction, AND, OR, and XOR choose among nine combinations of arithmetic and Boolean identities per call site, emitting only used variants. Combines expressions and branches and indexes repeated integers and strings through function-local arrays initialized inline where possible. |
-| `--js-obfuscate-calls` | `jsObfuscateCalls` | Interleaves basic blocks from eligible private global functions in a common shuffled dispatcher with shared argument/local registers and constant storage. Selector predicates constrain every bit and select an entry state. Direct calls reach shared groups through a shuffled computed table with fresh seed pairs, without named adapters. Function values and callbacks retain stable adapters and arity; pinned names and functions needing their original lexical scope retain ordinary entries invoked through a captured native primitive. |
-| `--js-obfuscate-strings` | `jsObfuscateStrings` | Decodes nonempty string expressions, ordinary object keys, dotted properties, and imported property paths from a shared seeded XOR pool, using a character constructor captured at startup. Uses ES2015 computed property names. Declaration names, root host bindings, comments, and the special dynamic `__proto__` literal syntax can remain visible. Anyone with the output can recover the strings. |
+| `--js-obfuscate-expressions` | `jsObfuscateExpressions` | Rewrites up to eight eligible integer operations per function or shared dispatcher as inline mixed Boolean arithmetic. Real mangled local temporaries evaluate operands once; there are no shared MBA wrapper functions. Addition, subtraction, AND, OR, and XOR vary across nine form combinations. Integer multiplication keeps the native 32-bit multiply primitive inside an inline identity. |
+| `--js-obfuscate-calls` | `jsObfuscateCalls` | Selects about one quarter of eligible private global functions, with a minimum of two when available, for groups of two to four members. Interleaves their basic blocks in shuffled dispatchers with shared registers and constants. Other functions keep direct calls. Singleton candidates stay ordinary. Selector checks constrain every bit; callbacks retain identity and arity. |
+| `--js-obfuscate-strings` | `jsObfuscateStrings` | Stores byte-encoded strings in a compact Base64URL pool using small seeds. UTF-16 code units use variable-length byte packing, preserving Unicode and lone surrogates. Decrypted strings are cached by pool offset across activations. Captures the character constructor at startup and encodes ordinary keys, properties, and imported paths. Plaintext is recoverable and retained in the private cache after first use. |
 | `--js-flatten-control-flow` | `jsFlattenControlFlow` | Shuffles states for statements, branches, and nested `for` and `while` loops. Two local state shares change on every transition; edges encode differences from the current state. Preserves native exception handlers, switches, and loops whose jumps depend on those constructs. |
-| `--js-bind-imports` | `jsBindImports` | Captures imported functions and concrete prototype methods at startup using captured native invocation operations. Fetches namespace receivers once. Instance accessors retain their captured getter and resolve it on the actual receiver before evaluating call arguments. Constructors retain native construction. |
+| `--js-bind-imports` | `jsBindImports` | Captures imported functions and known imported object methods with their actual receivers at startup. Distinct imported objects get distinct captures. Real constructors provide prototype methods; imported types need not have runtime constructors. Structural type-only methods resolve on the actual receiver when no capture source exists. Accessors run before arguments and native construction is preserved. |
 | `--js-inject-dead-code` | `jsInjectDeadCode` | Samples real expression, declaration, throw and return runs, preferring branch bodies. Places multiple decoys among live statements or in dispatcher cases with guarded incoming edges; multiplexed groups can sample across their members. Guards vary across six relation-check families over paired witnesses from live constant storage. A per-activation mask also encodes live integer literals and seeds dispatcher state. Uses a small synthetic decoy only when no safe real sample exists. |
-| `--js-stateful-values` | `jsStatefulValues` | Promotes eligible immutable locals, arguments, and upvalue reads into private, finite sequential readers. Each zero-argument call consumes the next runtime value; extra calls shift subsequent reads. Existing arrays and generated lookup tables keep their ordinary indexing. Exhaustion or expiry returns `null`, without an out-of-order exception. |
-| `--js-integrity-tags` | `jsIntegrityTags` | Marks eligible private instances, storage records, stable literal arrays and objects, and generated lookup tables with non-enumerable numeric symbol properties. |
+| `--js-stateful-values` | `jsStatefulValues` | Promotes values in about one quarter of eligible functions, excluding constructors. Each selected reader covers at most four immutable bindings and at least three reads. Calls consume the next runtime value; extra calls shift the sequence. Source arrays and generated tables keep ordinary indexing. Exhaustion or expiry returns null. |
+| `--js-integrity-tags` | `jsIntegrityTags` | Selects about one quarter of eligible private types and stable literal bindings for non-enumerable Symbol tags and private WeakMap identity tracking. All instances of a selected type are registered. Generated constant, function, import, string-pool, and cache tables are not tagged wholesale. |
 
 Use `--no-globalize-functions` or `noGlobalizeFunctions: true` to preserve
 ordinary instance-method calls even with `--release` or
@@ -163,7 +163,9 @@ the user's own names; there is no fixed helper prefix or role suffix.
 An explicit `jsMangle: false` is also respected when `release: true` supplies
 the other optimization defaults.
 
-Multiplexing uses its common dispatcher even when standalone control-flow
+Multiplexing applies a quarter-function selection budget rather than routing every
+private call through a dispatcher. Singleton candidates remain ordinary functions.
+Selected groups use their common dispatcher even when standalone control-flow
 flattening is disabled. Member activations have independent frames, so shared
 registers do not couple recursion or escaping closures across calls. Native
 exception regions and jump-sensitive loops remain structured inside cases.
@@ -183,7 +185,11 @@ to preserve `else` binding in minified output.
 Return obfuscation can update private counters using integer locals at a single
 site per function. A loop can execute that update more than once.
 
-Integrity checks require JavaScript `Symbol` and `WeakMap`. A failed identity
+Integrity selection is bounded to one quarter of eligible private types and literal
+bindings, rounded up. This reduces coverage as well as runtime overhead; it does not
+weaken identity validation for selected objects. Compiler-generated lookup tables
+and the string cache are excluded. Integrity checks require JavaScript `Symbol`
+and `WeakMap`. A failed identity
 check silently latches a failure state, including when a clone copied the
 symbol descriptor. After a randomized number of protected checks, the guard
 substitutes corrupted private storage and eventually undefined references.
@@ -197,9 +203,26 @@ does not authenticate contents or distinguish two already registered objects.
 Foreign inputs and public class instances are excluded. Use
 `--obfuscate --js-integrity-tags=false` to opt out.
 
-With import binding enabled, referenced imports must exist when the output loads.
-Later replacements and instance overrides of captured methods do not affect those calls.
-Methods with their own `call` or `bind` properties cannot redirect the capture.
+With import binding enabled, callable imports and known imported object receivers
+are captured when the output loads. Namespace and singleton objects such as
+`console` are used directly; they do not need a `prototype` property or a global
+`Console` constructor. Two imported objects described by the same Skew type keep
+separate method captures. Explicit mangled temporaries capture the receiver,
+member, and native bound function, which is called directly without a capture
+helper or import table. Getters on these known objects run once at startup.
+Their captured receivers are fetched once, and later
+receiver replacements or method overrides do not change those calls.
+
+For instance parameters, an available JavaScript constructor supplies its
+prototype methods. Qualified constructor paths may be absent. An imported class
+can also describe a non-constructor host object, which supplies the method
+directly. If the imported type is only a structural declaration with no runtime
+capture source, or its constructor installs the method on instances instead of
+providing a callable prototype member, lookup occurs on the actual receiver at call time. This fallback
+preserves per-object methods and getters, but cannot freeze methods before an
+instance is available. It therefore honors later changes on that receiver.
+
+Methods with their own `call` or `bind` properties cannot redirect invocation.
 Captured instance accessors run once per call, before argument evaluation.
 Their returned method runs on the same receiver. If an accessor returns a
 non-callable value, arguments still run before JavaScript reports the error.
@@ -214,9 +237,22 @@ Generated CFF labels use a compact power-of-two domain, starting at 256 and
 growing with the number of live and decoy states. Masks and transition increments
 use byte-sized values. Multiplex selectors likewise use a domain sized to the
 function count; call seeds, reader XOR keys, and opaque-predicate salts use small
-integers. These are obfuscation parameters, not cryptographic keys. String-pool
-encoding retains 16-bit code units to preserve Unicode.
+integers. These are obfuscation parameters, not cryptographic keys. String encoding
+uses 8-bit feedback keys and variable-length bytes for UTF-16 code units, packed
+into a Base64URL string rather than a decimal integer array. Each unique value
+is decoded once into a private null-prototype cache, including across function
+activations. This improves speed at the cost of retaining decoded plaintext.
+The decoder captures String.fromCharCode at startup and preserves all UTF-16
+code units, including unpaired surrogates.
 
+Stateful value promotion selects one quarter of eligible functions, rounded up,
+and promotes at most four bindings in each. Constructors and functions with fewer
+than two eligible bindings or three reads are excluded. Literal bindings already
+selected for integrity checks remain ordinary tagged bindings. This is a coverage
+budget, not a guarantee that every eligible variable is hidden.
+Selection also limits the function body to 96 AST nodes and requires the sequence
+to finish before a call or loop that could perform unbounded work. A long callee
+therefore cannot expire a reader that its caller still needs afterward.
 Stateful value promotion targets lexical bindings, not existing arrays. Eligible
 local initializers execute once at their original declaration points, registering
 their results in private storage instead of retaining the original local binding.

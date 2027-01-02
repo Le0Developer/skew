@@ -1,8 +1,118 @@
 const assert = require('assert');
 const path = require('path');
 const vm = require('vm');
-const {closureParameters} = require('./js-obfuscation-inspect');
 const api = require(path.resolve(process.argv[2] || 'out/skew-api.js')).create();
+// Imported classes can describe host singleton objects. Their Skew type
+// names need not exist as JavaScript constructors at all.
+for (const options of [{}, {release:true}, {obfuscate:true}]) {
+  const contents = `
+    @import
+    class Console { def log(n int) int }
+    @import
+    var console Console
+    @import
+    var other Console
+    @export
+    def run(n int) int { return console.log(n) + other.log(n) }
+  `;
+  const r=api.compile({target:'js',inputs:[{name:'singleton.sk',contents}],jsBindImports:true,...options});
+  assert.strictEqual(r.log.text,'');
+  assert(!r.outputs[0].contents.includes('console.prototype'));
+  assert(!r.outputs[0].contents.includes('Object.getOwnPropertyDescriptor'), 'Known objects still use the capture factory');
+  let getterCalls=0;
+  const originalLog=function(n){assert.strictEqual(this,console);return this.base+n;};
+  const console={base:7,get log(){getterCalls++;return originalLog;}};
+  const other={base:20,log(n){assert.strictEqual(this,other);return this.base+n;}};
+  const ctx={console,other}; // No global Console constructor.
+  vm.runInNewContext(r.outputs[0].contents,ctx);
+  assert.strictEqual(getterCalls,1);
+  assert.strictEqual(ctx.run(3),33);
+  assert.strictEqual(getterCalls,1);
+  Object.defineProperty(console,'log',{value(){throw Error('replacement getter used');}});
+  other.log=()=>{throw Error('replacement used');};
+  ctx.console={log(){throw Error('replacement receiver used');}};
+  assert.strictEqual(ctx.run(4),35);
+  assert.strictEqual(getterCalls,1);
+}
+// Namespace imports and imported class aliases may both denote an object
+// such as console. Neither requires that object to have a prototype field.
+for (const options of [{}, {release:true}, {obfuscate:true}]) {
+  for (const asClass of [false,true]) {
+    const contents=asClass ? `
+      @import
+      @rename("console")
+      class Console { def log(n int) int }
+      @export
+      def run(value Console,n int) int { return value.log(n) }
+    ` : `
+      @import
+      namespace console { def log(n int) int }
+      @export
+      def run(n int) int { return console.log(n) }
+    `;
+    const r=api.compile({target:'js',inputs:[{name:'console-object.sk',contents}],jsBindImports:true,...options});
+    assert.strictEqual(r.log.text,'');
+    const console={base:10,log(n){return this.base+n;}};
+    const ctx={console};vm.runInNewContext(r.outputs[0].contents,ctx);
+    assert.strictEqual(asClass?ctx.run(console,3):ctx.run(3),13);
+    console.log=()=>{throw Error('replacement used');};
+    assert.strictEqual(asClass?ctx.run(console,4):ctx.run(4),14);
+  }
+}
+// A structural imported type may exist only in Skew. Its actual receiver
+// supplies the method; getters still run before argument evaluation.
+for(const qualified of [false,true]) for(const options of [{},{release:true},{obfuscate:true}]) {
+  const contents=(qualified ? '@import\nnamespace Types { namespace missing { class Console { def log(n int) int } } }' : '@import\nclass Console { def log(n int) int }')+`
+    @import
+    def argument int
+    @export
+    def run(value ${qualified?'Types.missing.Console':'Console'}) int { return value.log(argument) }
+  `;
+  const r=api.compile({target:'js',inputs:[{name:'structural.sk',contents}],jsBindImports:true,...options});
+  assert.strictEqual(r.log.text,'');
+  const events=[];
+  const ctx={Types:{},argument(){events.push('argument');return 3;}};
+  vm.runInNewContext(r.outputs[0].contents,ctx);
+  for(const absent of [null,undefined]) assert.throws(()=>ctx.run(absent),e=>e.name==='TypeError');
+  assert.deepStrictEqual(events,[]);
+  const receiver={base:7,get log(){events.push('get');return function(n){assert.strictEqual(this,receiver);events.push('call');return this.base+n;};}};
+  assert.strictEqual(ctx.run(receiver),10);
+  assert.deepStrictEqual(events,['get','argument','call']);
+  assert.strictEqual(ctx.run({log(n){return n*2;}}),6);
+}
+// Known imported object paths are evaluated once, preserving that receiver
+// even if a later read of the host property would return a different object.
+for(const options of [{},{release:true},{obfuscate:true}]) {
+  const contents=`
+    @import
+    class Console { def log(n int) int }
+    @import
+    @rename("host.hiddenConsole")
+    var output Console
+    @export
+    def run(n int) int { return output.log(n) }
+  `;
+  const r=api.compile({target:'js',inputs:[{name:'object-path.sk',contents}],jsBindImports:true,...options});
+  assert.strictEqual(r.log.text,'');
+  let reads=0;
+  const receiver={base:9,log(n){assert.strictEqual(this,receiver);return this.base+n;}};
+  const ctx={host:{get hiddenConsole(){reads++;return receiver;}}};
+  vm.runInNewContext(r.outputs[0].contents,ctx);
+  assert.strictEqual(reads,1);
+  assert.strictEqual(ctx.run(3),12);assert.strictEqual(ctx.run(4),13);
+  assert.strictEqual(reads,1);
+}
+// Even a real constructor may install methods on instances rather than its
+// prototype. An absent prototype member cannot be captured as a function.
+for(const options of [{},{release:true},{obfuscate:true}]) {
+  const contents='@import\nclass Item { def read(n int) int }\n@export\ndef run(value Item,n int) int { return value.read(n) }';
+  const r=api.compile({target:'js',inputs:[{name:'instance-members.sk',contents}],jsBindImports:true,...options});
+  assert.strictEqual(r.log.text,'');
+  class Item { constructor(base){this.base=base;this.read=function(n){return this.base+n;};} }
+  const ctx={Item};vm.runInNewContext(r.outputs[0].contents,ctx);
+  assert.strictEqual(ctx.run(new Item(7),3),10);
+  assert.strictEqual(ctx.run(new Item(20),4),24);
+}
 const source = `
   @import
   namespace host {
@@ -13,6 +123,25 @@ const source = `
   @export
   def read(item Item, n int) int { return host.nested.read(n) + item.read(n) }
 `;
+for(const options of [{jsMangle:false},{jsMangle:true},{obfuscate:true}]) {
+  const contents=`
+    @import
+    @rename("a.hidden.Item")
+    class Item { def read(n int) int }
+    @export
+    def run(value Item,n int) int { return value.read(n) }
+  `;
+  const r=api.compile({target:'js',inputs:[{name:'class-path.sk',contents}],jsBindImports:true,...options});
+  assert.strictEqual(r.log.text,'');
+  let captures=0;
+  class Item { read(n){return this.base+n;} }
+  const ctx={a:{get hidden(){captures++;return {Item};}}};
+  vm.runInNewContext(r.outputs[0].contents,ctx);
+  assert.strictEqual(captures,1);
+  Item.prototype.read=()=>{throw Error('prototype replacement used');};
+  assert.strictEqual(ctx.run(Object.assign(new Item(),{base:8}),3),11);
+  assert.strictEqual(captures,1);
+}
 for (const generic of [false, true]) for (const options of [{}, {release: true}, {obfuscate: true}]) {
   const contents = generic ? source.replaceAll('def read(n int) int', 'def read<T>(n T) T').replaceAll('.read(n)', '.read<int>(n)') : source;
   const r = api.compile({inputs: [{name: 'imports.sk', contents}], target: 'js', jsBindImports: true, ...options});
@@ -120,7 +249,7 @@ for (const options of [{}, {jsStatefulValues: true, jsObfuscateStrings: true}, {
 // ES5 reflection APIs require an object, while primitive method access boxes
 // its receiver. Import capture must apply the same boxing before inspection.
 {
-  const r = api.compile({inputs: [{name: 'boxing.sk', contents: source}], target: 'js', jsBindImports: true});
+  const r = api.compile({inputs: [{name: 'boxing.sk', contents: '@export\ndef integer(n int) string { return n.toString }\n@export\ndef text(n string) string { return n.toString }'}], target: 'js', jsBindImports: true});
   assert.strictEqual(r.log.text, '');
   class Item { read(n) { return n; } }
   const ctx = vm.createContext({Item, host: {nested: {read: n => n}}});
@@ -131,9 +260,9 @@ for (const options of [{}, {jsStatefulValues: true, jsObfuscateStrings: true}, {
       return originalDescriptor(o,k);
     };
   `, ctx);
-  vm.runInContext(r.outputs[0].contents.replace('})(this', 'exports.capture=' + closureParameters(r.outputs[0].contents)[1] + ';})(this'), ctx);
-  assert.strictEqual(ctx.capture(0, 'valueOf', 1)(7)(), 7);
-  assert.strictEqual(ctx.capture('', 'valueOf', 1)('text')(), 'text');
+  vm.runInContext(r.outputs[0].contents, ctx);
+  assert.strictEqual(ctx.integer(7), '7');
+  assert.strictEqual(ctx.text('text'), 'text');
 }
 
 // Renamed imports can spell a dotted host path without a Skew namespace.

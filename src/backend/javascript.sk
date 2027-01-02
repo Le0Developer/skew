@@ -29,6 +29,12 @@ namespace Skew {
       const count int
     }
 
+    class InstanceImport {
+      const method FunctionSymbol
+      const receiver Symbol
+      var index = -1
+    }
+
     enum AfterToken {
       AFTER_KEYWORD
       AFTER_PARENTHESIS
@@ -112,12 +118,15 @@ namespace Skew {
     var _obfuscation JavaScriptObfuscation = null
     var _obfuscationReservedNames StringMap<int> = null
     const _usedImports IntMap<Symbol> = {}
+    const _instanceImports List<InstanceImport> = []
+    const _instanceImportKeys StringMap<int> = {}
     const _multiplexedFunctions List<FunctionSymbol> = []
     var _multiplexWidth = 0
     var _preserveFunctionBindings = false
     var _opaqueBudget = 0
     var _opaqueSafety JavaScriptDecoy = null
     var _constants JavaScriptConstants = null
+    var _arithmeticTemps IntMap<List<VariableSymbol>> = {}
     var _setupNode Node = null
     var _setupText = ""
     var _mangle = false
@@ -179,17 +188,23 @@ namespace Skew {
       _obfuscation = JavaScriptObfuscation.new(_options)
       if _obfuscation.integrity {
         var boundaries = Obfuscating.BoundaryInventory.new(_context)
+        var candidates List<ObjectSymbol> = []
         for object in _collectObjects(global) {
           if object.isObfuscationRecord || object.id in _arrayRecords ||
               object.kind == .OBJECT_CLASS && !object.isImportedOrExported && !object.needsJavaScriptClass &&
               object.enumVariants == null && !boundaries.isExposed(object) &&
               object.functions.any(f => f.kind == .FUNCTION_CONSTRUCTOR && f.block != null) {
-            _obfuscation.protectedTypes[object.id] = true
+            candidates.append(object)
           }
+        }
+        candidates.shuffle
+        for object in candidates.slice(0, (candidates.count + 3) / 4) {
+          _obfuscation.protectedTypes[object.id] = true
         }
       }
       _prepareGlobal(global)
       _convertLambdasToFunctions(global)
+      if _obfuscation.integrity { _selectIntegrityLiterals(global) }
       _obfuscationReservedNames = _isKeyword.clone
       for name in ["Symbol", "WeakMap", "Object", "Function", "Error", "Date", "String", "performance"] { _obfuscationReservedNames[name] = 0 }
       for name in Obfuscating.NameInventory.new(global).names.keys { _obfuscationReservedNames[name] = 0 }
@@ -199,7 +214,7 @@ namespace Skew {
       if _obfuscation.calls {
         _planMultiplexedFunctions(global)
         for function in global.functions {
-          if function.kind == .FUNCTION_GLOBAL && function.block != null && !function.isImportedOrExported {
+          if function.kind == .FUNCTION_GLOBAL && function.block != null && function.id in _obfuscation.merged {
             _obfuscation.register(function, _mangleName(function))
           }
         }
@@ -228,9 +243,13 @@ namespace Skew {
         closureParameters.append(_obfuscation.guard)
         closureArguments.append(_obfuscation.guardFactory)
       }
-      if !_usedImports.isEmpty {
+      if !_usedImports.isEmpty || _instanceImports.any(binding => binding.receiver != null) {
         closureParameters.append(_obfuscation.nativeBind)
-        closureArguments.append(_obfuscation.bindFactory)
+        closureArguments.append("Function.prototype.call.bind(Function.prototype.bind)")
+      }
+      if _instanceImports.any(binding => binding.receiver == null) {
+        closureParameters.append(_obfuscation.instanceAdapter)
+        closureArguments.append(_obfuscation.instanceFactory)
       }
       if _obfuscation.hasCalls {
         closureParameters.append(_obfuscation.nativeInvoke)
@@ -263,6 +282,14 @@ namespace Skew {
       _emit(_indent + "(function(" + ", ".join(closureParameters) + ")" + _space + "{" + _newline + "")
       _increaseIndent
 
+      var arithmeticValues List<Node> = []
+      for object in objects {
+        for variable in object.variables {
+          if variable.value != null { arithmeticValues.append(variable.value) }
+        }
+      }
+      _emitArithmeticVariables(arithmeticValues, [])
+
       for symbol in _usedImports.values {
         var name = _fullName(symbol)
         var dot = name.lastIndexOf(".")
@@ -272,22 +299,36 @@ namespace Skew {
           receiver = _importReference(receiver)
         }
         _obfuscation.imports[symbol.id] = _obfuscation.bindings.count
-        if symbol.kind == .FUNCTION_INSTANCE {
-          # Skew spells primitive types using their typeof names.
-          if symbol.parent == _cache.intType.symbol || symbol.parent == _cache.doubleType.symbol {
-            receiver = "(0)"
-          } else if symbol.parent == _cache.stringType.symbol {
-            receiver = "''"
-          } else if symbol.parent == _cache.boolType.symbol {
-            receiver = "false"
+        _obfuscation.bindings.append(_obfuscation.captureImport(receiver, receiver == null ? name : property))
+      }
+      for binding in _instanceImports {
+        binding.index = _obfuscation.bindings.count
+        var property = _mangleName(binding.method)
+        var key = _obfuscation.strings ? _obfuscation.stringExpression(property) : quoteString(property, .SHORTEST, .OCTAL_WORKAROUND)
+        var capture = _obfuscation.instanceAdapter + "("
+        if binding.receiver != null {
+          var name = _fullName(binding.receiver)
+          _obfuscation.bindings.append(_obfuscation.captureImport(_obfuscation.strings ? _importReference(name) : name, property))
+          continue
+        } else {
+          var owner = binding.method.parent
+          var primitive = owner == _cache.intType.symbol || owner == _cache.doubleType.symbol ? "(0)" :
+            owner == _cache.stringType.symbol ? "''" : owner == _cache.boolType.symbol ? "false" : null
+          if primitive != null { capture += primitive + "," + key }
+          else {
+            # Imported classes can be structural type declarations with no
+            # runtime constructor. Resolve optional qualified paths safely.
+            var path = _fullName(owner).split(".")
+            capture += "(typeof " + path[0] + "=='undefined'?void 0:" + path[0] + ")," + key
+            if path.count > 1 {
+              var keys = path.slice(1).map<string>(name => _obfuscation.strings ? _obfuscation.stringExpression(name) : quoteString(name, .SHORTEST, .OCTAL_WORKAROUND))
+              capture += ",[" + ",".join(keys) + "]"
+            }
           }
         }
-        var capture = _obfuscation.nativeBind + "(" + (receiver != null ? receiver : name)
-        if receiver != null {
-          capture += "," + (_obfuscation.strings ? _obfuscation.stringExpression(property) : quoteString(property, .SHORTEST, .OCTAL_WORKAROUND))
-          if symbol.kind == .FUNCTION_INSTANCE { capture += ",1" }
-        }
-        _obfuscation.bindings.append(capture + ")")
+        var adapter = _obfuscation.freshTemporary.name
+        _obfuscation.bindingSetup.append("var " + adapter + "=" + capture + ");")
+        _obfuscation.bindings.append(adapter)
       }
       var prelude = _obfuscation.bindingPrelude
       if prelude != "" { _emit(_indent + prelude + _newline) }
@@ -1229,6 +1270,21 @@ namespace Skew {
       return result
     }
 
+    def _instanceImportReceiver(target Node) Symbol {
+      var receiver = target.dotTarget
+      while receiver.kind == .CAST || receiver.kind == .PARAMETERIZE { receiver = receiver.firstChild }
+      if (receiver.kind == .NAME || receiver.kind == .DOT) && receiver.symbol != null {
+        var symbol = receiver.symbol.forwarded
+        if symbol.kind == .VARIABLE_GLOBAL && symbol.isImported { return symbol }
+      }
+      return null
+    }
+
+    def _instanceImportKey(target Node) string {
+      var receiver = _instanceImportReceiver(target)
+      return target.symbol.forwarded.id.toString + ":" + (receiver != null ? receiver.id : 0).toString
+    }
+
     def _mangleName(symbol Symbol) string {
       symbol = symbol.forwarded
       if _obfuscation != null && _obfuscation.inGroup && symbol.kind.isLocalOrArgumentVariable {
@@ -1261,6 +1317,37 @@ namespace Skew {
       }
     }
 
+    def _integrityLiterals(node Node, candidates List<VariableSymbol>, seen IntMap<bool>) {
+      if node == null { return }
+      var symbol = node.symbol
+      if node.kind == .VARIABLE && _obfuscation.eligibleLiteral(symbol) && !(symbol.id in seen) {
+        seen[symbol.id] = true
+        candidates.append(symbol.asVariableSymbol)
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        _integrityLiterals(child, candidates, seen)
+      }
+    }
+
+    def _selectIntegrityLiterals(global ObjectSymbol) {
+      var candidates List<VariableSymbol> = []
+      var seen IntMap<bool> = {}
+      for object in _collectObjects(global) {
+        for variable in object.variables {
+          if _obfuscation.eligibleLiteral(variable) && !(variable.id in seen) {
+            seen[variable.id] = true
+            candidates.append(variable)
+          }
+          _integrityLiterals(variable.value, candidates, seen)
+        }
+        for function in object.functions { _integrityLiterals(function.block, candidates, seen) }
+      }
+      candidates.shuffle
+      for variable in candidates.slice(0, (candidates.count + 3) / 4) {
+        _obfuscation.protectedLiterals[variable.id] = true
+      }
+    }
+
     def _planMultiplexedFunctions(global ObjectSymbol) {
       var functions = _multiplexedFunctions
       for function in global.functions {
@@ -1270,9 +1357,13 @@ namespace Skew {
           functions.append(function)
         }
       }
-      if functions.isEmpty { return }
+      if functions.count < 2 { return }
       functions.shuffle
-      _multiplexWidth = Math.randomInRange(4, 9)
+      functions = functions.slice(0, Math.max(2, (functions.count + 3) / 4))
+      _multiplexWidth = Math.min(functions.count, Math.randomInRange(2, 5))
+      if functions.count > _multiplexWidth && functions.count % _multiplexWidth == 1 { functions.removeLast }
+      _multiplexedFunctions.removeRange(0, _multiplexedFunctions.count)
+      _multiplexedFunctions.append(functions)
       var keys IntMap<bool> = {}
       var keyLimit = _obfuscation.compactKeyLimit(functions.count)
       for i in 0..functions.count {
@@ -1325,6 +1416,9 @@ namespace Skew {
           if o.deadCode { sampler.collect(function.block, function) }
         }
         _emit("function(" + selector + "," + args + "){" + _newline)
+        var previousArithmetic = _arithmeticTemps
+        var samples List<JavaScriptDecoySample> = o.deadCode ? sampler.choose(Math.min(6, members.count * 2)) : []
+        _emitArithmeticVariables(blocks, samples)
         var previous = _constants
         if o.usesConstants { _constants = JavaScriptConstants.new(o, node => node.symbol != null ? _mangleName(node.symbol) : node.asString) }
         var setup = _constants != null ? _constants.setupBlocks(blocks) : ""
@@ -1332,11 +1426,12 @@ namespace Skew {
         var previousBudget = _opaqueBudget
         _opaqueBudget = o.deadCode ? Math.min(12, members.count * 3) : 0
         o.inGroup = true
-        _emitFlowDispatcher(flow, 0, setup, o.deadCode ? sampler.choose(Math.min(6, members.count * 2)) : [], members)
+        _emitFlowDispatcher(flow, 0, setup, samples, members)
         o.inGroup = false
         _enclosingFunction = null
         _constants = previous
         _opaqueBudget = previousBudget
+        _arithmeticTemps = previousArithmetic
         _emit("}")
       }
       _emit(o.closeTable(o.multiplex) + ";" + _newline)
@@ -1421,6 +1516,58 @@ namespace Skew {
       }
     }
 
+    def _arithmeticOperations(node Node, operations List<Node>, seen IntMap<bool>) {
+      if node == null || node.kind == .LAMBDA { return }
+      var kind = node.kind
+      var binary = kind == .ADD || kind == .SUBTRACT || kind == .BITWISE_AND || kind == .BITWISE_OR || kind == .BITWISE_XOR
+      # Keep the compiler's int-coercion wrapper cheap; it is not source
+      # arithmetic and obscuring it only adds a redundant identity.
+      if kind == .BITWISE_OR && node.binaryRight.isInt && node.binaryRight.asInt == 0 { binary = false }
+      var product = kind == .CALL && node.callValue.kind == .NAME && node.callValue.symbol == _specialVariables[SpecialVariable.MULTIPLY]
+      if !(node.id in seen) && (product || binary && node.resolvedType == _cache.intType &&
+          node.binaryLeft.resolvedType == _cache.intType && node.binaryRight.resolvedType == _cache.intType) {
+        seen[node.id] = true
+        operations.append(node)
+      }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        _arithmeticOperations(child, operations, seen)
+      }
+    }
+
+    def _emitArithmeticVariables(blocks List<Node>, samples List<JavaScriptDecoySample>) {
+      _arithmeticTemps = {}
+      if !_obfuscation.expressions { return }
+      var operations List<Node> = []
+      var seen IntMap<bool> = {}
+      for block in blocks { _arithmeticOperations(block, operations, seen) }
+      for sample in samples {
+        for statement in sample.statements { _arithmeticOperations(statement, operations, seen) }
+      }
+      operations.shuffle
+      var names List<string> = []
+      for node in operations.slice(0, Math.min(8, operations.count)) {
+        var pair = [_obfuscation.freshTemporary, _obfuscation.freshTemporary]
+        _arithmeticTemps[node.id] = pair
+        for variable in pair { names.append(variable.name) }
+      }
+      if !names.isEmpty { _emit(_indent + "var " + ",".join(names) + ";" + _newline) }
+    }
+
+    def _emitInlineArithmetic(node Node, left Node, right Node, product Symbol) {
+      var pair = _arithmeticTemps[node.id]
+      var x = pair[0].name
+      var y = pair[1].name
+      _emit("(" + x + "=")
+      _emitExpression(left, .COMMA)
+      _emit("," + y + "=")
+      _emitExpression(right, .COMMA)
+      if product != null {
+        _emit("," + x + "|=0," + y + "|=0,(" + _mangleName(product) + "(" + x + "," + y + "^1)+((" + y + "&1)?" + x + ":-" + x + "))|0)")
+      } else {
+        _emit("," + _obfuscation.arithmetic(node.kind, x, y) + ")")
+      }
+    }
+
     def _emitFunctionBody(block Node) {
       var previousBudget = _opaqueBudget
       _opaqueBudget = _obfuscation.deadCode ? Math.randomInRange(3, 6) : 0
@@ -1430,6 +1577,8 @@ namespace Skew {
       var sampler = JavaScriptDecoy.new
       if o.deadCode { sampler.collect(block, _enclosingFunction) }
       var decoys List<JavaScriptDecoySample> = o.deadCode ? sampler.choose(Math.max(1, Math.min(3, block.childCount))) : []
+      var previousArithmetic = _arithmeticTemps
+      _emitArithmeticVariables([block], decoys)
       var previous = _constants
       if o.usesConstants {
         _constants = JavaScriptConstants.new(o, node => node.symbol != null ? _mangleName(node.symbol) : node.asString)
@@ -1460,6 +1609,7 @@ namespace Skew {
       _setupNode = null
       _constants = previous
       _opaqueBudget = previousBudget
+      _arithmeticTemps = previousArithmetic
     }
 
     def _emitVariable(symbol VariableSymbol) {
@@ -2297,7 +2447,7 @@ namespace Skew {
           if _obfuscation.integrity && _obfuscation.stableLiteral(symbol) && !node.isAssignTarget {
             _emit(_obfuscation.checked(_fullName(symbol)))
           } else if symbol != null && symbol.forwarded.id in _obfuscation.imports {
-            _emit(_obfuscation.access(_obfuscation.bound, _obfuscation.imports[symbol.forwarded.id].toString))
+            _emit(_obfuscation.bindings[_obfuscation.imports[symbol.forwarded.id]])
           } else {
             _emit(symbol != null ? _fullName(symbol) : node.asString)
           }
@@ -2370,20 +2520,29 @@ namespace Skew {
           var value = node.callValue
           var target = value
           while target.kind == .PARAMETERIZE || target.kind == .CAST { target = target.firstChild }
-          if target.kind == .DOT && target.symbol != null && target.symbol.forwarded.id in _obfuscation.imports {
-            _emit(_obfuscation.access(_obfuscation.bound, _obfuscation.imports[target.symbol.forwarded.id].toString) + "(")
-            if target.symbol.forwarded.kind == .FUNCTION_INSTANCE {
-              _emitReceiver(target.dotTarget, .COMMA)
-              _emit(")(")
+          if _obfuscation.bindImports && target.kind == .DOT && target.symbol != null &&
+              target.symbol.forwarded.isImported && target.symbol.forwarded.kind == .FUNCTION_INSTANCE {
+            var key = _instanceImportKey(target)
+            if key in _instanceImportKeys {
+              var binding = _instanceImports[_instanceImportKeys[key]]
+              _emit(_obfuscation.bindings[binding.index] + "(")
+              if binding.receiver == null {
+                _emitReceiver(target.dotTarget, .COMMA)
+                _emit(")(")
+              }
+              _emitCommaSeparatedExpressions(value.nextSibling, null)
+              _emit(")")
+              return
             }
+          }
+          if target.kind == .DOT && target.symbol != null && target.symbol.forwarded.id in _obfuscation.imports {
+            _emit(_obfuscation.bindings[_obfuscation.imports[target.symbol.forwarded.id]] + "(")
             _emitCommaSeparatedExpressions(value.nextSibling, null)
             _emit(")")
             return
           }
-          if _obfuscation.expressions && value.kind == .NAME && value.symbol == _specialVariables[SpecialVariable.MULTIPLY] {
-            _emit(_obfuscation.multiply + "(" + _mangleName(value.symbol) + ",")
-            _emitCommaSeparatedExpressions(value.nextSibling, null)
-            _emit(")")
+          if node.id in _arithmeticTemps && value.kind == .NAME && value.symbol == _specialVariables[SpecialVariable.MULTIPLY] {
+            _emitInlineArithmetic(node, value.nextSibling, value.nextSibling.nextSibling, value.symbol)
             return
           }
           if _obfuscation.calls {
@@ -2689,17 +2848,9 @@ namespace Skew {
             var info = operatorInfo[kind]
             var left = node.binaryLeft
             var right = node.binaryRight
-            if _obfuscation.expressions && node.resolvedType == _cache.intType &&
-                left.resolvedType == _cache.intType && right.resolvedType == _cache.intType {
-              var helper = _obfuscation.arithmetic(kind)
-              if helper != null {
-                _emit(helper + "(")
-                _emitExpression(left, .COMMA)
-                _emit("," + _space)
-                _emitExpression(right, .COMMA)
-                _emit(")")
-                return
-              }
+            if node.id in _arithmeticTemps {
+              _emitInlineArithmetic(node, left, right, null)
+              return
             }
             var extraEquals = left.resolvedType == .DYNAMIC || right.resolvedType == .DYNAMIC ? "=" : ""
             var needsParentheses = info.precedence < precedence || kind == .IN && _parenthesizeInExpressions != 0
@@ -3037,7 +3188,11 @@ namespace Skew {
           var method = target.symbol.forwarded
           if method.isImported && method.kind == .FUNCTION_INSTANCE &&
               method.parent.kind == .OBJECT_CLASS && method.parent.isImported {
-            _usedImports[method.id] = method
+            var key = _instanceImportKey(target)
+            if !(key in _instanceImportKeys) {
+              _instanceImportKeys[key] = _instanceImports.count
+              _instanceImports.append(InstanceImport.new(method.asFunctionSymbol, _instanceImportReceiver(target)))
+            }
           }
         }
       }

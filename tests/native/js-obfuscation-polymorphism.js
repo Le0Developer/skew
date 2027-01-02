@@ -22,10 +22,16 @@ for (let build = 0; build < 20; build++) {
   const r = api.compile({inputs: [{name: 'polymorphic.sk', contents: source}], target: 'js', jsObfuscateExpressions: true});
   assert.strictEqual(r.log.text, '');
   const code = r.outputs[0].contents;
-  const helpers = code.matchAll(new RegExp('function\\s+' + identifier + '\\((' + identifier + '),(' + identifier + ')\\)\\{([^{}]*)\\}', 'g'));
+  assert.doesNotMatch(code, /function\s+[\w$]+\([^)]*\)\{if\(typeof/);
+  const helpers = code.matchAll(/function\s*\(([^,()]+),([^,()]+)\)\s*\{([^{}]*)\}/g);
   for (const helper of helpers) {
     let body = helper[3];
-    for (let i = 1; i <= 2; i++) body = body.replace(new RegExp('(^|[^\\w$])' + escapeRegExp(helper[i]) + '(?![\\w$])', 'g'), '$1<' + i + '>');
+    const names = new Map();
+    body = body.replace(/[A-Za-z_$][\w$]*/g, name => {
+      if (['var','return','typeof','number'].includes(name)) return name;
+      if (!names.has(name)) names.set(name, names.size);
+      return '<v'+names.get(name)+'>';
+    });
     bodies.add(body);
   }
   const ctx = {};

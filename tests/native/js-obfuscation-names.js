@@ -11,6 +11,8 @@ const source = `
   @neverinline
   def back(n int) int { return n - 1 }
   @export
+  def snapshot(a int, b int) int { return a + b + a }
+  @export
   def run(n int) string {
     var result = 0
     while n > 0 { result += step(n)
@@ -30,7 +32,7 @@ for (let repeat = 0; repeat < 2; repeat++) for (const jsMangle of [false, true])
   assert.doesNotMatch(code, oldNames);
   const guard = code.match(new RegExp('Symbol\\(\\),(' + identifier + ')=new WeakMap'));
   const reader = code.match(new RegExp('function\\s+' + identifier + '\\((' + identifier + '),' + identifier + '\\)\\{var ' + identifier + '=\\1\\.length,'));
-  const arithmetic = code.match(new RegExp('function\\s+' + identifier + '\\((' + identifier + '),(' + identifier + ')\\)\\{if\\(typeof'));
+  const arithmetic = code.match(new RegExp("typeof (" + identifier + ")!='number'\\|\\|typeof (" + identifier + ")!='number'"));
   assert(guard && reader && arithmetic, code);
   guardLocals.add(guard[1]);
   readerLocals.add(reader[1]);

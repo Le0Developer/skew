@@ -24,9 +24,16 @@ namespace Skew {
           if owner != owners[id] { captured[id] = true }
         }
       }
+      var plans List<JavaScriptValuePlan> = []
       for function in _functions {
-        JavaScriptValuePlan.new(self, _options, _cache, function).run
+        # Object construction is a hot allocation path, not a useful place
+        # to create a second activation frame for simple field initializers.
+        if function.kind == .FUNCTION_CONSTRUCTOR { continue }
+        var plan = JavaScriptValuePlan.new(self, _options, _cache, function)
+        if plan.prepare { plans.append(plan) }
       }
+      plans.shuffle
+      for plan in plans.slice(0, (plans.count + 3) / 4) { plan.run }
     }
 
     def _object(object ObjectSymbol) {
@@ -86,8 +93,22 @@ namespace Skew {
     const _reads List<Node> = []
     const _blocked IntMap<bool> = {}
     const _declarations IntMap<Node> = {}
-    const _slots IntMap<int> = {}
-    const _symbols List<VariableSymbol> = []
+    var _slots IntMap<int> = {}
+    var _symbols List<VariableSymbol> = []
+    var _pendingReads = 0
+    var _cost = 0
+
+    def _safeWork(node Node) bool {
+      if node.kind == .LAMBDA { return true }
+      if ++_cost > 96 { return false }
+      for child = node.firstChild; child != null; child = child.nextSibling {
+        if !_safeWork(child) { return false }
+      }
+      if node.kind == .NAME && node.symbol != null && node.symbol.id in _slots { _pendingReads-- }
+      # Finish the sequence before unbounded work. Otherwise an ordinary
+      # slow callee/loop can expire a reader that is still needed afterward.
+      return _pendingReads == 0 || node.kind != .CALL && !node.kind.isLoop
+    }
 
     def _collect(node Node, conditional bool) {
       if node.kind == .LAMBDA { return }
@@ -116,19 +137,28 @@ namespace Skew {
       return symbol
     }
 
-    def run {
+    def prepare bool {
       _collect(_function.block, false)
       for node in _reads {
         var symbol = node.symbol.asVariableSymbol
-        if symbol.id in _blocked || symbol.id in _inventory.written || !(symbol.id in _inventory.owners) { continue }
+        if symbol.id in _blocked || symbol.id in _inventory.written || symbol.id in _options.protectedLiterals ||
+            !(symbol.id in _inventory.owners) { continue }
         var own = _inventory.owners[symbol.id] == _function.id
         if own && (symbol.id in _inventory.captured || symbol.kind != .VARIABLE_ARGUMENT && !(symbol.id in _declarations)) { continue }
         if !(symbol.id in _slots) { _slots[symbol.id] = 0
           _symbols.append(symbol) }
       }
-      if _symbols.isEmpty { return }
+      if _symbols.count < 2 { return false }
       _symbols.shuffle
+      _symbols = _symbols.slice(0, Math.min(4, _symbols.count))
+      _slots = {}
       for i in 0.._symbols.count { _slots[_symbols[i].id] = i }
+      var count = _reads.filter(node => node.symbol.id in _slots).count
+      _pendingReads = count
+      return count >= 3 && _safeWork(_function.block)
+    }
+
+    def run {
       var key = Math.randomInRange(1, 256)
       var reader = _temporary
       var schedule = Node.new(.INITIALIZER_LIST).withType(.DYNAMIC)

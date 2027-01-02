@@ -1449,6 +1449,7 @@
     this.stateful = false;
     this.integrity = false;
     this.protectedTypes = new Map();
+    this.protectedLiterals = new Map();
     this.reassigned = new Map();
     this.merged = new Map();
     this.mergedSelectors = new Map();
@@ -1458,11 +1459,11 @@
     this.sharedLocals = new Map();
     this.imports = new Map();
     this.bindings = [];
+    this.bindingSetup = [];
     this.inGroup = false;
     this._allocateTemporary = null;
     this._temporaries = new Map();
     this._available = [];
-    this._arithmetic = new Map();
     this._usedIterator = false;
     this._key = 0;
     this._indices = new Map();
@@ -1517,8 +1518,8 @@
     return this.temporary('clock').name;
   };
 
-  Skew.JavaScriptObfuscation.prototype.bound = function() {
-    return this.temporary('bound').name;
+  Skew.JavaScriptObfuscation.prototype.instanceAdapter = function() {
+    return this.temporary('instanceAdapter').name;
   };
 
   Skew.JavaScriptObfuscation.prototype.nativeBind = function() {
@@ -1686,11 +1687,18 @@
     return this._template('(function(){var k=Symbol(),m=new WeakMap(),n=0,bad=false,define=Object.defineProperty,' + 'get=Function.prototype.call.bind(WeakMap.prototype.get),' + 'set=Function.prototype.call.bind(WeakMap.prototype.set),junk={__proto__:null},wait=' + delay.toString() + ',tail=' + tail.toString() + ',word=' + word.toString() + ';' + 'return function(v,init){if(v==null)return v;if(!bad){try{var id=get(m,v);' + 'if(init&&id===void 0){id=++n;define(v,k,{__proto__:null,value:id});set(m,v,id)}' + 'if(id===void 0||v[k]!==id)bad=true}catch(caught){bad=true}}' + 'if(!bad)return v;if(wait>0){wait--;return v}if(tail>0){tail--;word=(word+' + step.toString() + ')|0;junk[(word>>>27)&3]=word;return junk}return void 0}})()', ['k', 'm', 'n', 'bad', 'define', 'get', 'set', 'junk', 'wait', 'tail', 'word', 'v', 'init', 'id', 'caught']);
   };
 
-  // Capture pristine invocation operations outside user lexical scopes.
-  // Fetch a namespace method and its receiver together. Instance accessors
-  // are captured as getters and resolved on the actual receiver before args.
-  Skew.JavaScriptObfuscation.prototype.bindFactory = function() {
-    return this._template('(function(){var bind=Function.prototype.call.bind(Function.prototype.bind),' + 'invoke=Function.prototype.call.bind(Function.prototype.apply),' + 'descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,object=Object;' + 'return function(o,k,i){if(i){var base=object(o),d;while(base!=null){d=descriptor(base,k);if(d)break;base=prototype(base)}' + 'var getter=d&&d.get,f=getter?void 0:o[k];return function(receiver){if(receiver==null)return receiver[k];' + 'var method=getter?invoke(getter,receiver,[]):f;' + 'return function(){return invoke(method,receiver,arguments)}}}' + 'var f=k===void 0?o:o[k];return bind(f,k===void 0?void 0:o)}})()', ['bind', 'invoke', 'descriptor', 'prototype', 'object', 'o', 'k', 'i', 'base', 'd', 'getter', 'f', 'receiver', 'method']);
+  // Only unknown instance receivers require a getter-aware invocation adapter.
+  Skew.JavaScriptObfuscation.prototype.instanceFactory = function() {
+    return this._template('(function(){var invoke=Function.prototype.call.bind(Function.prototype.apply),' + 'descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,object=Object;' + 'return function(o,k,p){if(p)for(var j=0;j<p.length;j++)o=o==null?void 0:o[p[j]];' + "var owner=typeof o=='function'?o.prototype:o,base=owner==null?null:object(owner),dynamic=owner==null,d;" + 'while(base!=null){d=descriptor(base,k);if(d)break;base=prototype(base)}' + "var getter=d&&d.get,f=getter||dynamic?void 0:owner[k];if(!getter&&typeof f!='function')dynamic=true;" + 'return function(receiver){if(receiver==null)return receiver[k];' + 'var method=dynamic?receiver[k]:getter?invoke(getter,receiver,[]):f;' + 'return function(){return invoke(method,receiver,arguments)}}}})()', ['invoke', 'descriptor', 'prototype', 'object', 'o', 'k', 'p', 'j', 'owner', 'base', 'dynamic', 'd', 'getter', 'f', 'receiver', 'method']);
+  };
+
+  Skew.JavaScriptObfuscation.prototype.captureImport = function(receiver, member) {
+    var r = this.freshTemporary().name;
+    var f = this.freshTemporary().name;
+    var c = this.freshTemporary().name;
+    var value = receiver == null ? member : r + '[' + (this.strings ? this.stringExpression(member) : Skew.quoteString(member, Skew.QuoteStyle.SHORTEST, Skew.QuoteOctal.OCTAL_WORKAROUND)) + ']';
+    this.bindingSetup.push('var ' + r + '=' + (receiver == null ? 'void 0' : receiver) + ',' + f + '=' + value + ',' + c + '=' + this.nativeBind() + '(' + f + ',' + r + ');');
+    return c;
   };
 
   Skew.JavaScriptObfuscation.prototype.checked = function(value) {
@@ -1705,7 +1713,7 @@
     return this._template("(function(p){var now=p&&p.now;return typeof now=='function'?" + "Function.prototype.call.bind(now,p):Date.now})(typeof performance=='undefined'?null:performance)", ['p', 'now']);
   };
 
-  Skew.JavaScriptObfuscation.prototype.stableLiteral = function(symbol) {
+  Skew.JavaScriptObfuscation.prototype.eligibleLiteral = function(symbol) {
     if (symbol == null || symbol.kind != Skew.SymbolKind.VARIABLE_LOCAL && symbol.kind != Skew.SymbolKind.VARIABLE_GLOBAL || symbol.isImportedOrExported() || this.reassigned.has(symbol.id)) {
       return false;
     }
@@ -1714,8 +1722,12 @@
     return value != null && (value.kind == Skew.NodeKind.INITIALIZER_LIST || value.kind == Skew.NodeKind.INITIALIZER_MAP);
   };
 
-  // Use helper arguments so calls, getters and increments are never repeated.
-  // All identities below are over signed 32-bit integers.
+  Skew.JavaScriptObfuscation.prototype.stableLiteral = function(symbol) {
+    return this.eligibleLiteral(symbol) && this.protectedLiterals.has(symbol.id);
+  };
+
+  // Operand temporaries belong to the enclosing function. Inline identities
+  // keep the real expression at its use site without duplicating effects.
   Skew.JavaScriptObfuscation.prototype._logic = function(kind, x, y, form) {
     switch (kind) {
       case Skew.NodeKind.BITWISE_AND: {
@@ -1759,24 +1771,17 @@
     return null;
   };
 
-  Skew.JavaScriptObfuscation.prototype.arithmetic = function(kind) {
+  Skew.JavaScriptObfuscation.prototype.arithmetic = function(kind, x, y) {
     if (kind != Skew.NodeKind.ADD && kind != Skew.NodeKind.SUBTRACT && kind != Skew.NodeKind.BITWISE_XOR && kind != Skew.NodeKind.BITWISE_OR && kind != Skew.NodeKind.BITWISE_AND) {
       return null;
     }
 
     var variant = in_Math.randomInRange2(0, 9);
-    var role = 'arithmetic' + kind.toString() + 'v' + variant.toString();
-    var name = this.temporary(role).name;
-
-    if (this._arithmetic.has(name)) {
-      return name;
-    }
-
     var form = variant % 3;
     var logic = variant / 3 | 0;
-    var and = this._logic(Skew.NodeKind.BITWISE_AND, 'x', 'y', logic);
-    var or = this._logic(Skew.NodeKind.BITWISE_OR, 'x', 'y', logic);
-    var xor = this._logic(Skew.NodeKind.BITWISE_XOR, 'x', 'y', logic);
+    var and = this._logic(Skew.NodeKind.BITWISE_AND, x, y, logic);
+    var or = this._logic(Skew.NodeKind.BITWISE_OR, x, y, logic);
+    var xor = this._logic(Skew.NodeKind.BITWISE_XOR, x, y, logic);
     var body = null;
 
     switch (kind) {
@@ -1786,24 +1791,24 @@
       }
 
       case Skew.NodeKind.SUBTRACT: {
-        var left = this._logic(Skew.NodeKind.BITWISE_AND, 'x', '~y', logic);
-        var right = this._logic(Skew.NodeKind.BITWISE_AND, '~x', 'y', logic);
+        var left = this._logic(Skew.NodeKind.BITWISE_AND, x, '~' + y, logic);
+        var right = this._logic(Skew.NodeKind.BITWISE_AND, '~' + x, y, logic);
         body = form == 0 ? xor + '-2*(' + right + ')' : form == 1 ? '2*(' + left + ')-' + xor : left + '-' + right;
         break;
       }
 
       case Skew.NodeKind.BITWISE_XOR: {
-        body = form == 0 ? or + '-' + and : form == 1 ? 'x+y-2*(' + and + ')' : '2*(' + or + ')-(x+y)';
+        body = form == 0 ? or + '-' + and : form == 1 ? x + '+' + y + '-2*(' + and + ')' : '2*(' + or + ')-(' + x + '+' + y + ')';
         break;
       }
 
       case Skew.NodeKind.BITWISE_OR: {
-        body = form == 0 ? 'x+y-' + and : form == 1 ? xor + '+' + and : '((x+y)+' + xor + ')/2';
+        body = form == 0 ? x + '+' + y + '-' + and : form == 1 ? xor + '+' + and : '((' + x + '+' + y + ')+' + xor + ')/2';
         break;
       }
 
       case Skew.NodeKind.BITWISE_AND: {
-        body = form == 0 ? 'x+y-' + or : form == 1 ? '((x+y)-' + xor + ')/2' : or + '-' + xor;
+        body = form == 0 ? x + '+' + y + '-' + or : form == 1 ? '((' + x + '+' + y + ')-' + xor + ')/2' : or + '-' + xor;
         break;
       }
 
@@ -1816,31 +1821,15 @@
 
     // A field read during base construction can still be undefined.
     // For arithmetic preserve JS addition/subtraction before coercion.
-    var setup = 'x|=0;y|=0;';
-
     if (kind == Skew.NodeKind.ADD || kind == Skew.NodeKind.SUBTRACT) {
-      setup = "if(typeof x!='number'||typeof y!='number'||x!==(x|0)||y!==(y|0))return x" + (kind == Skew.NodeKind.ADD ? '+' : '-') + 'y;';
+      return 'typeof ' + x + "!='number'||typeof " + y + "!='number'||" + x + '!==(' + x + '|0)||' + y + '!==(' + y + '|0)?' + x + (kind == Skew.NodeKind.ADD ? '+' : '-') + y + ':(' + body + ')';
     }
 
-    in_StringMap.set(this._arithmetic, name, this._template('function @' + role + '(x,y){' + setup + 'return ' + body + '}', ['x', 'y']));
-    return name;
-  };
-
-  // Flipping bit zero adds or subtracts one from y. Compensate with
-  // one x after imul, retaining the low 32 bits for large products.
-  Skew.JavaScriptObfuscation.prototype.multiply = function() {
-    var name = this.temporary('multiply').name;
-
-    if (this._arithmetic.has(name)) {
-      return name;
-    }
-
-    in_StringMap.set(this._arithmetic, name, this._template('function @multiply(f,x,y){x|=0;y|=0;return (f(x,y^1)+((y&1)?x:-x))|0}', ['f', 'x', 'y']));
-    return name;
+    return x + '|=0,' + y + '|=0,' + body;
   };
 
   Skew.JavaScriptObfuscation.prototype.helpers = function() {
-    var text = Array.from(this._arithmetic.values()).join('');
+    var text = '';
 
     if (this._usedIterator) {
       // A finite read schedule belongs to one activation, not an array in
@@ -1857,15 +1846,15 @@
   };
 
   Skew.JavaScriptObfuscation.prototype.openTable = function(name) {
-    return (this.integrity ? this.guard() + '(' : '') + '[';
+    return '[';
   };
 
   Skew.JavaScriptObfuscation.prototype.closeTable = function(name) {
-    return ']' + (this.integrity ? ',1)' : '');
+    return ']';
   };
 
   Skew.JavaScriptObfuscation.prototype.access = function(name, index) {
-    return this.checked(name) + '[' + index + ']';
+    return name + '[' + index + ']';
   };
 
   Skew.JavaScriptObfuscation.prototype.declaration = function(name) {
@@ -1989,7 +1978,7 @@
   };
 
   Skew.JavaScriptObfuscation.prototype.bindingPrelude = function() {
-    return (this.deadCode ? 'var ' + this.nonce() + '=' + in_Math.randomInRange2(1, 256).toString() + ';' : '') + (this.bindings.length == 0 ? '' : this.declaration(this.bound()) + this.batch(this.bound(), this.bindings) + ';');
+    return (this.deadCode ? 'var ' + this.nonce() + '=' + in_Math.randomInRange2(1, 256).toString() + ';' : '') + this.bindingSetup.join('');
   };
 
   Skew.JavaScriptObfuscation.prototype.prelude = function() {
@@ -2014,28 +2003,43 @@
       return '';
     }
 
-    var array = '[' + this._units.join(',') + ']';
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    var packed = new StringBuilder();
+    var word = 0;
+    var bits = 0;
 
-    if (this.integrity) {
-      array = '@guard(' + array + ',1)';
+    for (var i = 0, list = this._units, count = list.length; i < count; i = i + 1 | 0) {
+      var byte = in_List.get(list, i);
+      word = word << 8 | byte;
+      bits = bits + 8 | 0;
+
+      while (bits >= 6) {
+        bits = bits - 6 | 0;
+        var index = word >>> bits & 63;
+        packed.buffer.push(in_string.slice2(alphabet, index, index + 1 | 0));
+      }
     }
 
-    var value = '@pool||(@pool=' + array + ')';
-
-    if (this.integrity) {
-      value = '@guard(' + value + ')';
+    if (bits > 0) {
+      var index1 = word << 6 - bits & 63;
+      packed.buffer.push(in_string.slice2(alphabet, index1, index1 + 1 | 0));
     }
 
-    return this._template('var @pool;function @decoder(i,n,k){' + 'var a=' + value + ",s='',u;while(n--){k=(25173*k+13849)&65535;u=a[i++]^k;s+=@chars(u);k+=u}return s}", ['i', 'n', 'k', 'a', 's', 'u']);
+    var encoded = Skew.quoteString(packed.buffer.join(''), Skew.QuoteStyle.SHORTEST, Skew.QuoteOctal.OCTAL_WORKAROUND);
+    return this._template('var @pool,@stringCache;function @decoder(i,n,k){' + 'var c=@stringCache||(@stringCache={__proto__:null}),hit=c[i];if(hit!==void 0)return hit;' + 'return c[i]=@byteDecoder(i,n,k)}function @byteDecoder(i,n,k){' + 'var a=@pool;if(!a){a={__proto__:null};var t=' + encoded + ",alphabet='" + alphabet + "',map={__proto__:null},word=0,bits=0,pos=0;" + 'for(var j=0;j<64;j++)map[alphabet[j]]=j;' + 'for(var j=0;j<t.length;j++){word=(word<<6)|map[t[j]];bits+=6;' + 'if(bits>=8){bits-=8;a[pos++]=(word>>>bits)&255}}@pool=a}' + "var start=i,end=i+n,s='',u=0,shift=0,b;while(i<end){k=(109*k+89)&255;b=a[i++]^k;k=(k+b)&255;" + 'u|=(b&127)<<shift;if(b&128)shift+=7;else{s+=@chars(u);u=0;shift=0}}return s}', ['i', 'n', 'k', 'c', 'hit', 'a', 't', 'alphabet', 'map', 'word', 'bits', 'pos', 'j', 'start', 'end', 's', 'u', 'shift', 'b']);
   };
 
   Skew.JavaScriptObfuscation.prototype.stringExpression = function(value) {
+    if (value == '') {
+      return "''";
+    }
+
     if (this._strings.has(value)) {
       return in_StringMap.get1(this._strings, value);
     }
 
     var start = this._units.length;
-    var seed = Math.random() * 65536 | 0;
+    var seed = in_Math.randomInRange2(1, 256);
     var key = seed;
 
     for (var i = 0, list = Unicode.STRING_ENCODING == Unicode.Encoding.UTF16 ? in_string.codeUnits(value) : in_string.codePoints(value), count = list.length; i < count; i = i + 1 | 0) {
@@ -2057,9 +2061,18 @@
   };
 
   Skew.JavaScriptObfuscation.prototype._encodeUnit = function(key, unit) {
-    key = __imul(25173, key) + 13849 & 65535;
-    this._units.push((unit ^ key).toString());
-    return key + unit & 65535;
+    while (unit >= 128) {
+      key = this._encodeByte(key, unit & 127 | 128);
+      unit >>>= 7;
+    }
+
+    return this._encodeByte(key, unit);
+  };
+
+  Skew.JavaScriptObfuscation.prototype._encodeByte = function(key, byte) {
+    key = __imul(109, key) + 89 & 255;
+    this._units.push(byte ^ key);
+    return key + byte & 255;
   };
 
   // A lambda owns its own array, even when the enclosing function uses
@@ -2160,6 +2173,10 @@
   };
 
   Skew.JavaScriptConstants.prototype.literal = function(node) {
+    if (this._coercionZero(node)) {
+      return null;
+    }
+
     if (node.isInt()) {
       return in_IntMap.get(this._integers, node.asInt(), null);
     }
@@ -2173,6 +2190,10 @@
 
   Skew.JavaScriptConstants.prototype.property = function(name) {
     return in_StringMap.get(this._literals, name, null);
+  };
+
+  Skew.JavaScriptConstants.prototype._coercionZero = function(node) {
+    return node.isInt() && node.asInt() == 0 && node.range == null && node.parent() != null && node.parent().kind == Skew.NodeKind.BITWISE_OR && node.parent().binaryRight() == node;
   };
 
   Skew.JavaScriptConstants.prototype._string = function(value, values) {
@@ -2207,7 +2228,7 @@
       this._string(this._propertyName(node), values);
     }
 
-    if (node.isInt() && (this._options.expressions || this._options.deadCode) && !this._integers.has(node.asInt())) {
+    if (node.isInt() && !this._coercionZero(node) && (this._options.expressions || this._options.deadCode) && !this._integers.has(node.asInt())) {
       if (this._options.expressions) {
         var mask = in_Math.randomInRange2(1, 256);
 
@@ -9701,12 +9722,15 @@
     this._obfuscation = null;
     this._obfuscationReservedNames = null;
     this._usedImports = new Map();
+    this._instanceImports = [];
+    this._instanceImportKeys = new Map();
     this._multiplexedFunctions = [];
     this._multiplexWidth = 0;
     this._preserveFunctionBindings = false;
     this._opaqueBudget = 0;
     this._opaqueSafety = null;
     this._constants = null;
+    this._arithmeticTemps = new Map();
     this._setupNode = null;
     this._setupText = '';
     this._mangle = false;
@@ -9781,6 +9805,7 @@
 
     if (self._obfuscation.integrity) {
       var boundaries = new Skew.Obfuscating.BoundaryInventory(self._context);
+      var candidates = [];
 
       for (var i1 = 0, list1 = self._collectObjects(global), count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
         var object = in_List.get(list1, i1);
@@ -9788,22 +9813,34 @@
         if (object.isObfuscationRecord || self._arrayRecords.has(object.id) || object.kind == Skew.SymbolKind.OBJECT_CLASS && !object.isImportedOrExported() && !object.needsJavaScriptClass() && object.enumVariants == null && !boundaries.isExposed(object) && object.functions.some(function(f) {
           return f.kind == Skew.SymbolKind.FUNCTION_CONSTRUCTOR && f.block != null;
         })) {
-          in_IntMap.set(self._obfuscation.protectedTypes, object.id, true);
+          candidates.push(object);
         }
+      }
+
+      in_List.shuffle(candidates);
+
+      for (var i2 = 0, list2 = in_List.slice2(candidates, 0, (candidates.length + 3 | 0) / 4 | 0), count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+        var object1 = in_List.get(list2, i2);
+        in_IntMap.set(self._obfuscation.protectedTypes, object1.id, true);
       }
     }
 
     self._prepareGlobal(global);
     self._convertLambdasToFunctions(global);
+
+    if (self._obfuscation.integrity) {
+      self._selectIntegrityLiterals(global);
+    }
+
     self._obfuscationReservedNames = new Map(Skew.JavaScriptEmitter._isKeyword);
 
-    for (var i2 = 0, list2 = ['Symbol', 'WeakMap', 'Object', 'Function', 'Error', 'Date', 'String', 'performance'], count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
-      var name = in_List.get(list2, i2);
+    for (var i3 = 0, list3 = ['Symbol', 'WeakMap', 'Object', 'Function', 'Error', 'Date', 'String', 'performance'], count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+      var name = in_List.get(list3, i3);
       in_StringMap.set(self._obfuscationReservedNames, name, 0);
     }
 
-    for (var i3 = 0, list3 = Array.from(new Skew.Obfuscating.NameInventory(global).names.keys()), count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
-      var name1 = in_List.get(list3, i3);
+    for (var i4 = 0, list4 = Array.from(new Skew.Obfuscating.NameInventory(global).names.keys()), count4 = list4.length; i4 < count4; i4 = i4 + 1 | 0) {
+      var name1 = in_List.get(list4, i4);
       in_StringMap.set(self._obfuscationReservedNames, name1, 0);
     }
 
@@ -9824,10 +9861,10 @@
     if (self._obfuscation.calls) {
       self._planMultiplexedFunctions(global);
 
-      for (var i4 = 0, list4 = global.functions, count4 = list4.length; i4 < count4; i4 = i4 + 1 | 0) {
-        var $function = in_List.get(list4, i4);
+      for (var i5 = 0, list5 = global.functions, count5 = list5.length; i5 < count5; i5 = i5 + 1 | 0) {
+        var $function = in_List.get(list5, i5);
 
-        if ($function.kind == Skew.SymbolKind.FUNCTION_GLOBAL && $function.block != null && !$function.isImportedOrExported()) {
+        if ($function.kind == Skew.SymbolKind.FUNCTION_GLOBAL && $function.block != null && self._obfuscation.merged.has($function.id)) {
           self._obfuscation.register($function, self._mangleName($function));
         }
       }
@@ -9862,9 +9899,18 @@
       closureArguments.push(self._obfuscation.guardFactory());
     }
 
-    if (!(self._usedImports.size == 0)) {
+    if (!(self._usedImports.size == 0) || self._instanceImports.some(function(binding) {
+      return binding.receiver != null;
+    })) {
       closureParameters.push(self._obfuscation.nativeBind());
-      closureArguments.push(self._obfuscation.bindFactory());
+      closureArguments.push('Function.prototype.call.bind(Function.prototype.bind)');
+    }
+
+    if (self._instanceImports.some(function(binding) {
+      return binding.receiver == null;
+    })) {
+      closureParameters.push(self._obfuscation.instanceAdapter());
+      closureArguments.push(self._obfuscation.instanceFactory());
     }
 
     if (self._obfuscation.hasCalls()) {
@@ -9875,31 +9921,31 @@
     var needsStringDecoder = false;
 
     if (self._obfuscation.strings) {
-      for (var i5 = 0, list5 = Array.from(self._usedImports.values()), count5 = list5.length; i5 < count5; i5 = i5 + 1 | 0) {
-        var symbol = in_List.get(list5, i5);
+      for (var i6 = 0, list6 = Array.from(self._usedImports.values()), count6 = list6.length; i6 < count6; i6 = i6 + 1 | 0) {
+        var symbol = in_List.get(list6, i6);
 
         if (self._fullName(symbol).lastIndexOf('.') >= 0) {
           needsStringDecoder = true;
         }
       }
 
-      for (var i8 = 0, list8 = objects, count8 = list8.length; i8 < count8; i8 = i8 + 1 | 0) {
-        var object1 = in_List.get(list8, i8);
+      for (var i9 = 0, list9 = objects, count9 = list9.length; i9 < count9; i9 = i9 + 1 | 0) {
+        var object2 = in_List.get(list9, i9);
 
-        for (var i6 = 0, list6 = object1.functions, count6 = list6.length; i6 < count6; i6 = i6 + 1 | 0) {
-          var function1 = in_List.get(list6, i6);
+        for (var i7 = 0, list7 = object2.functions, count7 = list7.length; i7 < count7; i7 = i7 + 1 | 0) {
+          var function1 = in_List.get(list7, i7);
           needsStringDecoder = needsStringDecoder || self._usesStringDecoder(function1.block);
         }
 
-        for (var i7 = 0, list7 = object1.variables, count7 = list7.length; i7 < count7; i7 = i7 + 1 | 0) {
-          var variable1 = in_List.get(list7, i7);
+        for (var i8 = 0, list8 = object2.variables, count8 = list8.length; i8 < count8; i8 = i8 + 1 | 0) {
+          var variable1 = in_List.get(list8, i8);
           needsStringDecoder = needsStringDecoder || self._usesStringDecoder(variable1.value);
         }
       }
 
       // With source mangling off these helper bodies bypass the patch pass.
-      for (var i9 = 0, list9 = self._allSpecialVariables, count9 = list9.length; i9 < count9; i9 = i9 + 1 | 0) {
-        var variable2 = in_List.get(list9, i9);
+      for (var i10 = 0, list10 = self._allSpecialVariables, count10 = list10.length; i10 < count10; i10 = i10 + 1 | 0) {
+        var variable2 = in_List.get(list10, i10);
 
         if (self._isSpecialVariableNeeded.has(variable2.id)) {
           needsStringDecoder = needsStringDecoder || self._usesStringDecoder(variable2.value);
@@ -9920,9 +9966,24 @@
     // The entire body of code is wrapped in a closure for safety
     self._emit(self._indent + '(function(' + closureParameters.join(', ') + ')' + self._space + '{' + self._newline + '');
     self._increaseIndent();
+    var arithmeticValues = [];
 
-    for (var i10 = 0, list10 = Array.from(self._usedImports.values()), count10 = list10.length; i10 < count10; i10 = i10 + 1 | 0) {
-      var symbol1 = in_List.get(list10, i10);
+    for (var i12 = 0, list12 = objects, count12 = list12.length; i12 < count12; i12 = i12 + 1 | 0) {
+      var object3 = in_List.get(list12, i12);
+
+      for (var i11 = 0, list11 = object3.variables, count11 = list11.length; i11 < count11; i11 = i11 + 1 | 0) {
+        var variable3 = in_List.get(list11, i11);
+
+        if (variable3.value != null) {
+          arithmeticValues.push(variable3.value);
+        }
+      }
+    }
+
+    self._emitArithmeticVariables(arithmeticValues, []);
+
+    for (var i13 = 0, list13 = Array.from(self._usedImports.values()), count13 = list13.length; i13 < count13; i13 = i13 + 1 | 0) {
+      var symbol1 = in_List.get(list13, i13);
       var name2 = self._fullName(symbol1);
       var dot = name2.lastIndexOf('.');
       var receiver = dot < 0 ? null : in_string.slice2(name2, 0, dot);
@@ -9933,33 +9994,48 @@
       }
 
       in_IntMap.set(self._obfuscation.imports, symbol1.id, self._obfuscation.bindings.length);
+      self._obfuscation.bindings.push(self._obfuscation.captureImport(receiver, receiver == null ? name2 : property));
+    }
 
-      if (symbol1.kind == Skew.SymbolKind.FUNCTION_INSTANCE) {
-        // Skew spells primitive types using their typeof names.
-        if (symbol1.parent == self._cache.intType.symbol || symbol1.parent == self._cache.doubleType.symbol) {
-          receiver = '(0)';
+    for (var i14 = 0, list14 = self._instanceImports, count14 = list14.length; i14 < count14; i14 = i14 + 1 | 0) {
+      var binding = in_List.get(list14, i14);
+      binding.index = self._obfuscation.bindings.length;
+      var property1 = self._mangleName(binding.method);
+      var key = self._obfuscation.strings ? self._obfuscation.stringExpression(property1) : Skew.quoteString(property1, Skew.QuoteStyle.SHORTEST, Skew.QuoteOctal.OCTAL_WORKAROUND);
+      var capture = self._obfuscation.instanceAdapter() + '(';
+
+      if (binding.receiver != null) {
+        var name3 = self._fullName(binding.receiver);
+        self._obfuscation.bindings.push(self._obfuscation.captureImport(self._obfuscation.strings ? self._importReference(name3) : name3, property1));
+        continue;
+      }
+
+      else {
+        var owner = binding.method.parent;
+        var primitive = owner == self._cache.intType.symbol || owner == self._cache.doubleType.symbol ? '(0)' : owner == self._cache.stringType.symbol ? "''" : owner == self._cache.boolType.symbol ? 'false' : null;
+
+        if (primitive != null) {
+          capture += primitive + ',' + key;
         }
 
-        else if (symbol1.parent == self._cache.stringType.symbol) {
-          receiver = "''";
-        }
+        else {
+          // Imported classes can be structural type declarations with no
+          // runtime constructor. Resolve optional qualified paths safely.
+          var path = self._fullName(owner).split('.');
+          capture += '(typeof ' + in_List.get(path, 0) + "=='undefined'?void 0:" + in_List.get(path, 0) + '),' + key;
 
-        else if (symbol1.parent == self._cache.boolType.symbol) {
-          receiver = 'false';
+          if (path.length > 1) {
+            var keys = in_List.slice1(path, 1).map(function(name) {
+              return self._obfuscation.strings ? self._obfuscation.stringExpression(name) : Skew.quoteString(name, Skew.QuoteStyle.SHORTEST, Skew.QuoteOctal.OCTAL_WORKAROUND);
+            });
+            capture += ',[' + keys.join(',') + ']';
+          }
         }
       }
 
-      var capture = self._obfuscation.nativeBind() + '(' + (receiver != null ? receiver : name2);
-
-      if (receiver != null) {
-        capture += ',' + (self._obfuscation.strings ? self._obfuscation.stringExpression(property) : Skew.quoteString(property, Skew.QuoteStyle.SHORTEST, Skew.QuoteOctal.OCTAL_WORKAROUND));
-
-        if (symbol1.kind == Skew.SymbolKind.FUNCTION_INSTANCE) {
-          capture += ',1';
-        }
-      }
-
-      self._obfuscation.bindings.push(capture + ')');
+      var adapter = self._obfuscation.freshTemporary().name;
+      self._obfuscation.bindingSetup.push('var ' + adapter + '=' + capture + ');');
+      self._obfuscation.bindings.push(adapter);
     }
 
     var prelude = self._obfuscation.bindingPrelude();
@@ -9979,47 +10055,47 @@
     }
 
     // Emit special-cased variables that must come first
-    for (var i11 = 0, list11 = self._allSpecialVariables, count11 = list11.length; i11 < count11; i11 = i11 + 1 | 0) {
-      var variable3 = in_List.get(list11, i11);
+    for (var i15 = 0, list15 = self._allSpecialVariables, count15 = list15.length; i15 < count15; i15 = i15 + 1 | 0) {
+      var variable4 = in_List.get(list15, i15);
 
-      if (self._isSpecialVariableNeeded.has(variable3.id)) {
-        if (variable3.value != null && variable3.value.kind == Skew.NodeKind.LAMBDA) {
-          self._emitFunction(self._convertLambdaToFunction(variable3));
+      if (self._isSpecialVariableNeeded.has(variable4.id)) {
+        if (variable4.value != null && variable4.value.kind == Skew.NodeKind.LAMBDA) {
+          self._emitFunction(self._convertLambdaToFunction(variable4));
         }
 
         else {
-          self._emitVariable(variable3);
+          self._emitVariable(variable4);
         }
       }
     }
 
     // Emit objects and functions
-    for (var i12 = 0, list12 = objects, count12 = list12.length; i12 < count12; i12 = i12 + 1 | 0) {
-      var object2 = in_List.get(list12, i12);
-      self._emitObject(object2);
+    for (var i16 = 0, list16 = objects, count16 = list16.length; i16 < count16; i16 = i16 + 1 | 0) {
+      var object4 = in_List.get(list16, i16);
+      self._emitObject(object4);
     }
 
     // Emit variables
     var statement = new Skew.Node(Skew.NodeKind.VARIABLES);
 
-    for (var i14 = 0, list14 = objects, count14 = list14.length; i14 < count14; i14 = i14 + 1 | 0) {
-      var object3 = in_List.get(list14, i14);
+    for (var i18 = 0, list18 = objects, count18 = list18.length; i18 < count18; i18 = i18 + 1 | 0) {
+      var object5 = in_List.get(list18, i18);
       self._namespacePrefix = '';
 
-      for (var o = object3; o.kind != Skew.SymbolKind.OBJECT_GLOBAL; o = o.parent.asObjectSymbol()) {
+      for (var o = object5; o.kind != Skew.SymbolKind.OBJECT_GLOBAL; o = o.parent.asObjectSymbol()) {
         self._namespacePrefix = self._mangleName(o) + '.' + self._namespacePrefix;
       }
 
-      for (var i13 = 0, list13 = object3.variables, count13 = list13.length; i13 < count13; i13 = i13 + 1 | 0) {
-        var variable4 = in_List.get(list13, i13);
+      for (var i17 = 0, list17 = object5.variables, count17 = list17.length; i17 < count17; i17 = i17 + 1 | 0) {
+        var variable5 = in_List.get(list17, i17);
 
-        if (!(self._allSpecialVariables.indexOf(variable4) != -1)) {
-          if (self._mangle && self._namespacePrefix == '' && !variable4.isImportedOrExported()) {
-            statement.appendChild(Skew.Node.createVariable(variable4));
+        if (!(self._allSpecialVariables.indexOf(variable5) != -1)) {
+          if (self._mangle && self._namespacePrefix == '' && !variable5.isImportedOrExported()) {
+            statement.appendChild(Skew.Node.createVariable(variable5));
           }
 
           else {
-            self._emitVariable(variable4);
+            self._emitVariable(variable5);
           }
         }
       }
@@ -11168,6 +11244,29 @@
     return result;
   };
 
+  Skew.JavaScriptEmitter.prototype._instanceImportReceiver = function(target) {
+    var receiver = target.dotTarget();
+
+    while (receiver.kind == Skew.NodeKind.CAST || receiver.kind == Skew.NodeKind.PARAMETERIZE) {
+      receiver = receiver.firstChild();
+    }
+
+    if ((receiver.kind == Skew.NodeKind.NAME || receiver.kind == Skew.NodeKind.DOT) && receiver.symbol != null) {
+      var symbol = receiver.symbol.forwarded();
+
+      if (symbol.kind == Skew.SymbolKind.VARIABLE_GLOBAL && symbol.isImported()) {
+        return symbol;
+      }
+    }
+
+    return null;
+  };
+
+  Skew.JavaScriptEmitter.prototype._instanceImportKey = function(target) {
+    var receiver = this._instanceImportReceiver(target);
+    return target.symbol.forwarded().id.toString() + ':' + (receiver != null ? receiver.id : 0).toString();
+  };
+
   Skew.JavaScriptEmitter.prototype._mangleName = function(symbol) {
     symbol = symbol.forwarded();
 
@@ -11208,6 +11307,55 @@
     }
   };
 
+  Skew.JavaScriptEmitter.prototype._integrityLiterals = function(node, candidates, seen) {
+    if (node == null) {
+      return;
+    }
+
+    var symbol = node.symbol;
+
+    if (node.kind == Skew.NodeKind.VARIABLE && this._obfuscation.eligibleLiteral(symbol) && !seen.has(symbol.id)) {
+      in_IntMap.set(seen, symbol.id, true);
+      candidates.push(symbol.asVariableSymbol());
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._integrityLiterals(child, candidates, seen);
+    }
+  };
+
+  Skew.JavaScriptEmitter.prototype._selectIntegrityLiterals = function(global) {
+    var candidates = [];
+    var seen = new Map();
+
+    for (var i2 = 0, list2 = this._collectObjects(global), count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+      var object = in_List.get(list2, i2);
+
+      for (var i = 0, list = object.variables, count = list.length; i < count; i = i + 1 | 0) {
+        var variable = in_List.get(list, i);
+
+        if (this._obfuscation.eligibleLiteral(variable) && !seen.has(variable.id)) {
+          in_IntMap.set(seen, variable.id, true);
+          candidates.push(variable);
+        }
+
+        this._integrityLiterals(variable.value, candidates, seen);
+      }
+
+      for (var i1 = 0, list1 = object.functions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+        var $function = in_List.get(list1, i1);
+        this._integrityLiterals($function.block, candidates, seen);
+      }
+    }
+
+    in_List.shuffle(candidates);
+
+    for (var i3 = 0, list3 = in_List.slice2(candidates, 0, (candidates.length + 3 | 0) / 4 | 0), count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+      var variable1 = in_List.get(list3, i3);
+      in_IntMap.set(this._obfuscation.protectedLiterals, variable1.id, true);
+    }
+  };
+
   Skew.JavaScriptEmitter.prototype._planMultiplexedFunctions = function(global) {
     var functions = this._multiplexedFunctions;
 
@@ -11219,12 +11367,20 @@
       }
     }
 
-    if (functions.length == 0) {
+    if (functions.length < 2) {
       return;
     }
 
     in_List.shuffle(functions);
-    this._multiplexWidth = in_Math.randomInRange2(4, 9);
+    functions = in_List.slice2(functions, 0, Math.max(2, (functions.length + 3 | 0) / 4 | 0));
+    this._multiplexWidth = Math.min(functions.length, in_Math.randomInRange2(2, 5));
+
+    if (functions.length > this._multiplexWidth && (functions.length % this._multiplexWidth | 0) == 1) {
+      in_List.removeLast(functions);
+    }
+
+    in_List.removeRange(this._multiplexedFunctions, 0, this._multiplexedFunctions.length);
+    in_List.append1(this._multiplexedFunctions, functions);
     var keys = new Map();
     var keyLimit = this._obfuscation.compactKeyLimit(functions.length);
 
@@ -11312,6 +11468,9 @@
       }
 
       self._emit('function(' + selector + ',' + args + '){' + self._newline);
+      var previousArithmetic = self._arithmeticTemps;
+      var samples = o.deadCode ? sampler.choose(Math.min(6, __imul(members.length, 2))) : [];
+      self._emitArithmeticVariables(blocks, samples);
       var previous = self._constants;
 
       if (o.usesConstants()) {
@@ -11329,11 +11488,12 @@
       var previousBudget = self._opaqueBudget;
       self._opaqueBudget = o.deadCode ? Math.min(12, __imul(members.length, 3)) : 0;
       o.inGroup = true;
-      self._emitFlowDispatcher(flow, 0, setup, o.deadCode ? sampler.choose(Math.min(6, __imul(members.length, 2))) : [], members);
+      self._emitFlowDispatcher(flow, 0, setup, samples, members);
       o.inGroup = false;
       self._enclosingFunction = null;
       self._constants = previous;
       self._opaqueBudget = previousBudget;
+      self._arithmeticTemps = previousArithmetic;
       self._emit('}');
     }
 
@@ -11429,6 +11589,93 @@
     }
   };
 
+  Skew.JavaScriptEmitter.prototype._arithmeticOperations = function(node, operations, seen) {
+    if (node == null || node.kind == Skew.NodeKind.LAMBDA) {
+      return;
+    }
+
+    var kind = node.kind;
+    var binary = kind == Skew.NodeKind.ADD || kind == Skew.NodeKind.SUBTRACT || kind == Skew.NodeKind.BITWISE_AND || kind == Skew.NodeKind.BITWISE_OR || kind == Skew.NodeKind.BITWISE_XOR;
+
+    // Keep the compiler's int-coercion wrapper cheap; it is not source
+    // arithmetic and obscuring it only adds a redundant identity.
+    if (kind == Skew.NodeKind.BITWISE_OR && node.binaryRight().isInt() && node.binaryRight().asInt() == 0) {
+      binary = false;
+    }
+
+    var product = kind == Skew.NodeKind.CALL && node.callValue().kind == Skew.NodeKind.NAME && node.callValue().symbol == in_IntMap.get1(this._specialVariables, Skew.JavaScriptEmitter.SpecialVariable.MULTIPLY);
+
+    if (!seen.has(node.id) && (product || binary && node.resolvedType == this._cache.intType && node.binaryLeft().resolvedType == this._cache.intType && node.binaryRight().resolvedType == this._cache.intType)) {
+      in_IntMap.set(seen, node.id, true);
+      operations.push(node);
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._arithmeticOperations(child, operations, seen);
+    }
+  };
+
+  Skew.JavaScriptEmitter.prototype._emitArithmeticVariables = function(blocks, samples) {
+    this._arithmeticTemps = new Map();
+
+    if (!this._obfuscation.expressions) {
+      return;
+    }
+
+    var operations = [];
+    var seen = new Map();
+
+    for (var i = 0, list = blocks, count = list.length; i < count; i = i + 1 | 0) {
+      var block = in_List.get(list, i);
+      this._arithmeticOperations(block, operations, seen);
+    }
+
+    for (var i2 = 0, list2 = samples, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+      var sample = in_List.get(list2, i2);
+
+      for (var i1 = 0, list1 = sample.statements, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+        var statement = in_List.get(list1, i1);
+        this._arithmeticOperations(statement, operations, seen);
+      }
+    }
+
+    in_List.shuffle(operations);
+    var names = [];
+
+    for (var i4 = 0, list4 = in_List.slice2(operations, 0, Math.min(8, operations.length)), count4 = list4.length; i4 < count4; i4 = i4 + 1 | 0) {
+      var node = in_List.get(list4, i4);
+      var pair = [this._obfuscation.freshTemporary(), this._obfuscation.freshTemporary()];
+      in_IntMap.set(this._arithmeticTemps, node.id, pair);
+
+      for (var i3 = 0, list3 = pair, count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+        var variable = in_List.get(list3, i3);
+        names.push(variable.name);
+      }
+    }
+
+    if (!(names.length == 0)) {
+      this._emit(this._indent + 'var ' + names.join(',') + ';' + this._newline);
+    }
+  };
+
+  Skew.JavaScriptEmitter.prototype._emitInlineArithmetic = function(node, left, right, product) {
+    var pair = in_IntMap.get1(this._arithmeticTemps, node.id);
+    var x = in_List.get(pair, 0).name;
+    var y = in_List.get(pair, 1).name;
+    this._emit('(' + x + '=');
+    this._emitExpression(left, Skew.Precedence.COMMA);
+    this._emit(',' + y + '=');
+    this._emitExpression(right, Skew.Precedence.COMMA);
+
+    if (product != null) {
+      this._emit(',' + x + '|=0,' + y + '|=0,(' + this._mangleName(product) + '(' + x + ',' + y + '^1)+((' + y + '&1)?' + x + ':-' + x + '))|0)');
+    }
+
+    else {
+      this._emit(',' + this._obfuscation.arithmetic(node.kind, x, y) + ')');
+    }
+  };
+
   Skew.JavaScriptEmitter.prototype._emitFunctionBody = function(block) {
     var self = this;
     var previousBudget = self._opaqueBudget;
@@ -11443,6 +11690,8 @@
     }
 
     var decoys = o.deadCode ? sampler.choose(Math.max(1, Math.min(3, block.childCount()))) : [];
+    var previousArithmetic = self._arithmeticTemps;
+    self._emitArithmeticVariables([block], decoys);
     var previous = self._constants;
 
     if (o.usesConstants()) {
@@ -11508,6 +11757,7 @@
     self._setupNode = null;
     self._constants = previous;
     self._opaqueBudget = previousBudget;
+    self._arithmeticTemps = previousArithmetic;
   };
 
   Skew.JavaScriptEmitter.prototype._emitVariable = function(symbol) {
@@ -12686,7 +12936,7 @@
         }
 
         else if (symbol != null && this._obfuscation.imports.has(symbol.forwarded().id)) {
-          this._emit(this._obfuscation.access(this._obfuscation.bound(), in_IntMap.get1(this._obfuscation.imports, symbol.forwarded().id).toString()));
+          this._emit(in_List.get(this._obfuscation.bindings, in_IntMap.get1(this._obfuscation.imports, symbol.forwarded().id)));
         }
 
         else {
@@ -12795,23 +13045,33 @@
           target = target.firstChild();
         }
 
-        if (target.kind == Skew.NodeKind.DOT && target.symbol != null && this._obfuscation.imports.has(target.symbol.forwarded().id)) {
-          this._emit(this._obfuscation.access(this._obfuscation.bound(), in_IntMap.get1(this._obfuscation.imports, target.symbol.forwarded().id).toString()) + '(');
+        if (this._obfuscation.bindImports && target.kind == Skew.NodeKind.DOT && target.symbol != null && target.symbol.forwarded().isImported() && target.symbol.forwarded().kind == Skew.SymbolKind.FUNCTION_INSTANCE) {
+          var key = this._instanceImportKey(target);
 
-          if (target.symbol.forwarded().kind == Skew.SymbolKind.FUNCTION_INSTANCE) {
-            this._emitReceiver(target.dotTarget(), Skew.Precedence.COMMA);
-            this._emit(')(');
+          if (this._instanceImportKeys.has(key)) {
+            var binding = in_List.get(this._instanceImports, in_StringMap.get1(this._instanceImportKeys, key));
+            this._emit(in_List.get(this._obfuscation.bindings, binding.index) + '(');
+
+            if (binding.receiver == null) {
+              this._emitReceiver(target.dotTarget(), Skew.Precedence.COMMA);
+              this._emit(')(');
+            }
+
+            this._emitCommaSeparatedExpressions(value.nextSibling(), null);
+            this._emit(')');
+            return;
           }
+        }
 
+        if (target.kind == Skew.NodeKind.DOT && target.symbol != null && this._obfuscation.imports.has(target.symbol.forwarded().id)) {
+          this._emit(in_List.get(this._obfuscation.bindings, in_IntMap.get1(this._obfuscation.imports, target.symbol.forwarded().id)) + '(');
           this._emitCommaSeparatedExpressions(value.nextSibling(), null);
           this._emit(')');
           return;
         }
 
-        if (this._obfuscation.expressions && value.kind == Skew.NodeKind.NAME && value.symbol == in_IntMap.get1(this._specialVariables, Skew.JavaScriptEmitter.SpecialVariable.MULTIPLY)) {
-          this._emit(this._obfuscation.multiply() + '(' + this._mangleName(value.symbol) + ',');
-          this._emitCommaSeparatedExpressions(value.nextSibling(), null);
-          this._emit(')');
+        if (this._arithmeticTemps.has(node.id) && value.kind == Skew.NodeKind.NAME && value.symbol == in_IntMap.get1(this._specialVariables, Skew.JavaScriptEmitter.SpecialVariable.MULTIPLY)) {
+          this._emitInlineArithmetic(node, value.nextSibling(), value.nextSibling().nextSibling(), value.symbol);
           return;
         }
 
@@ -13219,17 +13479,9 @@
           var left1 = node.binaryLeft();
           var right1 = node.binaryRight();
 
-          if (this._obfuscation.expressions && node.resolvedType == this._cache.intType && left1.resolvedType == this._cache.intType && right1.resolvedType == this._cache.intType) {
-            var helper = this._obfuscation.arithmetic(kind);
-
-            if (helper != null) {
-              this._emit(helper + '(');
-              this._emitExpression(left1, Skew.Precedence.COMMA);
-              this._emit(',' + this._space);
-              this._emitExpression(right1, Skew.Precedence.COMMA);
-              this._emit(')');
-              return;
-            }
+          if (this._arithmeticTemps.has(node.id)) {
+            this._emitInlineArithmetic(node, left1, right1, null);
+            return;
           }
 
           var extraEquals = left1.resolvedType == Skew.Type.DYNAMIC || right1.resolvedType == Skew.Type.DYNAMIC ? '=' : '';
@@ -13615,7 +13867,12 @@
         var method = target.symbol.forwarded();
 
         if (method.isImported() && method.kind == Skew.SymbolKind.FUNCTION_INSTANCE && method.parent.kind == Skew.SymbolKind.OBJECT_CLASS && method.parent.isImported()) {
-          in_IntMap.set(this._usedImports, method.id, method);
+          var key = this._instanceImportKey(target);
+
+          if (!this._instanceImportKeys.has(key)) {
+            in_StringMap.set(this._instanceImportKeys, key, this._instanceImports.length);
+            this._instanceImports.push(new Skew.JavaScriptEmitter.InstanceImport(method.asFunctionSymbol(), this._instanceImportReceiver(target)));
+          }
         }
       }
     }
@@ -14792,6 +15049,12 @@
   Skew.JavaScriptEmitter.SymbolGroup = function(symbols, count) {
     this.symbols = symbols;
     this.count = count;
+  };
+
+  Skew.JavaScriptEmitter.InstanceImport = function(method, receiver) {
+    this.method = method;
+    this.receiver = receiver;
+    this.index = -1;
   };
 
   Skew.JavaScriptEmitter.AfterToken = {
@@ -16505,9 +16768,29 @@
       }
     }
 
+    var plans = [];
+
     for (var i2 = 0, list2 = this._functions, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
       var $function = in_List.get(list2, i2);
-      new Skew.JavaScriptValuePlan(this, this._options, this._cache, $function).run();
+
+      // Object construction is a hot allocation path, not a useful place
+      // to create a second activation frame for simple field initializers.
+      if ($function.kind == Skew.SymbolKind.FUNCTION_CONSTRUCTOR) {
+        continue;
+      }
+
+      var plan = new Skew.JavaScriptValuePlan(this, this._options, this._cache, $function);
+
+      if (plan.prepare()) {
+        plans.push(plan);
+      }
+    }
+
+    in_List.shuffle(plans);
+
+    for (var i3 = 0, list3 = in_List.slice2(plans, 0, (plans.length + 3 | 0) / 4 | 0), count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+      var plan1 = in_List.get(list3, i3);
+      plan1.run();
     }
   };
 
@@ -16615,6 +16898,32 @@
     this._declarations = new Map();
     this._slots = new Map();
     this._symbols = [];
+    this._pendingReads = 0;
+    this._cost = 0;
+  };
+
+  Skew.JavaScriptValuePlan.prototype._safeWork = function(node) {
+    if (node.kind == Skew.NodeKind.LAMBDA) {
+      return true;
+    }
+
+    if ((this._cost = this._cost + 1 | 0) > 96) {
+      return false;
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      if (!this._safeWork(child)) {
+        return false;
+      }
+    }
+
+    if (node.kind == Skew.NodeKind.NAME && node.symbol != null && this._slots.has(node.symbol.id)) {
+      this._pendingReads = this._pendingReads - 1 | 0;
+    }
+
+    // Finish the sequence before unbounded work. Otherwise an ordinary
+    // slow callee/loop can expire a reader that is still needed afterward.
+    return this._pendingReads == 0 || node.kind != Skew.NodeKind.CALL && !(node.kind == Skew.NodeKind.FOR || node.kind == Skew.NodeKind.FOREACH || node.kind == Skew.NodeKind.WHILE);
   };
 
   Skew.JavaScriptValuePlan.prototype._collect = function(node, conditional) {
@@ -16664,68 +16973,79 @@
     return symbol;
   };
 
-  Skew.JavaScriptValuePlan.prototype.run = function() {
-    var inlineArgument;
-    this._collect(this._function.block, false);
+  Skew.JavaScriptValuePlan.prototype.prepare = function() {
+    var self = this;
+    self._collect(self._function.block, false);
 
-    for (var i2 = 0, list = this._reads, count = list.length; i2 < count; i2 = i2 + 1 | 0) {
-      var node = in_List.get(list, i2);
+    for (var i1 = 0, list = self._reads, count1 = list.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var node = in_List.get(list, i1);
       var symbol = node.symbol.asVariableSymbol();
 
-      if (this._blocked.has(symbol.id) || this._inventory.written.has(symbol.id) || !this._inventory.owners.has(symbol.id)) {
+      if (self._blocked.has(symbol.id) || self._inventory.written.has(symbol.id) || self._options.protectedLiterals.has(symbol.id) || !self._inventory.owners.has(symbol.id)) {
         continue;
       }
 
-      var own = in_IntMap.get1(this._inventory.owners, symbol.id) == this._function.id;
+      var own = in_IntMap.get1(self._inventory.owners, symbol.id) == self._function.id;
 
-      if (own && (this._inventory.captured.has(symbol.id) || symbol.kind != Skew.SymbolKind.VARIABLE_ARGUMENT && !this._declarations.has(symbol.id))) {
+      if (own && (self._inventory.captured.has(symbol.id) || symbol.kind != Skew.SymbolKind.VARIABLE_ARGUMENT && !self._declarations.has(symbol.id))) {
         continue;
       }
 
-      if (!this._slots.has(symbol.id)) {
-        in_IntMap.set(this._slots, symbol.id, 0);
-        this._symbols.push(symbol);
+      if (!self._slots.has(symbol.id)) {
+        in_IntMap.set(self._slots, symbol.id, 0);
+        self._symbols.push(symbol);
       }
     }
 
-    if (this._symbols.length == 0) {
-      return;
+    if (self._symbols.length < 2) {
+      return false;
     }
 
-    in_List.shuffle(this._symbols);
+    in_List.shuffle(self._symbols);
+    self._symbols = in_List.slice2(self._symbols, 0, Math.min(4, self._symbols.length));
+    self._slots = new Map();
 
-    for (var i = 0, count1 = this._symbols.length; i < count1; i = i + 1 | 0) {
-      in_IntMap.set(this._slots, in_List.get(this._symbols, i).id, i);
+    for (var i = 0, count2 = self._symbols.length; i < count2; i = i + 1 | 0) {
+      in_IntMap.set(self._slots, in_List.get(self._symbols, i).id, i);
     }
 
+    var count = self._reads.filter(function(node) {
+      return self._slots.has(node.symbol.id);
+    }).length;
+    self._pendingReads = count;
+    return count >= 3 && self._safeWork(self._function.block);
+  };
+
+  Skew.JavaScriptValuePlan.prototype.run = function() {
+    var inlineArgument;
     var key = in_Math.randomInRange2(1, 256);
     var reader = this._temporary();
     var schedule = new Skew.Node(Skew.NodeKind.INITIALIZER_LIST).withType(Skew.Type.DYNAMIC);
 
-    for (var i3 = 0, list1 = this._reads, count2 = list1.length; i3 < count2; i3 = i3 + 1 | 0) {
-      var node1 = in_List.get(list1, i3);
-      var id = node1.symbol.id;
+    for (var i1 = 0, list = this._reads, count = list.length; i1 < count; i1 = i1 + 1 | 0) {
+      var node = in_List.get(list, i1);
+      var id = node.symbol.id;
 
       if (!this._slots.has(id)) {
         continue;
       }
 
       schedule.appendChild(this._cache.createInt(in_IntMap.get1(this._slots, id) ^ key));
-      node1.become(Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).withType(node1.resolvedType));
+      node.become(Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).withType(node.resolvedType));
     }
 
     reader.value = Skew.Node.createCall((inlineArgument = this._options.valueReader(), Skew.Node.createName(inlineArgument.name).withSymbol(inlineArgument).withType(inlineArgument.resolvedType))).appendChild(schedule).appendChild(this._cache.createInt(key)).withType(Skew.Type.DYNAMIC);
     var prologue = [new Skew.Node(Skew.NodeKind.VARIABLES).appendChild(Skew.Node.createVariable(reader))];
 
-    for (var i4 = 0, list2 = this._symbols, count3 = list2.length; i4 < count3; i4 = i4 + 1 | 0) {
-      var symbol1 = in_List.get(list2, i4);
-      var register = Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).appendChild(this._cache.createInt(in_IntMap.get1(this._slots, symbol1.id) ^ key)).withType(Skew.Type.DYNAMIC);
+    for (var i2 = 0, list1 = this._symbols, count1 = list1.length; i2 < count1; i2 = i2 + 1 | 0) {
+      var symbol = in_List.get(list1, i2);
+      var register = Skew.Node.createCall(Skew.Node.createSymbolReference(reader)).appendChild(this._cache.createInt(in_IntMap.get1(this._slots, symbol.id) ^ key)).withType(Skew.Type.DYNAMIC);
 
-      if (in_IntMap.get1(this._inventory.owners, symbol1.id) == this._function.id && symbol1.kind != Skew.SymbolKind.VARIABLE_ARGUMENT) {
+      if (in_IntMap.get1(this._inventory.owners, symbol.id) == this._function.id && symbol.kind != Skew.SymbolKind.VARIABLE_ARGUMENT) {
         // Replace the binding itself. Its initializer still executes once,
         // at exactly its original declaration point, into private storage.
-        var declaration = in_IntMap.get1(this._declarations, symbol1.id);
-        register.appendChild(symbol1.value.remove());
+        var declaration = in_IntMap.get1(this._declarations, symbol.id);
+        register.appendChild(symbol.value.remove());
         var discard = this._temporary();
         discard.value = register;
         declaration.become(Skew.Node.createVariable(discard));
@@ -16733,15 +17053,15 @@
 
       else {
         // Arguments and immutable upvalues are sampled per activation.
-        register.appendChild(Skew.Node.createSymbolReference(symbol1));
+        register.appendChild(Skew.Node.createSymbolReference(symbol));
         prologue.push(Skew.Node.createExpression(register));
       }
     }
 
-    var i1 = prologue.length;
+    var i = prologue.length;
 
-    while (i1 > 0) {
-      this._function.block.prependChild(in_List.get(prologue, i1 = i1 - 1 | 0));
+    while (i > 0) {
+      this._function.block.prependChild(in_List.get(prologue, i = i - 1 | 0));
     }
   };
 
@@ -32983,44 +33303,6 @@
     return null;
   };
 
-  Skew.CPlusPlusTarget = function() {
-    Skew.CompilerTarget.call(this);
-  };
-
-  __extends(Skew.CPlusPlusTarget, Skew.CompilerTarget);
-
-  Skew.CPlusPlusTarget.prototype.stopAfterResolve = function() {
-    return false;
-  };
-
-  Skew.CPlusPlusTarget.prototype.requiresIntegerSwitchStatements = function() {
-    return true;
-  };
-
-  Skew.CPlusPlusTarget.prototype.supportsListForeach = function() {
-    return true;
-  };
-
-  Skew.CPlusPlusTarget.prototype.needsLambdaLifting = function() {
-    return true;
-  };
-
-  Skew.CPlusPlusTarget.prototype.stringEncoding = function() {
-    return Unicode.Encoding.UTF8;
-  };
-
-  Skew.CPlusPlusTarget.prototype.editOptions = function(options) {
-    options.define('TARGET', 'CPLUSPLUS');
-  };
-
-  Skew.CPlusPlusTarget.prototype.includeSources = function(sources) {
-    sources.unshift(new Skew.Source('<native-cpp>', Skew.NATIVE_LIBRARY_CPP));
-  };
-
-  Skew.CPlusPlusTarget.prototype.createEmitter = function(context) {
-    return new Skew.CPlusPlusEmitter(context.options, context.cache);
-  };
-
   Skew.JavaScriptTarget = function() {
     Skew.CompilerTarget.call(this);
   };
@@ -33057,6 +33339,44 @@
 
   Skew.JavaScriptTarget.prototype.createEmitter = function(context) {
     return new Skew.JavaScriptEmitter(context, context.options, context.cache);
+  };
+
+  Skew.CPlusPlusTarget = function() {
+    Skew.CompilerTarget.call(this);
+  };
+
+  __extends(Skew.CPlusPlusTarget, Skew.CompilerTarget);
+
+  Skew.CPlusPlusTarget.prototype.stopAfterResolve = function() {
+    return false;
+  };
+
+  Skew.CPlusPlusTarget.prototype.requiresIntegerSwitchStatements = function() {
+    return true;
+  };
+
+  Skew.CPlusPlusTarget.prototype.supportsListForeach = function() {
+    return true;
+  };
+
+  Skew.CPlusPlusTarget.prototype.needsLambdaLifting = function() {
+    return true;
+  };
+
+  Skew.CPlusPlusTarget.prototype.stringEncoding = function() {
+    return Unicode.Encoding.UTF8;
+  };
+
+  Skew.CPlusPlusTarget.prototype.editOptions = function(options) {
+    options.define('TARGET', 'CPLUSPLUS');
+  };
+
+  Skew.CPlusPlusTarget.prototype.includeSources = function(sources) {
+    sources.unshift(new Skew.Source('<native-cpp>', Skew.NATIVE_LIBRARY_CPP));
+  };
+
+  Skew.CPlusPlusTarget.prototype.createEmitter = function(context) {
+    return new Skew.CPlusPlusEmitter(context.options, context.cache);
   };
 
   Skew.CSharpTarget = function() {
@@ -33561,20 +33881,21 @@
     return this;
   };
 
-  Skew.LambdaConversionPass = function() {
+  Skew.LexingPass = function() {
     Skew.Pass.call(this);
   };
 
-  __extends(Skew.LambdaConversionPass, Skew.Pass);
+  __extends(Skew.LexingPass, Skew.Pass);
 
-  Skew.LambdaConversionPass.prototype.kind = function() {
-    return Skew.PassKind.LAMBDA_CONVERSION;
+  Skew.LexingPass.prototype.kind = function() {
+    return Skew.PassKind.LEXING;
   };
 
-  Skew.LambdaConversionPass.prototype.run = function(context) {
-    var converter = new Skew.LambdaConversion.Converter(context.global, context.cache);
-    converter.copyLoopCaptures = context.options.target.copyLoopCaptures();
-    converter.run();
+  Skew.LexingPass.prototype.run = function(context) {
+    for (var i = 0, list = context.inputs, count = list.length; i < count; i = i + 1 | 0) {
+      var source = in_List.get(list, i);
+      context.tokens.push(Skew.tokenize(context.log, source));
+    }
   };
 
   Skew.ParsingPass = function() {
@@ -33596,20 +33917,99 @@
     context.options.macros.prepare(context.log, context.global);
   };
 
-  Skew.LexingPass = function() {
+  // Identity crossing a host boundary does not expose a struct's members. Record
+  // source-level shape requests before obfuscation introduces opaque JS boxes.
+  Skew.WebAssemblyShapePass = function() {
     Skew.Pass.call(this);
+    this._cache = null;
   };
 
-  __extends(Skew.LexingPass, Skew.Pass);
+  __extends(Skew.WebAssemblyShapePass, Skew.Pass);
 
-  Skew.LexingPass.prototype.kind = function() {
-    return Skew.PassKind.LEXING;
+  Skew.WebAssemblyShapePass.prototype.kind = function() {
+    return Skew.PassKind.WASM_JS_SHAPES;
   };
 
-  Skew.LexingPass.prototype.run = function(context) {
-    for (var i = 0, list = context.inputs, count = list.length; i < count; i = i + 1 | 0) {
-      var source = in_List.get(list, i);
-      context.tokens.push(Skew.tokenize(context.log, source));
+  Skew.WebAssemblyShapePass.prototype.run = function(context) {
+    this._cache = context.cache;
+    this._object(context.global);
+  };
+
+  Skew.WebAssemblyShapePass.prototype._surface = function(type) {
+    if (type == null) {
+      return;
+    }
+
+    type = this._cache.unwrappedType(type);
+
+    if (type.kind == Skew.TypeKind.LAMBDA) {
+      this._surface(type.returnType);
+
+      for (var i = 0, list = type.argumentTypes, count = list.length; i < count; i = i + 1 | 0) {
+        var argument = in_List.get(list, i);
+        this._surface(argument);
+      }
+    }
+
+    if (type.substitutions != null) {
+      for (var i1 = 0, list1 = type.substitutions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+        var substitution = in_List.get(list1, i1);
+        this._surface(substitution);
+      }
+    }
+
+    if (type.isClass() && !type.symbol.isImported()) {
+      type.symbol.asObjectSymbol().hasWasmJSShape = true;
+    }
+  };
+
+  Skew.WebAssemblyShapePass.prototype._object = function(object) {
+    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
+      var child = in_List.get(list, i);
+      this._object(child);
+    }
+
+    for (var i1 = 0, list1 = object.variables, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
+      var variable = in_List.get(list1, i1);
+
+      if (variable.isExported()) {
+        this._surface(variable.resolvedType);
+      }
+
+      this._node(variable.value);
+    }
+
+    for (var i3 = 0, list3 = object.functions, count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
+      var $function = in_List.get(list3, i3);
+
+      if ($function.isExported() || $function.isImported()) {
+        this._surface($function.resolvedType.returnType);
+
+        for (var i2 = 0, list2 = $function.$arguments, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
+          var argument = in_List.get(list2, i2);
+          this._surface(argument.resolvedType);
+        }
+      }
+
+      this._node($function.block);
+    }
+  };
+
+  Skew.WebAssemblyShapePass.prototype._node = function(node) {
+    if (node == null) {
+      return;
+    }
+
+    if (node.kind == Skew.NodeKind.CAST && node.resolvedType == Skew.Type.DYNAMIC) {
+      this._surface(node.castValue().resolvedType);
+    }
+
+    if (node.kind == Skew.NodeKind.THROW) {
+      this._surface(node.throwValue().resolvedType);
+    }
+
+    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
+      this._node(child);
     }
   };
 
@@ -33904,100 +34304,20 @@
     }
   };
 
-  // Identity crossing a host boundary does not expose a struct's members. Record
-  // source-level shape requests before obfuscation introduces opaque JS boxes.
-  Skew.WebAssemblyShapePass = function() {
+  Skew.LambdaConversionPass = function() {
     Skew.Pass.call(this);
-    this._cache = null;
   };
 
-  __extends(Skew.WebAssemblyShapePass, Skew.Pass);
+  __extends(Skew.LambdaConversionPass, Skew.Pass);
 
-  Skew.WebAssemblyShapePass.prototype.kind = function() {
-    return Skew.PassKind.WASM_JS_SHAPES;
+  Skew.LambdaConversionPass.prototype.kind = function() {
+    return Skew.PassKind.LAMBDA_CONVERSION;
   };
 
-  Skew.WebAssemblyShapePass.prototype.run = function(context) {
-    this._cache = context.cache;
-    this._object(context.global);
-  };
-
-  Skew.WebAssemblyShapePass.prototype._surface = function(type) {
-    if (type == null) {
-      return;
-    }
-
-    type = this._cache.unwrappedType(type);
-
-    if (type.kind == Skew.TypeKind.LAMBDA) {
-      this._surface(type.returnType);
-
-      for (var i = 0, list = type.argumentTypes, count = list.length; i < count; i = i + 1 | 0) {
-        var argument = in_List.get(list, i);
-        this._surface(argument);
-      }
-    }
-
-    if (type.substitutions != null) {
-      for (var i1 = 0, list1 = type.substitutions, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
-        var substitution = in_List.get(list1, i1);
-        this._surface(substitution);
-      }
-    }
-
-    if (type.isClass() && !type.symbol.isImported()) {
-      type.symbol.asObjectSymbol().hasWasmJSShape = true;
-    }
-  };
-
-  Skew.WebAssemblyShapePass.prototype._object = function(object) {
-    for (var i = 0, list = object.objects, count = list.length; i < count; i = i + 1 | 0) {
-      var child = in_List.get(list, i);
-      this._object(child);
-    }
-
-    for (var i1 = 0, list1 = object.variables, count1 = list1.length; i1 < count1; i1 = i1 + 1 | 0) {
-      var variable = in_List.get(list1, i1);
-
-      if (variable.isExported()) {
-        this._surface(variable.resolvedType);
-      }
-
-      this._node(variable.value);
-    }
-
-    for (var i3 = 0, list3 = object.functions, count3 = list3.length; i3 < count3; i3 = i3 + 1 | 0) {
-      var $function = in_List.get(list3, i3);
-
-      if ($function.isExported() || $function.isImported()) {
-        this._surface($function.resolvedType.returnType);
-
-        for (var i2 = 0, list2 = $function.$arguments, count2 = list2.length; i2 < count2; i2 = i2 + 1 | 0) {
-          var argument = in_List.get(list2, i2);
-          this._surface(argument.resolvedType);
-        }
-      }
-
-      this._node($function.block);
-    }
-  };
-
-  Skew.WebAssemblyShapePass.prototype._node = function(node) {
-    if (node == null) {
-      return;
-    }
-
-    if (node.kind == Skew.NodeKind.CAST && node.resolvedType == Skew.Type.DYNAMIC) {
-      this._surface(node.castValue().resolvedType);
-    }
-
-    if (node.kind == Skew.NodeKind.THROW) {
-      this._surface(node.throwValue().resolvedType);
-    }
-
-    for (var child = node.firstChild(); child != null; child = child.nextSibling()) {
-      this._node(child);
-    }
+  Skew.LambdaConversionPass.prototype.run = function(context) {
+    var converter = new Skew.LambdaConversion.Converter(context.global, context.cache);
+    converter.copyLoopCaptures = context.options.target.copyLoopCaptures();
+    converter.run();
   };
 
   Skew.PassTimer = function(kind) {
@@ -39285,6 +39605,11 @@
   in_List.removeAt = function(self, index) {
     assert(0 <= index && index < self.length);
     self.splice(index, 1);
+  };
+
+  in_List.removeRange = function(self, start, end) {
+    assert(0 <= start && start <= end && end <= self.length);
+    self.splice(start, end - start | 0);
   };
 
   in_List.removeIf = function(self, callback) {

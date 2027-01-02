@@ -105,12 +105,14 @@ for (let build = 0; build < 16; build++) {
   const contents = `
     @import
     def register(read fn() int)
+    @neverinline
+    def readValue(n int, m int) int { return n + m + n }
     @export
-    def run(n int) int {
+    def run(n int, m int) int {
       var a = 5
       register(=> a)
       a = 9
-      return a + n
+      return a + readValue(n, m) - m
     }
   `;
   let read, checking = false;
@@ -127,7 +129,7 @@ for (let build = 0; build < 16; build++) {
     }},
   };
   vm.runInNewContext(emit(contents, {jsInjectDeadCode: true, jsStatefulValues: true}), ctx);
-  assert.strictEqual(ctx.run(0), 9);
+  assert.strictEqual(ctx.run(0, 3), 9);
   assert.strictEqual(read(), 9);
   assert(observed.length > 0);
   assert(observed.every(n => n === 5 || n === 9), 'a callback observed transient junk: ' + observed);

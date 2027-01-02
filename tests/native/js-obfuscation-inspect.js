@@ -2,7 +2,7 @@
 const assert = require('assert');
 const identifier = '[A-Za-z_$][\\w$]*';
 function decoderName(code) {
-  const match = code.match(new RegExp('function\\s+(' + identifier + ')\\([^)]*\\)\\{[^{}]*while\\([^)]*--\\)\\{[^{}]*25173'));
+  const match = code.match(new RegExp('function\\s+(' + identifier + ')\\(' + identifier + ',' + identifier + ',' + identifier + '\\)\\{var [^;]+;if\\((' + identifier + ')!==void 0\\)return \\2;'));
   assert(match, code);
   return match[1];
 }

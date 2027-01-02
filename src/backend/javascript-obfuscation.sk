@@ -12,6 +12,7 @@ namespace Skew {
     const stateful bool
     const integrity bool
     const protectedTypes IntMap<bool> = {}
+    const protectedLiterals IntMap<bool> = {}
     const reassigned IntMap<bool> = {}
     const merged IntMap<int> = {}
     const mergedSelectors IntMap<int> = {}
@@ -21,6 +22,7 @@ namespace Skew {
     const sharedLocals IntMap<VariableSymbol> = {}
     const imports IntMap<int> = {}
     const bindings List<string> = []
+    const bindingSetup List<string> = []
     var inGroup = false
     var _allocateTemporary fn() VariableSymbol = null
     const _temporaries StringMap<VariableSymbol> = {}
@@ -30,12 +32,14 @@ namespace Skew {
     def mask string { return temporary("mask").name }
     def constants string { return temporary("constants").name }
     def decoder string { return temporary("decoder").name }
+    def byteDecoder string { return temporary("byteDecoder").name }
     def dispatch string { return temporary("dispatch").name }
     def table string { return temporary("table").name }
     def pool string { return temporary("pool").name }
     def chars string { return temporary("chars").name }
+    def stringCache string { return temporary("stringCache").name }
     def clock string { return temporary("clock").name }
-    def bound string { return temporary("bound").name }
+    def instanceAdapter string { return temporary("instanceAdapter").name }
     def nativeBind string { return temporary("nativeBind").name }
     def nativeInvoke string { return temporary("nativeInvoke").name }
     def hasCalls bool { return !_functions.isEmpty }
@@ -45,7 +49,6 @@ namespace Skew {
     def predicateLeft string { return temporary("predicateLeft").name }
     def predicateRight string { return temporary("predicateRight").name }
     def usesConstants bool { return expressions || strings || deadCode }
-    const _arithmetic StringMap<string> = {}
     var _usedIterator = false
     def valueReader VariableSymbol {
       _usedIterator = true
@@ -57,7 +60,7 @@ namespace Skew {
     const _tableValues List<string> = []
     const _groupIndices IntMap<int> = {}
     const _strings StringMap<string> = {}
-    const _units List<string> = []
+    const _units List<int> = []
 
     def new(options CompilerOptions) {
       expressions = options.obfuscate || options.jsObfuscateExpressions
@@ -164,19 +167,27 @@ namespace Skew {
         ["k", "m", "n", "bad", "define", "get", "set", "junk", "wait", "tail", "word", "v", "init", "id", "caught"])
     }
 
-    # Capture pristine invocation operations outside user lexical scopes.
-    # Fetch a namespace method and its receiver together. Instance accessors
-    # are captured as getters and resolved on the actual receiver before args.
-    def bindFactory string {
-      return _template("(function(){var bind=Function.prototype.call.bind(Function.prototype.bind)," +
-        "invoke=Function.prototype.call.bind(Function.prototype.apply)," +
+    # Only unknown instance receivers require a getter-aware invocation adapter.
+    def instanceFactory string {
+      return _template("(function(){var invoke=Function.prototype.call.bind(Function.prototype.apply)," +
         "descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf,object=Object;" +
-        "return function(o,k,i){if(i){var base=object(o),d;while(base!=null){d=descriptor(base,k);if(d)break;base=prototype(base)}" +
-        "var getter=d&&d.get,f=getter?void 0:o[k];return function(receiver){if(receiver==null)return receiver[k];" +
-        "var method=getter?invoke(getter,receiver,[]):f;" +
-        "return function(){return invoke(method,receiver,arguments)}}}" +
-        "var f=k===void 0?o:o[k];return bind(f,k===void 0?void 0:o)}})()",
-        ["bind", "invoke", "descriptor", "prototype", "object", "o", "k", "i", "base", "d", "getter", "f", "receiver", "method"])
+        "return function(o,k,p){if(p)for(var j=0;j<p.length;j++)o=o==null?void 0:o[p[j]];" +
+        "var owner=typeof o=='function'?o.prototype:o,base=owner==null?null:object(owner),dynamic=owner==null,d;" +
+        "while(base!=null){d=descriptor(base,k);if(d)break;base=prototype(base)}" +
+        "var getter=d&&d.get,f=getter||dynamic?void 0:owner[k];if(!getter&&typeof f!='function')dynamic=true;" +
+        "return function(receiver){if(receiver==null)return receiver[k];" +
+        "var method=dynamic?receiver[k]:getter?invoke(getter,receiver,[]):f;" +
+        "return function(){return invoke(method,receiver,arguments)}}}})()",
+        ["invoke", "descriptor", "prototype", "object", "o", "k", "p", "j", "owner", "base", "dynamic", "d", "getter", "f", "receiver", "method"])
+    }
+
+    def captureImport(receiver string, member string) string {
+      var r = freshTemporary.name
+      var f = freshTemporary.name
+      var c = freshTemporary.name
+      var value = receiver == null ? member : r + "[" + (strings ? stringExpression(member) : quoteString(member, .SHORTEST, .OCTAL_WORKAROUND)) + "]"
+      bindingSetup.append("var " + r + "=" + (receiver == null ? "void 0" : receiver) + "," + f + "=" + value + "," + c + "=" + nativeBind + "(" + f + "," + r + ");")
+      return c
     }
 
     def checked(value string) string { return integrity ? guard + "(" + value + ")" : value }
@@ -187,15 +198,19 @@ namespace Skew {
         "Function.prototype.call.bind(now,p):Date.now})(typeof performance=='undefined'?null:performance)", ["p", "now"])
     }
 
-    def stableLiteral(symbol Symbol) bool {
+    def eligibleLiteral(symbol Symbol) bool {
       if symbol == null || symbol.kind != .VARIABLE_LOCAL && symbol.kind != .VARIABLE_GLOBAL ||
           symbol.isImportedOrExported || symbol.id in reassigned { return false }
       var value = symbol.asVariableSymbol.value
       return value != null && (value.kind == .INITIALIZER_LIST || value.kind == .INITIALIZER_MAP)
     }
 
-    # Use helper arguments so calls, getters and increments are never repeated.
-    # All identities below are over signed 32-bit integers.
+    def stableLiteral(symbol Symbol) bool {
+      return eligibleLiteral(symbol) && symbol.id in protectedLiterals
+    }
+
+    # Operand temporaries belong to the enclosing function. Inline identities
+    # keep the real expression at its use site without duplicating effects.
     def _logic(kind NodeKind, x string, y string, form int) string {
       switch kind {
         case .BITWISE_AND {
@@ -218,53 +233,39 @@ namespace Skew {
       return null
     }
 
-    def arithmetic(kind NodeKind) string {
+    def arithmetic(kind NodeKind, x string, y string) string {
       if kind != .ADD && kind != .SUBTRACT && kind != .BITWISE_XOR && kind != .BITWISE_OR && kind != .BITWISE_AND { return null }
       var variant = Math.randomInRange(0, 9)
-      var role = "arithmetic" + (kind as int).toString + "v" + variant.toString
-      var name = temporary(role).name
-      if name in _arithmetic { return name }
       var form = variant % 3
       var logic = variant / 3
-      var and = _logic(.BITWISE_AND, "x", "y", logic)
-      var or = _logic(.BITWISE_OR, "x", "y", logic)
-      var xor = _logic(.BITWISE_XOR, "x", "y", logic)
+      var and = _logic(.BITWISE_AND, x, y, logic)
+      var or = _logic(.BITWISE_OR, x, y, logic)
+      var xor = _logic(.BITWISE_XOR, x, y, logic)
       var body string
       switch kind {
         case .ADD { body = form == 0 ? xor + "+2*(" + and + ")" : form == 1 ? or + "+" + and : "2*(" + or + ")-" + xor }
         case .SUBTRACT {
-          var left = _logic(.BITWISE_AND, "x", "~y", logic)
-          var right = _logic(.BITWISE_AND, "~x", "y", logic)
+          var left = _logic(.BITWISE_AND, x, "~" + y, logic)
+          var right = _logic(.BITWISE_AND, "~" + x, y, logic)
           body = form == 0 ? xor + "-2*(" + right + ")" : form == 1 ? "2*(" + left + ")-" + xor : left + "-" + right
         }
-        case .BITWISE_XOR { body = form == 0 ? or + "-" + and : form == 1 ? "x+y-2*(" + and + ")" : "2*(" + or + ")-(x+y)" }
-        case .BITWISE_OR { body = form == 0 ? "x+y-" + and : form == 1 ? xor + "+" + and : "((x+y)+" + xor + ")/2" }
-        case .BITWISE_AND { body = form == 0 ? "x+y-" + or : form == 1 ? "((x+y)-" + xor + ")/2" : or + "-" + xor }
+        case .BITWISE_XOR { body = form == 0 ? or + "-" + and : form == 1 ? x + "+" + y + "-2*(" + and + ")" : "2*(" + or + ")-(" + x + "+" + y + ")" }
+        case .BITWISE_OR { body = form == 0 ? x + "+" + y + "-" + and : form == 1 ? xor + "+" + and : "((" + x + "+" + y + ")+" + xor + ")/2" }
+        case .BITWISE_AND { body = form == 0 ? x + "+" + y + "-" + or : form == 1 ? "((" + x + "+" + y + ")-" + xor + ")/2" : or + "-" + xor }
         default { return null }
       }
       body = "(" + body + ")|0"
       # A field read during base construction can still be undefined.
       # For arithmetic preserve JS addition/subtraction before coercion.
-      var setup = "x|=0;y|=0;"
       if kind == .ADD || kind == .SUBTRACT {
-        setup = "if(typeof x!='number'||typeof y!='number'||x!==(x|0)||y!==(y|0))return x" +
-          (kind == .ADD ? "+" : "-") + "y;"
+        return "typeof " + x + "!='number'||typeof " + y + "!='number'||" + x + "!==(" + x + "|0)||" + y + "!==(" + y + "|0)?" +
+          x + (kind == .ADD ? "+" : "-") + y + ":(" + body + ")"
       }
-      _arithmetic[name] = _template("function @" + role + "(x,y){" + setup + "return " + body + "}", ["x", "y"])
-      return name
-    }
-
-    # Flipping bit zero adds or subtracts one from y. Compensate with
-    # one x after imul, retaining the low 32 bits for large products.
-    def multiply string {
-      var name = temporary("multiply").name
-      if name in _arithmetic { return name }
-      _arithmetic[name] = _template("function @multiply(f,x,y){x|=0;y|=0;return (f(x,y^1)+((y&1)?x:-x))|0}", ["f", "x", "y"])
-      return name
+      return x + "|=0," + y + "|=0," + body
     }
 
     def helpers string {
-      var text = "".join(_arithmetic.values)
+      var text = ""
       if _usedIterator {
         # A finite read schedule belongs to one activation, not an array in
         # the source program. Registration preserves initializer evaluation
@@ -287,15 +288,15 @@ namespace Skew {
     }
 
     def openTable(name string) string {
-      return (integrity ? guard + "(" : "") + "["
+      return "["
     }
 
     def closeTable(name string) string {
-      return "]" + (integrity ? ",1)" : "")
+      return "]"
     }
 
     def access(name string, index string) string {
-      return checked(name) + "[" + index + "]"
+      return name + "[" + index + "]"
     }
 
     def declaration(name string) string {
@@ -378,7 +379,7 @@ namespace Skew {
 
     def bindingPrelude string {
       return (deadCode ? "var " + nonce + "=" + Math.randomInRange(1, 256).toString + ";" : "") +
-        (bindings.isEmpty ? "" : declaration(bound) + batch(bound, bindings) + ";")
+        "".join(bindingSetup)
     }
 
     def prelude string {
@@ -400,19 +401,42 @@ namespace Skew {
     # The declaration is hoisted so even global initializers can decode.
     def decoderSource string {
       if _units.isEmpty { return "" }
-      var array = "[" + ",".join(_units) + "]"
-      if integrity { array = "@guard(" + array + ",1)" }
-      var value = "@pool||(@pool=" + array + ")"
-      if integrity { value = "@guard(" + value + ")" }
-      return _template("var @pool;function @decoder(i,n,k){" +
-        "var a=" + value +
-        ",s='',u;while(n--){k=(25173*k+13849)&65535;u=a[i++]^k;s+=@chars(u);k+=u}return s}", ["i", "n", "k", "a", "s", "u"])
+      var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+      var packed = StringBuilder.new
+      var word = 0
+      var bits = 0
+      for byte in _units {
+        word = (word << 8) | byte
+        bits += 8
+        while bits >= 6 {
+          bits -= 6
+          var index = (word >>> bits) & 63
+          packed.append(alphabet.slice(index, index + 1))
+        }
+      }
+      if bits > 0 {
+        var index = (word << (6 - bits)) & 63
+        packed.append(alphabet.slice(index, index + 1))
+      }
+      var encoded = quoteString(packed.toString, .SHORTEST, .OCTAL_WORKAROUND)
+      return _template("var @pool,@stringCache;function @decoder(i,n,k){" +
+        "var c=@stringCache||(@stringCache={__proto__:null}),hit=c[i];if(hit!==void 0)return hit;" +
+        "return c[i]=@byteDecoder(i,n,k)}function @byteDecoder(i,n,k){" +
+        "var a=@pool;if(!a){a={__proto__:null};var t=" + encoded +
+        ",alphabet='" + alphabet + "',map={__proto__:null},word=0,bits=0,pos=0;" +
+        "for(var j=0;j<64;j++)map[alphabet[j]]=j;" +
+        "for(var j=0;j<t.length;j++){word=(word<<6)|map[t[j]];bits+=6;" +
+        "if(bits>=8){bits-=8;a[pos++]=(word>>>bits)&255}}@pool=a}" +
+        "var start=i,end=i+n,s='',u=0,shift=0,b;while(i<end){k=(109*k+89)&255;b=a[i++]^k;k=(k+b)&255;" +
+        "u|=(b&127)<<shift;if(b&128)shift+=7;else{s+=@chars(u);u=0;shift=0}}return s}",
+        ["i", "n", "k", "c", "hit", "a", "t", "alphabet", "map", "word", "bits", "pos", "j", "start", "end", "s", "u", "shift", "b"])
     }
 
     def stringExpression(value string) string {
+      if value == "" { return "''" }
       if value in _strings { return _strings[value] }
       var start = _units.count
-      var seed = (Math.random * 65536) as int
+      var seed = Math.randomInRange(1, 256)
       var key = seed
       for code in Unicode.STRING_ENCODING == .UTF16 ? value.codeUnits : value.codePoints {
         var point = code
@@ -429,9 +453,17 @@ namespace Skew {
     }
 
     def _encodeUnit(key int, unit int) int {
-      key = (25173 * key + 13849) & 65535
-      _units.append((unit ^ key).toString)
-      return (key + unit) & 65535
+      while unit >= 128 {
+        key = _encodeByte(key, (unit & 127) | 128)
+        unit >>>= 7
+      }
+      return _encodeByte(key, unit)
+    }
+
+    def _encodeByte(key int, byte int) int {
+      key = (109 * key + 89) & 255
+      _units.append(byte ^ key)
+      return (key + byte) & 255
     }
 
   }
@@ -508,12 +540,18 @@ namespace Skew {
     }
 
     def literal(node Node) string {
+      if _coercionZero(node) { return null }
       if node.isInt { return _integers.get(node.asInt, null) }
       if node.isString { return _literals.get(node.asString, null) }
       return null
     }
 
     def property(name string) string { return _literals.get(name, null) }
+
+    def _coercionZero(node Node) bool {
+      return node.isInt && node.asInt == 0 && node.range == null && node.parent != null &&
+        node.parent.kind == .BITWISE_OR && node.parent.binaryRight == node
+    }
 
     def _string(value string, values List<string>) {
       if value in _literals { return }
@@ -536,7 +574,7 @@ namespace Skew {
       if _options.strings && (node.kind == .DOT || node.kind == .PAIR && node.symbol != null && node.symbol.kind == .VARIABLE_INSTANCE) {
         _string(_propertyName(node), values)
       }
-      if node.isInt && (_options.expressions || _options.deadCode) && !(node.asInt in _integers) {
+      if node.isInt && !_coercionZero(node) && (_options.expressions || _options.deadCode) && !(node.asInt in _integers) {
         if _options.expressions {
           var mask = Math.randomInRange(1, 256)
           if node.asInt < 0 { mask = -mask }
